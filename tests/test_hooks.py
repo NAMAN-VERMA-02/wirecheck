@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import sys
 import types
@@ -120,12 +121,22 @@ def test_post_tool_runs_fast_rules_on_edited_file(fake_engine, repo):
     assert call["rules"] == set(fake_engine.module.FAST_RULES)
 
 
-def test_post_tool_ignores_non_python_and_outside_files(fake_engine, repo, tmp_path_factory):
+def test_post_tool_ignores_non_python_and_outside_files(fake_engine, repo, tmp_path_factory, monkeypatch):
     assert run("claude-post-tool", {"cwd": str(repo), "tool_input": {"file_path": str(repo / "README.md")}}) is None
     elsewhere = tmp_path_factory.mktemp("elsewhere") / "x.py"
     elsewhere.write_text("")
+    # The temp dir can sit inside a git work tree (a home directory under git); stop git there.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(elsewhere.parent.parent.resolve()))
     assert run("claude-post-tool", {"cwd": str(repo), "tool_input": {"file_path": str(elsewhere)}}) is None
     assert fake_engine.calls == []
+
+
+def test_post_tool_checks_file_in_another_repo_there(fake_engine, repo, tmp_path_factory):
+    other = tmp_path_factory.mktemp("other")
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / "y.py").write_text("")
+    assert run("claude-post-tool", {"cwd": str(repo), "tool_input": {"file_path": str(other / "y.py")}}) is None
+    assert [(c["root"], c["paths"]) for c in fake_engine.calls] == [(other.resolve(), ["y.py"])]
 
 
 def test_hook_never_crashes(fake_engine, repo, monkeypatch):
@@ -208,7 +219,8 @@ def test_install_git(repo):
     hook = repo / ".git" / "hooks" / "pre-commit"
     text = hook.read_text()
     assert res.changed and "wirecheck check --staged" in text and text.startswith("#!/bin/sh")
-    assert hook.stat().st_mode & 0o111
+    if os.name != "nt":  # no exec bit on Windows; Git for Windows runs the hook through sh
+        assert hook.stat().st_mode & 0o111
     assert not hooks.install_git(repo, command="wirecheck").changed
 
 

@@ -8,6 +8,8 @@
 - Claims study on 341 held-out agent PR descriptions, pre-registered; precision target not met;
   report and draft labels in `bench/results/claims_heldout.md`.
 - Evaluation scripts read `gh` output as UTF-8 (Windows).
+- CI runs the tests on Windows and macOS too; two hook tests no longer depend on the platform or on
+  where the temp directory lives.
 
 ## 0.1.1 (2026-12-15)
 - First release on PyPI (`pip install wirecheck`), published from GitHub Actions with trusted publishing.
