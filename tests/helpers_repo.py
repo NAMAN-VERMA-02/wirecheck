@@ -38,7 +38,7 @@ class Repo:
         for rel, text in files.items():
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(dedent(text).lstrip("\n"), encoding="utf-8")
+            p.write_text(dedent(text).lstrip("\n"), encoding="utf-8", newline="\n")
         return self
 
     def delete(self, *rels: str) -> Repo:

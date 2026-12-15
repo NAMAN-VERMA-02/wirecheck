@@ -55,7 +55,7 @@ def make_repo(tmp_path: Path, name: str = "repo") -> Path:
 def write(repo: Path, rel: str, text: str) -> None:
     p = repo / rel
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
+    p.write_text(text, encoding="utf-8", newline="\n")  # no CRLF translation on Windows
 
 
 def commit(repo: Path, msg: str = "c") -> str:
@@ -125,7 +125,9 @@ def test_rename_with_edit(tmp_path):
 
 def test_paths_with_spaces_and_non_ascii(tmp_path):
     repo = make_repo(tmp_path)
-    names = ["my dir/my file.py", "ünïcødé/模块.py", 'we"ird.py']
+    names = ["my dir/my file.py", "ünïcødé/模块.py"]
+    if os.name != "nt":  # `"` cannot appear in a Windows file name
+        names.append('we"ird.py')
     for n in names:
         write(repo, n, "a = 1\n")
     write(repo, "sp ace old.py", SRC)
