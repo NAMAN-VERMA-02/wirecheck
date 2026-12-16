@@ -58,7 +58,7 @@ Python 3.11+. No runtime dependencies.
 | **Any MCP client** (Codex, Gemini CLI, Cursor, Claude Code) | `wirecheck mcp` serves `wirecheck_check`, `wirecheck_context`, `wirecheck_contracts`, `wirecheck_lookup`. |
 | **Git** | `wirecheck install git` adds a pre-commit hook that checks staged changes. |
 | **Pull requests** | the GitHub Action annotates the diff and uploads SARIF to code scanning (below). |
-| **By hand** | `wirecheck check` (working tree vs `HEAD`), `--base origin/main`, `--staged`, `--format json|sarif|github|markdown`. |
+| **By hand** | `wirecheck check` (working tree vs `HEAD`), `--base origin/main`, `--staged`, `--format json|sarif|github|markdown`, or `--format gitlab` for GitLab Code Quality JSON. |
 
 Before the agent writes, give it the contract card for the task:
 

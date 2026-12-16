@@ -1,4 +1,4 @@
-"""Reporters: turn a check result into text, JSON, SARIF, GitHub annotations, Markdown,
+"""Reporters: turn a check result into text, JSON, SARIF, GitHub annotations, GitLab Code Quality, Markdown,
 or the JSON a Claude Code hook prints.
 
 Every reporter only reads the result; none of them decides pass or fail. The result
@@ -8,6 +8,7 @@ object is duck-typed (``root``, ``base``, ``findings``, ``files_checked``,
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterable
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any
 from . import __version__
 from .model import Finding, Severity
 
-FORMATS = ("text", "json", "sarif", "github", "markdown")
+FORMATS = ("text", "json", "sarif", "github", "markdown", "gitlab")
 JSON_SCHEMA_VERSION = 1
 TOOL_NAME = "wirecheck"
 INFORMATION_URI = "https://github.com/Naman-verma-02/wirecheck"
@@ -231,6 +232,29 @@ def render_sarif(result: Any) -> str:
     return json.dumps(to_sarif_obj(result), indent=2) + "\n"
 
 
+# ------------------------------------------------------------------- gitlab
+_GITLAB_SEVERITY = {"error": "major", "warning": "minor", "info": "info"}
+
+
+def render_gitlab(result: Any) -> str:
+    """Render the findings as a GitLab Code Quality report."""
+    root = getattr(result, "root", None)
+    entries = []
+    for f in _findings(result):
+        path = _relpath(f.path, root)
+        identity = json.dumps((f.rule, path, f.message), separators=(",", ":"))
+        entries.append(
+            {
+                "description": f.message,
+                "check_name": f.rule,
+                "fingerprint": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
+                "severity": _GITLAB_SEVERITY[_severity(f).value],
+                "location": {"path": path, "lines": {"begin": max(1, int(f.line or 1))}},
+            }
+        )
+    return json.dumps(entries, indent=2) + "\n"
+
+
 # ------------------------------------------------------------------- github
 _GH_LEVEL = {"error": "error", "warning": "warning", "info": "notice"}
 
@@ -320,6 +344,8 @@ def render(result: Any, fmt: str = "text", *, color: bool = False) -> str:
         return render_github(result)
     if fmt == "markdown":
         return render_markdown(result)
+    if fmt == "gitlab":
+        return render_gitlab(result)
     raise ValueError(f"unknown format {fmt!r}; choose one of {', '.join(FORMATS)}")
 
 

@@ -108,6 +108,40 @@ def test_sarif_line_zero_becomes_one(tmp_path):
     assert data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
 
 
+def test_gitlab_code_quality_report(tmp_path):
+    data = json.loads(report.render(make(tmp_path), "gitlab"))
+    assert len(data) == 3
+    by_rule = {entry["check_name"]: entry for entry in data}
+    assert {rule: entry["severity"] for rule, entry in by_rule.items()} == {
+        "WC105": "major",
+        "WC402": "minor",
+        "WC305": "info",
+    }
+    error = by_rule["WC105"]
+    assert error["description"] == "`UserRepo` has no member `find_by_email`"
+    assert error["location"] == {"path": "app/users.py", "lines": {"begin": 12}}
+    assert len({entry["fingerprint"] for entry in data}) == 3
+    assert all(len(entry["fingerprint"]) == 64 for entry in data)
+
+
+def test_gitlab_fingerprint_uses_rule_path_and_message_but_not_line(tmp_path):
+    def entry(rule, path, line, message):
+        result = make(tmp_path, [Finding(rule, Severity.ERROR, path, line, message)])
+        return json.loads(report.render_gitlab(result))[0]
+
+    original = entry("WC105", "app/file.py", 7, "missing décor")
+    moved = entry("WC105", r"app\file.py", 16, "missing décor")
+    assert moved["location"] == {"path": "app/file.py", "lines": {"begin": 16}}
+    assert original["fingerprint"] == moved["fingerprint"]
+    assert original["fingerprint"] != entry("WC101", "app/file.py", 7, "missing décor")["fingerprint"]
+    assert original["fingerprint"] != entry("WC105", "app/other.py", 7, "missing décor")["fingerprint"]
+    assert original["fingerprint"] != entry("WC105", "app/file.py", 7, "different message")["fingerprint"]
+
+
+def test_gitlab_empty_report(tmp_path):
+    assert json.loads(report.render(make(tmp_path, []), "gitlab")) == []
+
+
 def test_github_annotations_escape(tmp_path):
     f = Finding("WC201", Severity.ERROR, "a,b:c.py", 5, "100% wrong\nsecond line", hint="call f(a, b)")
     out = report.render(make(tmp_path, [f, Finding("WC305", Severity.INFO, "x.py", 1, "m")]), "github")
