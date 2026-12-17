@@ -210,6 +210,171 @@ def test_wc201_attrs_init_names_silent(tmp_path, call):
     assert not findings_for(repo.check(), "WC201")
 
 
+INIT_FALSE_MODELS = """
+    import dataclasses
+    from dataclasses import KW_ONLY, dataclass, field
+
+    import attr
+    import attrs
+
+
+    @dataclass
+    class User:
+        name: str
+        _: KW_ONLY
+        age: int = 0
+        hidden: int = field(init=False, default=0)
+
+
+    @dataclass
+    class Dotted:
+        name: str
+        _: dataclasses.KW_ONLY
+        hidden: int = dataclasses.field(init=False, default=0)
+
+
+    @dataclass
+    class Unknown:
+        hidden: int = field(init=FLAG, default=0)
+
+
+    @attrs.define
+    class Conn:
+        host: str
+        cache: dict = attrs.field(init=False, factory=dict)
+
+
+    @attr.s
+    class Old:
+        host = attr.ib()
+        cache = attr.ib(init=False, factory=dict)
+"""
+
+
+@pytest.mark.parametrize(
+    "call, problem, hint",
+    [
+        ('User("a", hidden=4)', "has no field `hidden`", "User(name=..., *, age=...)"),
+        ('User("a", agee=3)', "has no field `agee`", "User(name=..., *, age=...)"),
+        ('Dotted("a", hidden=4)', "has no field `hidden`", "Dotted(name=...)"),
+        ('Conn("db", cache={})', "has no field `cache`", "Conn(host=...)"),
+        ('Old("db", cache={})', "has no field `cache`", "Old(host=...)"),
+    ],
+)
+def test_wc201_init_false_and_kw_only(tmp_path, call, problem, hint):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": INIT_FALSE_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import User, Dotted, Conn, Old\n\n{call}\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message and hint in f.hint, f
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'User("a", age=3)',
+        'Dotted(name="a")',
+        "Unknown(hidden=1)",
+        'Conn(host="db")',
+        'Old(host="db")',
+    ],
+)
+def test_wc201_init_false_and_kw_only_silent(tmp_path, call):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": INIT_FALSE_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import User, Dotted, Unknown, Conn, Old\n\n{call}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+POSITIONAL_MODELS = """
+    from dataclasses import KW_ONLY, dataclass, field
+    from typing import NamedTuple, TypedDict
+
+    import attrs
+
+
+    class Pt(NamedTuple):
+        x: int
+        y: int = 0
+
+
+    @dataclass
+    class User:
+        name: str
+        _: KW_ONLY
+        age: int = 0
+        nick: str = field(default="", kw_only=False)
+
+
+    @dataclass(kw_only=True)
+    class Opts:
+        verbose: bool = False
+        level: int = field(default=0, kw_only=False)
+
+
+    @dataclass
+    class Child(User):
+        email: str = ""
+
+
+    @attrs.define
+    class Conn:
+        host: str
+        port: int = attrs.field(default=80, kw_only=True)
+
+
+    @attrs.define(kw_only=True)
+    class Strict:
+        host: str
+
+
+    @dataclass(kw_only=FLAG)
+    class Maybe:
+        a: int
+        b: int = 0
+
+
+    class Cfg(TypedDict, total=False):
+        host: str
+"""
+POSITIONAL_NAMES = "Pt, User, Opts, Child, Conn, Strict, Maybe, Cfg"
+
+
+@pytest.mark.parametrize(
+    "call, problem, hint",
+    [
+        ("Pt(1, 2, 3)", "takes at most 2 positional argument(s) but 3 were given", "Pt(x=..., y=...)"),
+        ('User("a", "n", 3)', "takes at most 2 positional", "User(name=..., nick=..., *, age=...)"),
+        ("Opts(1, True)", "takes at most 1 positional", "Opts(level=..., *, verbose=...)"),
+        ('Child("a", "n", "e", 4)', "takes at most 3 positional", "Child(name=..., nick=..., email=..., *, age=...)"),
+        ('Conn("db", 80)', "takes at most 1 positional", "Conn(host=..., *, port=...)"),
+    ],
+)
+def test_wc201_surplus_positionals(tmp_path, call, problem, hint):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": POSITIONAL_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import {POSITIONAL_NAMES}\n\n{call}\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message and hint in f.hint, f
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "Pt(1, 2)",
+        'User("a", "n", age=3)',
+        "Opts(1, verbose=True)",
+        'Child("a", "n", "e", age=1)',
+        'Conn("db", port=1)',
+        'Strict("db")',  # attrs class-level kw_only: unknown, so every field counts as positional
+        "Maybe(1, 2)",
+        'Cfg({"host": "h"})',
+        'Cfg(host="h")',
+    ],
+)
+def test_wc201_surplus_positionals_silent(tmp_path, call):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": POSITIONAL_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import {POSITIONAL_NAMES}\n\n{call}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 # WC202 ------------------------------------------------------------------------------
 def test_wc202_signature_change_breaks_existing_caller(repo):
     changed = dedent(BASE["app/users.py"]).replace(

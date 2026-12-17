@@ -41,7 +41,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 9
+_CACHE_SCHEMA = 11
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -709,7 +709,8 @@ class ProjectIndex:
         """Parameters accepted by `Class(...)`, and how to bind them; None when unknowable.
 
         Returns (spec, mode) where mode is "init" (bind skipping self), "fields" (only reject
-        unknown keywords and surplus positionals) or "none" (takes no arguments).
+        unknown keywords and surplus positionals), "dict" (a TypedDict: only reject unknown
+        keywords) or "none" (takes no arguments).
         """
         entry = self.class_info(class_fq)
         if entry is None or class_fq in _seen:
@@ -727,20 +728,35 @@ class ProjectIndex:
         if any(b is not None and b.kind == "builtin" and b.fq in _ENUM_BASES for b in bases):
             return None
         if info.dataclass_like:
-            fields: list[str] = []
+            positional: list[str] = []
+            kwonly: list[str] = []
+            mode = "fields"
             for b in bases:
                 if b is None or b.kind == "builtin" and b.fq not in _TUPLE_BASES | _DICT_BASES:
                     return None
+                if b.kind == "builtin" and b.fq in _DICT_BASES:
+                    mode = "dict"  # a TypedDict also takes a mapping positionally
                 if b.kind == "class":
                     parent = self.constructor_spec(b.fq, _seen | {class_fq})
-                    if parent is None or parent[1] != "fields":
+                    if parent is None or parent[1] not in ("fields", "dict"):
                         return None
-                    fields.extend(parent[0].positional)
+                    if parent[1] == "dict":
+                        mode = "dict"
+                    positional.extend(parent[0].positional)
+                    kwonly.extend(parent[0].kwonly)
             if "" in info.init_names.values():
                 return None
-            own = [info.init_names.get(f, f) for f in info.fields]
-            fields.extend(f for f in own if f not in fields)
-            return ParamSpec(positional=fields, n_required=0), "fields"
+            for f in info.fields:
+                name = info.init_names.get(f, f)
+                is_kw = f in info.kw_only
+                if name in positional or name in kwonly:  # redeclared: keeps its place unless it changes kind
+                    if (name in kwonly) == is_kw:
+                        continue
+                    (kwonly if name in kwonly else positional).remove(name)
+                (kwonly if is_kw else positional).append(name)
+            if info.kw_only_unknown:  # counting every field as positional is still an upper bound
+                positional, kwonly = positional + kwonly, []
+            return ParamSpec(positional=positional, n_required=0, kwonly=kwonly), mode
         for b in bases:
             if b is None or b.kind == "builtin":
                 return None

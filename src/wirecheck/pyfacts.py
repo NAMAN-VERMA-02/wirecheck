@@ -31,6 +31,8 @@ DATACLASS_DECORATORS = {
 }
 ATTRS_DECORATORS = DATACLASS_DECORATORS - {"dataclass", "dataclasses.dataclass", "pydantic.dataclasses.dataclass"}
 ATTRS_FIELD_CALLS = {"attr.ib", "attr.attrib", "attr.field", "attrs.field", "field"}
+DATACLASS_FIELD_CALLS = {"field", "dataclasses.field"}
+KW_ONLY_MARKERS = {"KW_ONLY", "dataclasses.KW_ONLY"}
 TUPLE_LIKE_BASES = {"NamedTuple", "typing.NamedTuple", "TypedDict", "typing.TypedDict", "typing_extensions.TypedDict"}
 # Class decorators that do not add attributes we cannot see.
 HARMLESS_CLASS_DECORATORS = DATACLASS_DECORATORS | {
@@ -288,6 +290,10 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         b in TUPLE_LIKE_BASES for b in info.bases
     )
     is_attrs = any(d in ATTRS_DECORATORS for d in info.decorators)
+    class_kw_only = _decorator_kw_only(node)
+    if is_attrs and class_kw_only is not False:
+        info.kw_only_unknown = True  # whether attrs applies it to inherited fields too depends on the version
+    after_kw_only_marker = False
     candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
     declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
 
@@ -332,11 +338,14 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             name = stmt.target.id
             info.class_attrs.add(name)
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
-            if ann not in ("ClassVar", "typing.ClassVar"):
-                if is_attrs:
-                    _add_attrs_field(info, name, stmt.value)
-                else:
-                    info.fields.append(name)
+            if ann in ("ClassVar", "typing.ClassVar"):
+                pass
+            elif is_attrs:
+                _add_attrs_field(info, name, stmt.value)
+            elif dotted(stmt.annotation) in KW_ONLY_MARKERS:  # dataclass `_: KW_ONLY` is a marker, not a field
+                after_kw_only_marker = True
+            else:
+                _add_field(info, name, stmt.value, True if after_kw_only_marker else class_kw_only)
             declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
@@ -353,8 +362,54 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     return info
 
 
+def _flag(value: ast.expr | None, calls: set[str], flag: str, default: bool | None) -> bool | None:
+    """The literal bool `flag=` of a `calls(...)` value, `default` when it is not given, None when it cannot be told."""
+    if not (isinstance(value, ast.Call) and dotted(value.func) in calls):
+        return default
+    for k in value.keywords:
+        if k.arg is None:  # `**opts` may carry the flag
+            return None
+        if k.arg == flag:
+            ok = isinstance(k.value, ast.Constant) and isinstance(k.value.value, bool)
+            return k.value.value if ok else None
+    return default
+
+
+def _in_init(value: ast.expr | None, calls: set[str]) -> bool | None:
+    """Whether a field is an `__init__` parameter: False for `init=False`, None when it cannot be told."""
+    return _flag(value, calls, "init", True)
+
+
+def _decorator_kw_only(node: ast.ClassDef) -> bool | None:
+    """`kw_only=` of a dataclass or attrs decorator."""
+    for d in node.decorator_list:
+        if isinstance(d, ast.Call) and dotted(d.func) in DATACLASS_DECORATORS:
+            return _flag(d, DATACLASS_DECORATORS, "kw_only", False)
+    return False
+
+
+def _note_kw_only(info: ClassInfo, name: str, kw_only: bool | None) -> None:
+    if kw_only is None:
+        info.kw_only_unknown = True
+    elif kw_only:
+        info.kw_only.append(name)
+
+
+def _add_field(info: ClassInfo, name: str, value: ast.expr | None, kw_only: bool | None) -> None:
+    in_init = _in_init(value, DATACLASS_FIELD_CALLS)
+    if in_init is False:
+        return
+    info.fields.append(name)
+    if in_init is None:
+        info.init_names[name] = ""
+    _note_kw_only(info, name, _flag(value, DATACLASS_FIELD_CALLS, "kw_only", kw_only))  # the field's own wins
+
+
 def _add_attrs_field(info: ClassInfo, name: str, value: ast.expr | None) -> None:
     """attrs names the `__init__` parameter after the field minus its leading underscores, unless `alias=` is given."""
+    in_init = _in_init(value, ATTRS_FIELD_CALLS)
+    if in_init is False:
+        return
     info.fields.append(name)
     init_name = name.lstrip("_")
     if isinstance(value, ast.Call) and dotted(value.func) in ATTRS_FIELD_CALLS:
@@ -364,8 +419,11 @@ def _add_attrs_field(info: ClassInfo, name: str, value: ast.expr | None) -> None
             elif k.arg == "alias":
                 ok = isinstance(k.value, ast.Constant) and isinstance(k.value.value, str)
                 init_name = k.value.value if ok else ""
+    if in_init is None:
+        init_name = ""
     if init_name != name:
         info.init_names[name] = init_name  # "" = unknown
+    _note_kw_only(info, name, _flag(value, ATTRS_FIELD_CALLS, "kw_only", False))
 
 
 def attribute_types(declared: dict[str, set[str]], assigned: dict[str, set[str]]) -> dict[str, str]:

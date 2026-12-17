@@ -17,7 +17,7 @@ class Target:
     label: str  # human name, e.g. "create_user" or "UserRepo.get"
     spec: ParamSpec
     skip_first: bool
-    mode: str  # "call" | "fields" | "none"
+    mode: str  # "call" | "fields" | "dict" | "none"
     sym: Symbol | None
     fq: str  # identity used to match changed definitions
 
@@ -82,9 +82,13 @@ def bind_problem(target: Target, call: CallSite, spec: ParamSpec | None = None) 
         if call.nargs or call.kwnames:
             return "takes no arguments"
         return None
-    if target.mode == "fields":
-        unknown = [k for k in call.kwnames if k not in spec.positional and not spec.varkw]
-        return f"has no field `{unknown[0]}`" if unknown else None
+    if target.mode in ("fields", "dict"):
+        unknown = [k for k in call.kwnames if k not in spec.positional and k not in spec.kwonly and not spec.varkw]
+        if unknown:
+            return f"has no field `{unknown[0]}`"
+        if target.mode == "fields" and call.nargs > len(spec.positional):
+            return f"takes at most {len(spec.positional)} positional argument(s) but {call.nargs} were given"
+        return None
     return spec.bind_error(call.nargs, call.kwnames, skip_first=target.skip_first)
 
 
