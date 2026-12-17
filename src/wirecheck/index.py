@@ -41,7 +41,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 9
+_CACHE_SCHEMA = 10
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",

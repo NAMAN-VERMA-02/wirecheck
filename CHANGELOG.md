@@ -12,6 +12,8 @@
   where the temp directory lives.
 - WC201 knows attrs `__init__` names: private fields are passed without the leading underscore
   (`_host` -> `host=`), `alias=` is honoured, and `x = attr.ib()` fields without an annotation count.
+- WC201 no longer counts `field(init=False)` (dataclasses and attrs) or the dataclass `_: KW_ONLY` marker
+  as constructor parameters, so passing an `init=False` field is caught and the hint shows the real signature.
 
 ## 0.1.1 (2026-12-15)
 - First release on PyPI (`pip install wirecheck`), published from GitHub Actions with trusted publishing.

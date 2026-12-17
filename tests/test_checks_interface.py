@@ -210,6 +210,80 @@ def test_wc201_attrs_init_names_silent(tmp_path, call):
     assert not findings_for(repo.check(), "WC201")
 
 
+INIT_FALSE_MODELS = """
+    import dataclasses
+    from dataclasses import KW_ONLY, dataclass, field
+
+    import attr
+    import attrs
+
+
+    @dataclass
+    class User:
+        name: str
+        _: KW_ONLY
+        age: int = 0
+        hidden: int = field(init=False, default=0)
+
+
+    @dataclass
+    class Dotted:
+        name: str
+        _: dataclasses.KW_ONLY
+        hidden: int = dataclasses.field(init=False, default=0)
+
+
+    @dataclass
+    class Unknown:
+        hidden: int = field(init=FLAG, default=0)
+
+
+    @attrs.define
+    class Conn:
+        host: str
+        cache: dict = attrs.field(init=False, factory=dict)
+
+
+    @attr.s
+    class Old:
+        host = attr.ib()
+        cache = attr.ib(init=False, factory=dict)
+"""
+
+
+@pytest.mark.parametrize(
+    "call, problem, hint",
+    [
+        ('User("a", hidden=4)', "has no field `hidden`", "User(name=..., age=...)"),
+        ('User("a", agee=3)', "has no field `agee`", "User(name=..., age=...)"),
+        ('Dotted("a", hidden=4)', "has no field `hidden`", "Dotted(name=...)"),
+        ('Conn("db", cache={})', "has no field `cache`", "Conn(host=...)"),
+        ('Old("db", cache={})', "has no field `cache`", "Old(host=...)"),
+    ],
+)
+def test_wc201_init_false_and_kw_only(tmp_path, call, problem, hint):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": INIT_FALSE_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import User, Dotted, Conn, Old\n\n{call}\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message and hint in f.hint, f
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'User("a", age=3)',
+        'Dotted(name="a")',
+        "Unknown(hidden=1)",
+        'Conn(host="db")',
+        'Old(host="db")',
+    ],
+)
+def test_wc201_init_false_and_kw_only_silent(tmp_path, call):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": INIT_FALSE_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import User, Dotted, Unknown, Conn, Old\n\n{call}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 # WC202 ------------------------------------------------------------------------------
 def test_wc202_signature_change_breaks_existing_caller(repo):
     changed = dedent(BASE["app/users.py"]).replace(
