@@ -238,36 +238,29 @@ class Config:
 def _rule_key(value: object) -> str:
     text = str(value).strip()
     return text.upper() if text.upper().startswith("WC") else text
-
-
-def _apply(cfg: Config, data: dict) -> None:
-    if "source_roots" in data:
-        cfg.source_roots = [str(p).strip("/") or "." for p in data["source_roots"]]
-    if "exclude" in data:
-        cfg.exclude = list(DEFAULT_EXCLUDE) + list(data["exclude"])
-    if "entry_points" in data:
-        cfg.entry_globs = list(DEFAULT_ENTRY_GLOBS) + list(data["entry_points"])
-    if "tests" in data:
-        cfg.test_globs = list(DEFAULT_TEST_GLOBS) + list(data["tests"])
-    if "disable" in data:
-        cfg.disable = {_rule_key(r) for r in data["disable"]}
+def _apply(self, data: dict[str, Any]) -> None:
     if "enable" in data:
-        cfg.enable = {_rule_key(r) for r in data["enable"]}
+        if not isinstance(data["enable"], list):
+            raise ValueError("enable must be a list of strings")
+        self.enable = set(data["enable"])
+    if "disable" in data:
+        if not isinstance(data["disable"], list):
+            raise ValueError("disable must be a list of strings")
+        self.disable = set(data["disable"])
+    if "exclude" in data:
+        if not isinstance(data["exclude"], list):
+            raise ValueError("exclude must be a list of strings")
+        self.exclude = data["exclude"]
     if "severity" in data:
-        rule_ids = {name: rule_id for rule_id, name in ALL_RULES.items()}
-        cfg.severity = {
-            rule_ids.get(str(k).lower(), str(k).upper()): Severity(str(v).lower()) for k, v in data["severity"].items()
-        }
-    if "fail_on" in data:
-        cfg.fail_on = Severity(str(data["fail_on"]).lower())
-    if "min_confidence" in data:
-        cfg.min_confidence = float(data["min_confidence"])
+        if not isinstance(data["severity"], dict):
+            raise ValueError("severity must be a dictionary of rule names to levels")
+        self.severity = {k: Severity(v) for k, v in data["severity"].items()}
     if "min_support" in data:
-        cfg.min_support = int(data["min_support"])
-    if "decorated_is_wired" in data:
-        cfg.decorated_is_wired = bool(data["decorated_is_wired"])
-    if "known_packages" in data:
-        cfg.known_packages = {str(p) for p in data["known_packages"]}
+        self.min_support = data["min_support"]
+    if "min_confidence" in data:
+        self.min_confidence = data["min_confidence"]
+    if "fail_on" in data:
+        self.fail_on = Severity(data["fail_on"])
 
 
 def load_config(root: Path, *, staged: bool = False) -> Config:
