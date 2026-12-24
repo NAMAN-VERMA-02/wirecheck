@@ -43,7 +43,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 15
+_CACHE_SCHEMA = 16
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -913,6 +913,7 @@ def _module_from_dict(d: dict) -> Module:
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     for key in _SET_FIELDS:
         d[key] = set(d[key])
+    d["exports"] = {k: (v[0], v[1]) for k, v in d.get("exports", {}).items()}
     d["suppressions"] = {int(k): set(v) for k, v in d["suppressions"].items()}
     return Module(**d)
 

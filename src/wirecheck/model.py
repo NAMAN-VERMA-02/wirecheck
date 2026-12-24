@@ -196,7 +196,14 @@ class NameUse:
 @dataclass
 class Module:
     path: str
-    name: str  # dotted module name
+    name: str  # dotted module name; the repo relative path for TypeScript and JavaScript
+    language: str = "python"  # "python" | "typescript" | "javascript"
+    # Exported name -> (source path, source name). Local exports name this
+    # module; reexports name the module they forward to. Empty for Python,
+    # where `dunder_all` and imports carry the same facts.
+    exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    has_star_reexport: bool = False  # `export * from "./x"`: lookups are unknown
+    export_unknown: bool = False  # ambient blocks, `export =`, dynamic CommonJS
     is_package: bool = False  # __init__.py
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`

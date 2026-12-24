@@ -274,6 +274,19 @@ def cmd_contracts(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _typescript_skip_note() -> str:
+    """The one place a missing optional extra is mentioned, per the design.
+
+    ``wirecheck check`` stays silent on TypeScript and JavaScript files when
+    the extra is absent; ``wirecheck explain`` says they were skipped.
+    """
+    from .tsparse import parser_available
+
+    if parser_available():
+        return ""
+    return "TypeScript and JavaScript files were skipped: install wirecheck[typescript] to parse them."
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     from .report import rule_docs, rule_names
 
@@ -286,6 +299,10 @@ def cmd_explain(args: argparse.Namespace) -> int:
         for rid, name in sorted(names.items()):
             enabled = "no" if rid in DEFAULT_OFF else "yes"
             print(f"{rid:5} {name:{width}}  {DEFAULT_SEVERITY[rid]:16}  {enabled}")
+        note = _typescript_skip_note()
+        if note:
+            print()
+            print(note)
         return EXIT_OK
 
     docs = rule_docs()
@@ -301,6 +318,10 @@ def cmd_explain(args: argparse.Namespace) -> int:
     print(title)
     print("-" * len(title))
     print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    note = _typescript_skip_note()
+    if note:
+        print()
+        print(note)
     return EXIT_OK
 
 
