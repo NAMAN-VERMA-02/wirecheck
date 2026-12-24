@@ -154,7 +154,7 @@ wirecheck check --report summary.md
 | **Git** | `wirecheck install git` adds a pre-commit hook that checks staged changes. |
 | **pre-commit** | Add the `wirecheck` hook from this repository to `.pre-commit-config.yaml` (below); it runs `wirecheck check --staged` once on the whole staged change. |
 | **Pull requests** | the GitHub Action annotates the diff and uploads SARIF to code scanning (below). |
-| **By hand** | `wirecheck check` (working tree vs `HEAD`), `--base origin/main`, `--staged`, `--format json|sarif|github|markdown`, or `--format gitlab` for GitLab Code Quality JSON. |
+| **By hand** | `wirecheck check` (working tree vs `HEAD`), `--base origin/main`, `--staged`, `--select WC101,WC102` / `--ignore WC304` for one run (ids or names; `--select` also runs rules that are off by default), `--format json|sarif|github|markdown`, or `--format gitlab` for GitLab Code Quality JSON. |
 
 <details>
 <summary><b>pre-commit</b></summary>

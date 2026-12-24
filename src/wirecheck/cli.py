@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
@@ -73,6 +74,39 @@ def positive_int(text: str) -> int:
     return value
 
 
+def resolve_rule(token: str) -> str:
+    """Rule id for a rule id or name (case-insensitive); UsageError if unknown."""
+    from .config import ALL_RULES
+
+    key = token.strip()
+    if key.upper() in ALL_RULES:
+        return key.upper()
+    by_name = {name.lower(): rule_id for rule_id, name in ALL_RULES.items()}
+    rule_id = by_name.get(key.lower())
+    if rule_id is None:
+        known = ", ".join(sorted(ALL_RULES)) or "none"
+        raise UsageError(f"unknown rule {token!r}; known rules: {known}")
+    return rule_id
+
+
+def _rule_set(values: list[str] | None, option: str) -> set[str]:
+    """Rule ids from repeated, comma-separated `--select` or `--ignore` values."""
+    rules: set[str] = set()
+    for value in values or []:
+        tokens = [token.strip() for token in value.split(",")]
+        if any(not token for token in tokens):
+            raise UsageError(f"{option}: expected rule ids or names, got {value!r}")
+        rules.update(resolve_rule(token) for token in tokens)
+    return rules
+
+
+def _rule_keys(rules: set[str]) -> set[str]:
+    """Rule ids and their names, since project settings accept either."""
+    from .config import ALL_RULES
+
+    return rules | {ALL_RULES[rule] for rule in rules if rule in ALL_RULES}
+
+
 # ------------------------------------------------------------------ commands
 def _read_report(arg: str | None) -> str | None:
     """The agent's report from a file, or stdin for `-`."""
@@ -99,12 +133,23 @@ def cmd_check(args: argparse.Namespace) -> int:
     try:
         cfg = _load_config(root, staged=args.staged)
         fail_on = args.fail_on or str(cfg.fail_on)
+        select = _rule_set(args.select, "--select")
+        ignore = _rule_set(args.ignore, "--ignore")
+        if select or ignore:
+            known = _rule_keys(select)
+            cfg = replace(
+                cfg,
+                enable=cfg.enable | known,
+                disable=(cfg.disable - known) | _rule_keys(ignore),
+            )
+        selected = select - ignore if args.select is not None else None
         result = engine.run_check(
             root,
             args.base,
             staged=args.staged,
             paths=[Path(p).as_posix() for p in args.paths] or None,
             files=args.files or None,
+            rules=selected,
             config=cfg,
             use_cache=not args.no_cache,
             report=_read_report(args.report),
@@ -364,6 +409,18 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--format", choices=FORMATS, default="text")
     c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
     c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
+    c.add_argument(
+        "--select",
+        action="append",
+        metavar="RULES",
+        help="only run these rules (ids or names, comma-separated; repeatable), including rules that are off by default",
+    )
+    c.add_argument(
+        "--ignore",
+        action="append",
+        metavar="RULES",
+        help="do not run these rules (ids or names, comma-separated; repeatable)",
+    )
     c.add_argument("--no-cache", action="store_true", help="do not read or write the parse cache")
     c.add_argument(
         "--report", metavar="FILE", help="the agent's summary or PR description (`-` for stdin): check its claims"

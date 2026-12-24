@@ -160,6 +160,81 @@ def test_check_passes_options_to_engine(project, fake_engine):
     assert cli.main(["check", "--root", str(project), "--staged", "--base", "main"]) == 2
 
 
+def test_check_select_and_ignore_pick_rules(project, fake_engine):
+    root = ["--root", str(project)]
+    assert cli.main(["check", *root, "--select", "WC101,WC102"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] == {"WC101", "WC102"}
+    assert not call["config"].rule_enabled("WC506")
+    assert cli.main(["check", *root]) == 0
+    assert fake_engine.calls[-1]["rules"] is None
+
+    # Names, any case, and a rule that is off by default
+    assert cli.main(["check", *root, "--select", "docstring-drift"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] == {"WC506"} and call["config"].rule_enabled("WC506")
+
+    # --ignore accepts ids and names and can be repeated
+    assert cli.main(["check", *root, "--ignore", "wc304", "--ignore", "bare-except-drift"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] is None
+    assert not call["config"].rule_enabled("WC304") and not call["config"].rule_enabled("WC503")
+    assert call["config"].rule_enabled("WC301")
+
+    # --ignore wins over --select
+    assert cli.main(["check", *root, "--select", "WC101,WC102", "--ignore", "WC102"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] == {"WC101"} and not call["config"].rule_enabled("WC102")
+
+
+def test_check_select_overrides_project_settings(project, fake_engine):
+    (project / ".wirecheck.toml").write_text('disable = ["docstring-drift", "WC304"]\n', encoding="utf-8")
+    assert cli.main(["check", "--root", str(project), "--select", "WC506"]) == 0
+    cfg = fake_engine.calls[-1]["config"]
+    assert cfg.rule_enabled("WC506") and not cfg.rule_enabled("WC304")
+
+
+def test_check_unknown_rule_exits_2(project, fake_engine, capsys):
+    root = ["--root", str(project)]
+    before = len(fake_engine.calls)
+    assert cli.main(["check", *root, "--select", "WC101,WC999"]) == 2
+    assert "unknown rule 'WC999'" in capsys.readouterr().err
+    assert cli.main(["check", *root, "--ignore", "no-such-rule"]) == 2
+    assert "unknown rule 'no-such-rule'" in capsys.readouterr().err
+    assert cli.main(["check", *root, "--select", "WC101,"]) == 2
+    assert "--select" in capsys.readouterr().err
+    assert len(fake_engine.calls) == before
+
+
+def test_check_select_runs_off_by_default_rule_end_to_end(tmp_path, capsys):
+    from helpers_repo import Repo
+
+    header = 'import logging\n\nlogger = logging.getLogger(__name__)\n\n\ndef compute_{i}(value: int) -> int:\n    """Compute {i}."""\n    return value + {i}\n'
+    files = {
+        "pyproject.toml": '[project]\nname = "app"\n\n[tool.wirecheck]\nmin_support = 3\n',
+        "app/__init__.py": "",
+    }
+    for i in range(5):
+        files[f"app/mod{i}.py"] = header.format(i=i)
+        files[f"tests/test_mod{i}.py"] = (
+            f"from app.mod{i} import compute_{i}\n\ndef test_it():\n    assert compute_{i}(0) == {i}\n"
+        )
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write(
+        {
+            "app/newmod.py": "def undocumented(value):\n    return value\n",
+            "app/mod0.py": "import app.newmod\n" + header.format(i=0),
+        }
+    )
+    base = ["check", "--root", str(repo.root), "--format", "json", "--no-cache"]
+    assert cli.main(base) == 0
+    assert "WC506" not in capsys.readouterr().out
+    assert cli.main([*base, "--fail-on", "info", "--select", "WC506"]) == 1
+    assert "WC506" in capsys.readouterr().out
+    assert cli.main([*base, "--fail-on", "info", "--select", "WC501", "--ignore", "WC501"]) == 0
+    assert "WC501" not in capsys.readouterr().out
+
+
 def test_check_formats_and_output(project, fake_engine, capsys, tmp_path):
     fake_engine.findings = [ERR]
     assert cli.main(["check", "--root", str(project), "--format", "json"]) == 1
