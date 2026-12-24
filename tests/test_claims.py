@@ -160,6 +160,37 @@ def test_removed_symbol_must_be_in_removed_lines():
     assert bad("Removed `other_thing`", ev(removed)) == ["WC601"]
 
 
+def test_deleted_file_must_be_removed_not_just_edited():
+    edited = C.FileDiff("app/old.py", removed=["one line"])
+    deleted = C.FileDiff("app/old.py", status="removed", removed=["one line"])
+    assert bad("Deleted `app/old.py`", ev(edited)) == ["WC601"]
+    assert bad("Deleted `app/old.py`", ev(deleted)) == []
+    assert bad("Updated `app/old.py`", ev(edited)) == []
+
+
+def test_removing_a_symbol_from_a_changed_file_stays_backed():
+    edited = C.FileDiff("app/old.py", removed=["def legacy_lookup(x):"])
+    assert bad("Removed `legacy_lookup` from `app/old.py`", ev(edited)) == []
+    assert bad("Removed `other_thing` from `app/old.py`", ev(edited)) == ["WC601"]
+
+
+def test_old_side_of_a_rename_backs_a_deletion_not_the_new_path():
+    diff = """diff --git a/app/old.py b/app/new.py
+similarity index 95%
+rename from app/old.py
+rename to app/new.py
+--- a/app/old.py
++++ b/app/new.py
+@@ -1 +1 @@
+-x = 1
++x = 2
+"""
+    (renamed,) = C.parse_unified_diff(diff)
+    assert renamed.status == "renamed" and renamed.old_path == "app/old.py"
+    assert bad("Deleted `app/old.py`", ev(renamed)) == []
+    assert bad("Deleted `app/new.py`", ev(renamed)) == ["WC601"]
+
+
 def test_docstring_edits_back_a_docstring_claim():
     src = C.FileDiff("a.py", added=["        Search with the 'auto' type by default."])
     assert bad("Update `Exa.search` docstrings to reflect the new default.", ev(src)) == []

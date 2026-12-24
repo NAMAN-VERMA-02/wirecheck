@@ -40,6 +40,7 @@ class FileDiff:
     status: str = "modified"  # added | removed | modified | renamed
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+    old_path: str = ""  # renamed: the path before the rename
 
 
 @dataclass
@@ -96,8 +97,9 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
             cur.status = "added"
         elif line.startswith("deleted file mode"):
             cur.status = "removed"
-        elif line.startswith("rename from"):
+        elif line.startswith("rename from "):
             cur.status = "renamed"
+            cur.old_path = line[len("rename from ") :]
         elif line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
             continue
         elif line.startswith("+"):
@@ -679,9 +681,16 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "unbacked", f"the change touches {what}")
     if claim.kind == "file":
         hit = [f for f in files if _path_matches(claim.target, f.path)]
-        if hit:
-            if claim.verb == "remove" and not any(f.status == "removed" or f.removed for f in hit):
-                return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but nothing is removed from it")
+        if claim.verb == "remove":
+            renamed_from = [
+                f for f in files if f.status == "renamed" and f.old_path and _path_matches(claim.target, f.old_path)
+            ]
+            gone = [f for f in hit if f.status == "removed"] + renamed_from
+            if gone:
+                return Verdict(claim, "backed", gone[0].old_path or gone[0].path)
+            if hit:
+                return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but not removed")
+        elif hit:
             return Verdict(claim, "backed", hit[0].path)
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
