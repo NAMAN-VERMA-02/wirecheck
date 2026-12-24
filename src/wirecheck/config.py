@@ -239,28 +239,70 @@ def _rule_key(value: object) -> str:
     text = str(value).strip()
     return text.upper() if text.upper().startswith("WC") else text
 def _apply(self, data: dict[str, Any]) -> None:
-    if "enable" in data:
-        if not isinstance(data["enable"], list):
-            raise ValueError("enable must be a list of strings")
-        self.enable = set(data["enable"])
     if "disable" in data:
-        if not isinstance(data["disable"], list):
+        val = data["disable"]
+        if isinstance(val, str):
             raise ValueError("disable must be a list of strings")
-        self.disable = set(data["disable"])
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("disable must be a list of strings")
+        self.disable = set(val)
+
     if "exclude" in data:
-        if not isinstance(data["exclude"], list):
+        val = data["exclude"]
+        if isinstance(val, int) or isinstance(val, float):
             raise ValueError("exclude must be a list of strings")
-        self.exclude = data["exclude"]
+        if isinstance(val, str):
+            raise ValueError("exclude must be a list of strings")
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("exclude must be a list of strings")
+        self.exclude.extend(val)
+
+    if "source_roots" in data:
+        val = data["source_roots"]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("source_roots must be a list of strings")
+        self.source_roots = [Path(p) for p in val]
+
+    if "entry_points" in data:
+        val = data["entry_points"]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("entry_points must be a list of strings")
+        self.entry_points = val
+
+    if "tests" in data:
+        val = data["tests"]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("tests must be a list of strings")
+        self.tests = val
+
+    if "known_packages" in data:
+        val = data["known_packages"]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("known_packages must be a list of strings")
+        self.known_packages = set(val)
+
+    if "decorated_is_wired" in data:
+        val = data["decorated_is_wired"]
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("decorated_is_wired must be a list of strings")
+        self.decorated_is_wired = val
+
     if "severity" in data:
-        if not isinstance(data["severity"], dict):
-            raise ValueError("severity must be a dictionary of rule names to levels")
-        self.severity = {k: Severity(v) for k, v in data["severity"].items()}
-    if "min_support" in data:
-        self.min_support = data["min_support"]
-    if "min_confidence" in data:
-        self.min_confidence = data["min_confidence"]
-    if "fail_on" in data:
-        self.fail_on = Severity(data["fail_on"])
+        val = data["severity"]
+        if not isinstance(val, dict):
+            raise ValueError("severity must be a dictionary")
+        for k, v in val.items():
+            if not isinstance(k, str):
+                raise ValueError("severity keys must be rule codes as strings")
+            if isinstance(v, str):
+                try:
+                    self.severity[k] = Severity(v.lower())
+                except ValueError:
+                    raise ValueError(f"unknown severity level: {v}")
+            elif isinstance(v, Severity):
+                self.severity[k] = v
+            else:
+                raise ValueError(f"severity value must be a Severity or string, got {type(v).__name__}")
 
 
 def load_config(root: Path, *, staged: bool = False) -> Config:
