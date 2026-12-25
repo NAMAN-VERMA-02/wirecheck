@@ -33,7 +33,9 @@ The new code is compared with the whole project, including files that the agent 
 | reports "All tests pass" | whether a test ran after the last edit, and how it ended |
 
 <details>
-<summary><b>See the full output of a check</b></summary>
+<summary><b>See an excerpt of check output</b></summary>
+
+The excerpt below omits two findings for brevity; a real check reports all findings.
 
 ```text
 $ wirecheck check
@@ -166,7 +168,7 @@ Other claims ("added tests", "created `retry.py`", "no breaking changes") are ch
 | **Codex and other MCP clients** | `wirecheck mcp`: four tools (check, context, contracts, lookup) |
 | **Git** | `wirecheck install git`, or the pre-commit framework (below): checks what you commit |
 | **Pull requests** | the GitHub Action (below): marks the lines and uploads SARIF |
-| **By hand** | `wirecheck check` with `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|junit\|markdown` |
+| **By hand** | `wirecheck check` with common selection and output options such as `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json|sarif|github|gitlab|markdown`. JUnit output is planned for the next release. |
 
 A loop guard lets the agent stop when it truly cannot fix an error.
 
