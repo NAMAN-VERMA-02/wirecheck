@@ -141,6 +141,37 @@ def test_a_dotted_symbol_name_is_still_a_symbol():
     assert kinds("Added `cart.total`") == [("symbol", "add", "total")]
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Added logging to `app/pay.py`.",
+        "Removed the unused import from `app/pay.py`.",
+        "Fixed the crash in `app/pay.py`.",
+    ],
+)
+def test_file_location_claims_are_extracted_and_checked(message):
+    assert kinds(message) == [("file", "change", "app/pay.py")]
+    changed = C.FileDiff("app/pay.py", added=["x = 1"])
+    other = C.FileDiff("app/other.py", added=["x = 1"])
+    assert bad(message, ev(changed)) == []
+    assert bad(message, ev(other)) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Similar to `app/pay.py`",
+        "see `app/pay.py`",
+        "no changes in `app/pay.py`",
+        "Added a retry helper similar to `app/pay.py`.",
+        "Updated `app/cart.py` (see `app/pay.py`).",
+        "Updated `app/cart.py`, no changes in `app/pay.py`.",
+    ],
+)
+def test_file_location_near_misses_are_not_claims(message):
+    assert ("file", "change", "app/pay.py") not in kinds(message)
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 

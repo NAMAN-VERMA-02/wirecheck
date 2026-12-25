@@ -385,8 +385,21 @@ _NEGATION = re.compile(
 )
 _ADD = r"(?:add(?:s|ed|ing)?|extract(?:s|ed)?|creat(?:e|es|ed|ing)|introduc(?:e|es|ed|ing)|implement(?:s|ed|ing)?|wr(?:ite|ites|ote|itten)|includ(?:e|es|ed))"
 _CHANGE = r"(?:updat(?:e|es|ed|ing)|modif(?:y|ies|ied)|chang(?:e|es|ed)|edit(?:s|ed)?|extend(?:s|ed)?|refactor(?:s|ed)?|revis(?:e|es|ed)|rewr(?:ite|ote|itten)|expand(?:s|ed)?|improv(?:e|es|ed)|document(?:s|ed)?)"
+_FIX = r"(?:fix(?:es|ed|ing)?|resolv(?:e|es|ed|ing)|patch(?:es|ed|ing)?|correct(?:s|ed|ing)?|simplif(?:y|ies|ied)|replac(?:e|es|ed|ing)|clean(?:s|ed|ing)?\s+up)"
 _REMOVE = r"(?:remov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|dropp?(?:s|ed)?|eliminat(?:e|es|ed))"
 _RENAME = r"(?:renam(?:e|es|ed|ing))"
+_LOC_PREPS = {
+    "add": r"to|into|in|inside|within",
+    "remove": r"from|in|inside|within|out\s+of",
+    "change": r"in|inside|within|to",
+}
+_NON_EDIT_BEFORE_PREP = re.compile(
+    r"\b(?:similar|equivalent|identical|close|related|compared|relative|same|"
+    r"see|like|as|refer(?:s|red|ring)?|point(?:s|ed|ing)?|link(?:s|ed|ing)?|"
+    r"defined|declared|found|shown|described|copied|imported|borrowed|adapted|"
+    r"taken|read|loaded|parsed|matching|used)\s*$",
+    re.IGNORECASE,
+)
 
 _TESTS = re.compile(
     rf"\b({_ADD}|{_CHANGE})\b(?:\s+\w+){{0,4}}?\s+(?:(\d+)\s+)?(?:new\s+)?(?:\w+\s+)?"
@@ -493,6 +506,61 @@ def _symbol_name(token: str) -> str | None:
     return last
 
 
+def _path_at(text: str, pos: int, code_spans: list[tuple[int, int, str]]) -> tuple[str, int] | None:
+    """Path starting at `pos` in `text` (and its end index), skipping URLs, commands and non-paths."""
+    span = next((s for s in code_spans if s[0] == pos), None)
+    if span is not None:
+        if " " in span[2] or "://" in span[2]:
+            return None
+        pm = _PATH.match(text, pos)
+        if pm is not None and pm.end() <= span[1]:
+            p = pm.group(1)
+            if p.lower() not in _NOT_PATHS:
+                return p, span[1]
+            return None
+        if (
+            any(unicodedata.category(ch).startswith("M") for ch in span[2])
+            and _PATH_END.search(span[2])
+            and span[2].lower() not in _NOT_PATHS
+        ):
+            return span[2], span[1]
+        return None
+    pm = _PATH.match(text, pos)
+    if pm is None:
+        return None
+    p = pm.group(1)
+    if p.lower() in _NOT_PATHS or "://" in text[max(0, pos - 8) : pos + 1]:
+        return None
+    return p, pm.end()
+
+
+def _location_files(rest: str, verb: str) -> list[str]:
+    """Files named as the target of an edit via a location preposition (`to`/`from`/`in`)."""
+    preps = _LOC_PREPS.get(verb)
+    if not preps:
+        return []
+    clause = _first_clause(rest)
+    code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(clause)]
+    masked = _CODE.sub(lambda m: "x" * len(m.group(0)), clause)
+    found: list[str] = []
+    prep_re = re.compile(rf"(?:^|\s)({preps})\s+(?:the\s+)?(?:file\s+|module\s+)?", re.IGNORECASE)
+    for m in prep_re.finditer(masked):
+        if _NON_EDIT_BEFORE_PREP.search(masked[: m.start()]):
+            continue
+        hit = _path_at(clause, m.end(), code_spans)
+        if hit is None:
+            continue
+        p, end = hit
+        found.append(p)
+        while conj := re.match(r"\s+and\s+(?:the\s+)?(?:file\s+|module\s+)?", masked[end:], re.IGNORECASE):
+            nxt = _path_at(clause, end + conj.end(), code_spans)
+            if nxt is None:
+                break
+            found.append(nxt[0])
+            end = nxt[1]
+    return found
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
@@ -531,7 +599,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             if m:
                 add(Claim("docs", no, st, verb="add", target=m.group(1).lower()))
         verb_m = re.match(
-            rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_REMOVE}|{_RENAME})\b(.*)$",
+            rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_FIX}|{_REMOVE}|{_RENAME})\b(.*)$",
             st,
             re.IGNORECASE,
         )
@@ -574,6 +642,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         cut = min(stop.start() if stop else len(rest), paren if paren >= 0 else len(rest))
         obj = rest[:cut]  # a path in parentheses is an aside, not the object of the verb
         code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
+        obj_files: set[str] = set()
         for pm in _PATH.finditer(obj):
             p = pm.group(1)
             span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
@@ -593,7 +662,11 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 obj[pm.end() :],
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
+            obj_files.add(p)
             add(Claim("file", no, st, verb=verb, target=p))
+        for p in _location_files(rest, verb):
+            if p not in obj_files:
+                add(Claim("file", no, st, verb="change", target=p))
         if verb in ("add", "remove"):
             for tok in _code_objects(rest):
                 name = _symbol_name(tok)
