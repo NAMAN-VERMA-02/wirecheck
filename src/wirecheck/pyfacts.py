@@ -255,14 +255,11 @@ def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
 
 
 _STUB_TEXT_RE = re.compile(
-    r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
-    r"|\bnot (?:yet )?implemented\b|\bnot implemented yet\b"
-    r"|\bunimplemented\b"
-    r"|\bto be implemented\b"
-    r"|\bimplement (?:this|me|later|here)\b",
-    re.IGNORECASE,
+    r"\bnot (?:yet )?implemented\b|\bto be implemented\b|\bimplement (?:this|me|later|here)\b", re.IGNORECASE
 )
-_STUB_TAG_RE = re.compile(r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])", re.IGNORECASE)
+# "todo.txt", "My TODO list" and a status "TODO" are normal values, "TODO: call the gateway" is not.
+_STUB_TAG_RE = re.compile(r"^\W*(?:TODO|FIXME)\s*[:(-]\s*\w")
+_BARE_TAG_RE = re.compile(r"^\W*(?:TODO|FIXME)\W*$")
 _HTTP_501_RE = re.compile(r"\b501\b")
 
 
@@ -270,11 +267,11 @@ def _str_literal(node: ast.expr | None) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
 
 
-def _is_stub_text(text: str) -> bool:
-    if not text or not _STUB_TEXT_RE.search(text):
-        return False
+def _is_stub_text(text: str, bare_tag: bool = True) -> bool:
+    if _STUB_TAG_RE.search(text) or bare_tag and _BARE_TAG_RE.search(text):
+        return True
     # "501 Not Implemented" in any phrasing is an intentional HTTP status, not a stub.
-    return not (_HTTP_501_RE.search(text) and not _STUB_TAG_RE.search(text))
+    return bool(_STUB_TEXT_RE.search(text)) and not _HTTP_501_RE.search(text)
 
 
 def _print_stub_text(call: ast.Call) -> str:
@@ -312,7 +309,7 @@ def stub_kind(node: FunctionNode) -> str:
             "builtins.NotImplemented",
         ):
             return "not-implemented"
-    if isinstance(stmt, ast.Return) and _is_stub_text(_str_literal(stmt.value)):
+    if isinstance(stmt, ast.Return) and _is_stub_text(_str_literal(stmt.value), bare_tag=False):
         return "return-stub"
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and _is_stub_text(_print_stub_text(stmt.value)):
         return "print-stub"
