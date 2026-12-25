@@ -631,12 +631,18 @@ def _names_attribute_error(node: ast.expr | None) -> bool:
     return _names_exception(node, {"AttributeError"})
 
 
+_ASSERTION_ERRORS = {"AssertionError", "Exception", "BaseException"}
+
+
 def _catches_assertion_error(node: ast.Try) -> bool:
     """A `try` whose handlers swallow a failed assertion (bare `except`, AssertionError, Exception...)."""
-    return any(
-        h.type is None or _names_exception(h.type, {"AssertionError", "Exception", "BaseException"})
-        for h in node.handlers
-    )
+    for h in node.handlers:
+        if h.type is None or _names_exception(h.type, _ASSERTION_ERRORS):
+            return not any(
+                isinstance(n, ast.Raise) or (isinstance(n, ast.Call) and dotted(n.func).rsplit(".", 1)[-1] == "fail")
+                for n in _walk_own(h.body)
+            )
+    return False
 
 
 def _suppresses_assertion_error(node: ast.With | ast.AsyncWith) -> bool:
@@ -646,7 +652,7 @@ def _suppresses_assertion_error(node: ast.With | ast.AsyncWith) -> bool:
         if (
             isinstance(call, ast.Call)
             and dotted(call.func).rsplit(".", 1)[-1] == "suppress"
-            and any(_names_exception(arg, {"AssertionError"}) for arg in call.args)
+            and any(_names_exception(arg, _ASSERTION_ERRORS) for arg in call.args)
         ):
             return True
     return False

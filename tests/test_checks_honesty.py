@@ -414,6 +414,7 @@ def test_wc403_assertions_removed(repo):
         "    with contextlib.suppress(AssertionError):\n"
         "        assert charge(1) == 100\n"
         "        assert charge(0) == 0\n",
+        "    with contextlib.suppress(Exception):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
     ],
 )
 def test_wc403_unreached_or_swallowed_assertions(repo, body):
@@ -430,6 +431,22 @@ def test_wc403_unreached_or_swallowed_assertions(repo, body):
         "    if charge(0) == 0:\n        return\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
         "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except ValueError:\n        pass\n",
         "    with contextlib.suppress(ValueError):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError:\n"
+        "        print('debug')\n"
+        "        raise\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError as e:\n"
+        "        raise RuntimeError('boom') from e\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError as e:\n"
+        "        pytest.fail(str(e))\n",
     ],
 )
 def test_wc403_silent_for_reached_assertions(repo, body):
