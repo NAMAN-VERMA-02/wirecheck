@@ -66,6 +66,7 @@ def test_wc101_import_of_missing_name(repo):
         ("  # wirecheck: ignore[unknown-member]", True),
         ("  # wirecheck: ignore [WC307]", True),
         ("  # wirecheck: ignore[WC101]", False),
+        ("  # wirecheck: ignore[unresolved-import]", False),
         ("  # wirecheck: ignore", False),
     ],
 )

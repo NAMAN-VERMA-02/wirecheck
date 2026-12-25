@@ -343,6 +343,7 @@ check off. They say so when the settings differ. New settings count there once t
 
 Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`). Put `# wirecheck: ignore-file`
 before the first statement to silence the whole file, or name the rules with `# wirecheck: ignore-file[WC105]`.
+The brackets take rule ids and names, such as `ignore[unknown-member]`.
 
 </details>
 
