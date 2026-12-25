@@ -1,5 +1,6 @@
 """Existence rules WC101–WC105: positives and the near misses that must stay silent."""
 
+import sys
 from textwrap import dedent
 
 import pytest
@@ -82,6 +83,70 @@ def test_wc101_silent_for_star_import_module(repo):
     repo.write({"app/reexport.py": "from app.users import *\n"}).commit("reexport")
     repo.write({"app/api.py": "from app.reexport import anything\n"})
     assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_importlib_import_module_of_missing_module(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                import importlib
+
+                importlib.import_module("app.users")
+                importlib.import_module("app.userz")
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "`app.userz` is not a module in this project" in f.message
+    assert "users" in f.hint
+    assert f.line == 4
+
+
+def test_wc101_import_module_exposed_directly_is_checked(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                from importlib import import_module
+
+                import_module("app.missing")
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "`app.missing` is not a module in this project" in f.message
+
+
+def test_wc101_silent_for_importlib_dynamic_relative_try_and_external_names(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                import importlib
+
+                name = "app.helpr"
+                importlib.import_module(name)
+                importlib.import_module(".helper")
+                importlib.import_module("app.users")
+                importlib.import_module("os.path")
+                try:
+                    importlib.import_module("app.missing")
+                except ImportError:
+                    pass
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize("guard", ["pytest.raises(ImportError)", "suppress(ModuleNotFoundError)"])
+def test_wc101_silent_when_the_import_is_expected_to_fail(repo, guard):
+    head = "import importlib\nfrom contextlib import suppress\n\nimport pytest\n\n"
+    repo.write(
+        {
+            "tests/test_gone.py": f"{head}with {guard}:\n    importlib.import_module('app.gone')\nwith {guard}:\n    import app.gone\n",
+            "tests/test_other.py": f"{head}with pytest.raises(ValueError):\n    importlib.import_module('app.gone')\n",
+        }
+    )
+    assert {f.path for f in findings_for(repo.check(), "WC101")} == {"tests/test_other.py"}
 
 
 # WC102 ------------------------------------------------------------------------------
@@ -321,11 +386,20 @@ def test_wc105_unchanged_lines_are_not_judged(repo):
     assert not findings_for(repo.check(), "WC105")
 
 
+def test_syntax_error_names_the_running_python(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": ""}).commit()
+    repo.write({"app/new.py": "x =\n"})
+    (f,) = findings_for(repo.check(), "WC100")
+    assert f.severity.value == "error" and f.line == 1
+    assert f"Python {sys.version_info.major}.{sys.version_info.minor} cannot parse this file" in f.message
+
+
 def test_syntax_error_already_present_at_base_is_information(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/old.py": "print 'py2'\n"}).commit()
     repo.write({"app/old.py": "print 'py2'\nx = 1\n"})
     (f,) = findings_for(repo.check(), "WC100")
     assert f.severity.value == "info" and f.line == 1
+    assert f"Python {sys.version_info.major}.{sys.version_info.minor}" in f.message
 
 
 def test_mixin_enums_and_suppressed_attribute_errors_are_silent(tmp_path):

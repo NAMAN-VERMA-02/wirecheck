@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- WC101 stays silent when the import is expected to fail: inside `with pytest.raises(ImportError)`,
+  `assertRaises(ImportError)` or `suppress(ImportError)`.
+- The JUnit report stays valid XML when a finding contains control characters, such as a terminal colour code.
+
 ## 0.4.0 (2026-12-25)
 
 **Important fixes**

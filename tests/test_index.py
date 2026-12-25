@@ -271,3 +271,26 @@ def test_int_and_str_enums_have_builtin_members():
     has = index_mod.ProjectIndex._builtin_has
     assert has("enum.IntEnum", "bit_length") and has("IntFlag", "bit_length") and has("StrEnum", "upper")
     assert not has("Enum", "upper") and has("Enum", "value")
+
+
+def test_cache_deferred_fields_are_positional_rows(tmp_path):
+    files = {"a.py": "def f(x):\n    return x\n\n\nVALUE = f(1)\n"}
+    first = make(tmp_path, files, use_cache=True)
+    first.save_cache()
+    raw = json.loads((tmp_path / ".wirecheck" / "cache.json").read_text(encoding="utf-8"))
+    for entry in raw["files"].values():
+        for field_name in ("attr_refs", "name_loads", "name_calls", "member_accesses"):
+            assert all(isinstance(row, list) for row in entry[field_name])
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert second.modules[name] == mod
+    # Reading a deferred list after a warm load gives the same records, and
+    # saving again without touching the rest keeps every fact.
+    assert [call.callee for call in second.modules["a"].name_calls] == ["f"]
+    second._cache_dirty = True
+    second.save_cache()
+    third = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert third.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert third.modules[name] == mod

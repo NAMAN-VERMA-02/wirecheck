@@ -7,6 +7,7 @@ Exit codes: 0 no findings at or above --fail-on, 1 findings at or above --fail-o
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -384,6 +385,16 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return mcp_main()
 
 
+def _escape_unprintable(stream) -> None:
+    """Print `\\u0928` for a letter the stream's encoding lacks, instead of failing.
+
+    A pipe on Windows uses a legacy code page such as cp1252. JSON, SARIF, GitLab and JUnit reports are pure ASCII
+    already. An error handler that the user chose (`PYTHONIOENCODING=cp1252:replace`) stays.
+    """
+    if isinstance(stream, io.TextIOWrapper) and stream.errors == "strict":
+        stream.reconfigure(errors="backslashreplace")
+
+
 # ------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     from .report import FORMATS
@@ -494,6 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     if (sys.argv[1:] if argv is None else argv) == ["statusline"]:
         return cmd_statusline()  # runs on every update of the status bar, so it skips what the parser loads
+    _escape_unprintable(sys.stdout)
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import sys
 from collections.abc import Iterator
 
 from ..model import Finding, Module, Severity
@@ -62,6 +63,7 @@ def _missing_module_hint(ctx: CheckContext, module: str, name: str | None) -> st
 
 def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
     """WC100: changed files that Python cannot parse (nothing else can be checked in them)."""
+    python = f"Python {sys.version_info.major}.{sys.version_info.minor}"
     for path in ctx.changes.changed_files:
         m = ctx.index.module_at(path)
         if m is None or not m.parse_error or ctx.is_test_data(path):
@@ -74,7 +76,7 @@ def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
                 Severity.INFO,
                 m,
                 line,
-                f"file still does not parse ({m.parse_error}, line {line}); it did not parse before the change either",
+                f"{python} cannot parse this file ({m.parse_error}, line {line}); it also failed before the change",
                 "wirecheck cannot check this file until it parses.",
             )
             continue
@@ -83,8 +85,8 @@ def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
             Severity.ERROR,
             m,
             line,
-            f"file does not parse: {m.parse_error} (line {line})",
-            "Fix the syntax error; no other rule can check this file until it parses.",
+            f"{python} cannot parse this file: {m.parse_error} (line {line})",
+            "If the project requires a newer Python, run wirecheck with that version. Otherwise, fix the syntax error.",
         )
 
 
@@ -209,6 +211,30 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     hint or f"Check `{target.path}` for the real name.",
                     f"{imp.module}.{imp.name}",
                 )
+
+        for dynamic in m.dynamic_import_calls:
+            if dynamic.in_try or not ctx.is_new_line(m, dynamic.line):
+                continue
+            module = dynamic.module
+            if not idx.is_project_module(module) or idx.resolve(module) is not None:
+                continue
+            parent_name, _, last = module.rpartition(".")
+            parent = idx.resolve(parent_name) if parent_name else None
+            if parent is not None and idx.module_defines(parent, last) is not False:
+                continue
+            if any(n.startswith(module + ".") for n in idx.modules):
+                continue
+            if unknowable_module(ctx, module):
+                continue
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                m,
+                dynamic.line,
+                f"`{module}` is not a module in this project",
+                did_you_mean(last, _children(ctx, parent_name)) or "Run `wirecheck map` to see the modules.",
+                module,
+            )
 
 
 def _tops_imported_before(ctx: CheckContext) -> set[str]:

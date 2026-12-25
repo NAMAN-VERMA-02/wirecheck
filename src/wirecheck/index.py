@@ -27,6 +27,7 @@ from .model import (
     AttrRef,
     CallSite,
     ClassInfo,
+    DynamicImport,
     ImportRef,
     Marker,
     MemberAccess,
@@ -43,7 +44,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 15
+_CACHE_SCHEMA = 18
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -883,20 +884,25 @@ class _Deferred(list):
         return (list, (list(self),))
 
 
-def _name_call(c: dict) -> NameCall:
-    return NameCall(c["callee"], CallSite(**c["call"]))
+def _call_site(row: list) -> CallSite:
+    return CallSite(line=row[0], nargs=row[1], kwnames=row[2], star=row[3], kwstar=row[4], expects_error=row[5])
 
 
-def _member_access(a: dict) -> MemberAccess:
-    return MemberAccess(**{**a, "call": CallSite(**a["call"]) if a["call"] else None})
+def _name_call(row: list) -> NameCall:
+    return NameCall(row[0], _call_site(row[1]))
+
+
+def _member_access(row: list) -> MemberAccess:
+    return MemberAccess(row[0], row[1], row[2], row[3], _call_site(row[4]) if row[4] else None)
 
 
 def _module_from_dict(d: dict) -> Module:
     d = dict(d)
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(**a))
-    d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(**n))
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
+    d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
+    d["dynamic_import_calls"] = [DynamicImport(**c) for c in d.get("dynamic_import_calls", [])]
     d["classes"] = {
         k: ClassInfo(
             **{
@@ -925,9 +931,24 @@ def _plain(value):
 
     Containers are copied shallowly and nested dataclasses become dicts, so the
     result can be dumped or turned back into a module while the original stays
-    untouched. An unloaded `_Deferred` list already holds plain dicts, so it
+    untouched. An unloaded `_Deferred` list already holds plain rows, so it
     serializes from those instead of materializing every object just to save.
+
+    The deferred fields are stored as positional rows, not one dict per
+    record. A warm run keeps those rows until a check reads them, and on a
+    large tree the dict form was most of the retained memory: hundreds of
+    thousands of small dicts with the same keys, where a row is one list.
     """
+    if isinstance(value, AttrRef):
+        return [value.base, value.attr, value.line]
+    if isinstance(value, NameUse):
+        return [value.name, value.line]
+    if isinstance(value, CallSite):
+        return [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
+    if isinstance(value, NameCall):
+        return [value.callee, _plain(value.call)]
+    if isinstance(value, MemberAccess):
+        return [value.receiver, value.type_expr, value.attr, value.line, _plain(value.call) if value.call else None]
     if isinstance(value, _Deferred):
         if value._make is not None:
             return list(value._raw)

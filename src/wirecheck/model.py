@@ -181,6 +181,15 @@ class ImportRef:
 
 
 @dataclass
+class DynamicImport:
+    """A literal module name passed to importlib.import_module()."""
+
+    module: str
+    line: int
+    in_try: bool = False
+
+
+@dataclass
 class AttrRef:
     base: str  # local name the attribute is read from
     attr: str
@@ -215,6 +224,7 @@ class Module:
     has_star_import: bool = False
     has_module_getattr: bool = False
     dynamic_imports: bool = False  # importlib / pkgutil / __import__ usage
+    dynamic_import_calls: list[DynamicImport] = field(default_factory=list)
     uses_logging: bool = False
     print_calls: list[int] = field(default_factory=list)
     bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`

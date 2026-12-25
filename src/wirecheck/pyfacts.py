@@ -272,6 +272,11 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
             if isinstance(test, ast.Constant) and bool(test.value):
                 continue  # `assert True` proves nothing
             asserts += 1
+        elif isinstance(sub, ast.Raise):
+            exc = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
+            name = dotted(exc)
+            if name in ("unittest.SkipTest", "SkipTest"):
+                skips.append(name)
         elif isinstance(sub, ast.Call):
             name = dotted(sub.func)
             last = name.rsplit(".", 1)[-1]
@@ -624,6 +629,24 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
         elts = first.elts if isinstance(first, ast.Tuple) else [first]
         if any(dotted(e).rsplit(".", 1)[-1] in _CALL_ERRORS for e in elts):
             return True
+    return False
+
+
+_IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+
+
+def expects_import_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(ImportError):`, `assertRaises(...)` or `suppress(...)`: the import may fail on purpose."""
+    for item in node.items:
+        call = item.context_expr
+        if not isinstance(call, ast.Call):
+            continue
+        if not dotted(call.func).rsplit(".", 1)[-1].startswith(("raises", "assertRaises", "suppress")):
+            continue
+        for arg in call.args:
+            elts = arg.elts if isinstance(arg, ast.Tuple) else [arg]
+            if any(dotted(e).rsplit(".", 1)[-1] in _IMPORT_ERRORS for e in elts):
+                return True
     return False
 
 

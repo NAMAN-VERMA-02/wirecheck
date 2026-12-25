@@ -222,6 +222,21 @@ def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
 
 
 # WC403 ------------------------------------------------------------------------------
+@pytest.mark.parametrize("exc", ["unittest.SkipTest('later')", "SkipTest('later')", "unittest.SkipTest", "SkipTest"])
+def test_wc403_raised_skip_added(repo, exc):
+    text = "import unittest\nfrom unittest import SkipTest\n" + dedent(BASE["tests/test_pay.py"])
+    repo.write({"tests/test_pay.py": text.replace("def test_charge():", f"def test_charge():\n    raise {exc}")})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "skipped" in f.message and f.severity.value == "error"
+
+
+def test_wc403_existing_raised_skip_stays_silent(repo):
+    text = "import unittest\n\ndef test_charge():\n    raise unittest.SkipTest('later')\n"
+    repo.write({"tests/test_pay.py": text}).commit()
+    repo.write({"tests/test_pay.py": text + "\n# Still waiting\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_skip_added(repo):
     repo.write(
         {

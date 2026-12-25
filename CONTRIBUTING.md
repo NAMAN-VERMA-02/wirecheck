@@ -10,6 +10,19 @@ A false error blocks someone's agent and gets the tool uninstalled.
 
 On your first pull request GitHub holds the tests until a maintainer starts them. You don't need to do anything.
 
+## Using AI tools
+AI tools are allowed, with three conditions:
+1. You understand every line you submit and can answer questions about it in the review.
+2. You ran the tests yourself, on your machine.
+3. The pull request says that you used AI, and for which part.
+
+Pull requests that nobody has read or run get closed.
+
+## Winter of Code Social
+wirecheck is part of [Winter of Code Social 2026](https://woc.codesocial.tech).
+- Register there first, otherwise your pull request earns no points.
+- Issues are marked `level 1`, `level 2` or `level 3`. A maintainer adds `wocs` and the final level to your pull request before the merge.
+
 ## Setup
 ```bash
 pip install -e ".[dev]"

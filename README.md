@@ -166,7 +166,7 @@ Other claims ("added tests", "created `retry.py`", "no breaking changes") are ch
 | **Codex and other MCP clients** | `wirecheck mcp`: four tools (check, context, contracts, lookup) |
 | **Git** | `wirecheck install git`, or the pre-commit framework (below): checks what you commit |
 | **Pull requests** | the GitHub Action (below): marks the lines and uploads SARIF |
-| **By hand** | `wirecheck check` with `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|markdown` |
+| **By hand** | `wirecheck check` with `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|junit\|markdown` |
 
 A loop guard lets the agent stop when it truly cannot fix an error.
 
@@ -259,23 +259,29 @@ shop/repo.py:
 | | [WC103 unresolved-module-attribute](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC103.md) | `utils.slugify_title()` when `utils` has no such function |
 | | [WC104 undefined-name](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC104.md) | a name used but never defined or imported |
 | | [WC105 unknown-member](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC105.md) | `self.repo.find_by_email()` when the repository class has `get_by_email` |
-| **Interface** | WC201 bad-call | wrong keyword, too many or missing arguments to a project function, method or class |
-| | WC202 broken-caller | a signature change that breaks call sites the change did not touch |
-| | WC203 dangling-reference | a renamed or deleted symbol or module that other files still use |
-| **Wiring** | WC301 orphan-symbol | a new function or class nothing uses (or only tests use) |
-| | WC302 unwired-module | a new module nothing imports and no entry point loads |
-| | WC303 missed-registration | a new module next to siblings that a hub registers, missing from the hub |
-| | WC304 co-change-missed | `models.py` changed, but `serializers.py`, which history says changes with it, did not |
-| | WC305 orphan-method | a new method nothing calls |
-| | WC306 duplicate-helper | a new function that is a copy of an existing one |
-| | WC307 reinvented-helper | a new function with the name and arity of an existing project function |
-| **Honesty** | WC401 placeholder-implementation | `pass`, `...` or `raise NotImplementedError` where the logic should be, including gutting an existing function |
-| | WC402 give-up-marker | "TODO", "in a real implementation…", "for simplicity", "... existing code ..." |
-| | WC403 test-weakened | skips added, assertions removed, tests deleted |
-| | WC404 test-special-casing | code that checks `PYTEST_CURRENT_TEST` or `"pytest" in sys.modules` |
+| **Interface** | [WC201 bad-call](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC201.md) | wrong keyword, too many or missing arguments to a project function, method or class |
+| | [WC202 broken-caller](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC202.md) | a signature change that breaks call sites the change did not touch |
+| | [WC203 dangling-reference](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC203.md) | a renamed or deleted symbol or module that other files still use |
+| **Wiring** | [WC301 orphan-symbol](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC301.md) | a new function or class nothing uses (or only tests use) |
+| | [WC302 unwired-module](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC302.md) | a new module nothing imports and no entry point loads |
+| | [WC303 missed-registration](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC303.md) | a new module next to siblings that a hub registers, missing from the hub |
+| | [WC304 co-change-missed](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC304.md) | `models.py` changed, but `serializers.py`, which history says changes with it, did not |
+| | [WC305 orphan-method](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC305.md) | a new method nothing calls |
+| | [WC306 duplicate-helper](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC306.md) | a new function that is a copy of an existing one |
+| | [WC307 reinvented-helper](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC307.md) | a new function with the name and arity of an existing project function |
+| **Honesty** | [WC401 placeholder-implementation](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC401.md) | `pass`, `...` or `raise NotImplementedError` where the logic should be, including gutting an existing function |
+| | [WC402 give-up-marker](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC402.md) | "TODO", "in a real implementation…", "for simplicity", "... existing code ..." |
+| | [WC403 test-weakened](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC403.md) | skips added, assertions removed, tests deleted |
+| | [WC404 test-special-casing](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC404.md) | code that checks `PYTEST_CURRENT_TEST` or `"pytest" in sys.modules` |
 | **Claims** | WC601 unbacked-claim | the agent's report claims work the change does not show: "Added tests" with no test file, "Created `retry.py`" with no such file, a symbol it never wrote (with the closest real name) |
 | | WC602 contradicted-claim | "All tests pass" when no test ran in the session, or the last run after the final edit failed; "No breaking changes" while a changed signature breaks callers |
-| **Style** | WC501–WC507 | naming, `print` in a logging codebase, bare `except`, import style, missing paired test, docstrings and type hints (the last two off by default) |
+| **Style** | [WC501 naming-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC501.md) | a new name that breaks the naming style the project uses |
+| | [WC502 print-in-logging-codebase](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC502.md) | `print()` in library code where the project logs |
+| | [WC503 bare-except-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC503.md) | a bare `except:` where the project catches named exceptions |
+| | [WC504 import-style-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC504.md) | a relative import where the project uses absolute imports, or the reverse |
+| | [WC505 missing-test](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC505.md) | a new module with no paired test file where the project pairs them |
+| | [WC506 docstring-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC506.md) | a new public function with no docstring where the project documents them (off by default) |
+| | [WC507 type-hint-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC507.md) | a new public function with no type hints where the project annotates them (off by default) |
 
 </details>
 
@@ -318,7 +324,16 @@ severity = { WC304 = "info" }
 entry_points = ["myapp/plugins/*"]      # files loaded by a framework, never "unwired"
 min_confidence = 0.8
 min_support = 8
+source_roots = ["src"]                  # folders holding top level packages; leave out to detect them
+exclude = ["generated/*"]               # paths to skip entirely
+tests = ["spec/*"]                      # extra paths to treat as tests
+decorated_is_wired = true               # a decorated function counts as registered; set false to report it
+known_packages = ["mycompany_lib"]      # import names to always accept, for WC102
 ```
+
+`exclude`, `entry_points` and `tests` add to the built in defaults. They do
+not replace them, so the usual folders such as `.venv` and `tests` stay
+covered when you add your own.
 
 Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`).
 

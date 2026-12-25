@@ -15,7 +15,17 @@ import tokenize
 import warnings
 
 from . import pyfacts
-from .model import AttrRef, ImportRef, Marker, MemberAccess, Module, NameCall, NameUse, Symbol
+from .model import (
+    AttrRef,
+    DynamicImport,
+    ImportRef,
+    Marker,
+    MemberAccess,
+    Module,
+    NameCall,
+    NameUse,
+    Symbol,
+)
 
 _SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
@@ -474,14 +484,17 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        may_fail = pyfacts.expects_import_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.try_depth -= may_fail
 
     visit_AsyncWith = visit_With
 
@@ -599,11 +612,41 @@ class _Collector(ast.NodeVisitor):
             self.mod.print_calls.append(node.lineno)
         if fname in _DYNAMIC_IMPORT_CALLS:
             self.mod.dynamic_imports = True
+        literal_import = self._import_module_literal(node)
+        if literal_import is not None:
+            self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
         if fname in ("getattr", "hasattr") and len(node.args) >= 2:
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 self.mod.string_refs.add(arg.value)
         self.generic_visit(node)
+
+    def _import_module_literal(self, node: ast.Call) -> str | None:
+        """The string argument of importlib.import_module() when it is a literal."""
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "import_module":
+            if not isinstance(func.value, ast.Name):
+                return None
+            importlib_names = {"importlib"} | {
+                imp.alias for imp in self.mod.imports if imp.module == "importlib" and imp.name is None
+            }
+            if func.value.id not in importlib_names:
+                return None
+        elif isinstance(func, ast.Name):
+            direct = {
+                imp.alias for imp in self.mod.imports if imp.module == "importlib" and imp.name == "import_module"
+            }
+            if func.id not in direct:
+                return None
+        else:
+            return None
+
+        arg = node.args[0] if node.args else None
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        if not arg.value or arg.value.startswith("."):
+            return None
+        return arg.value
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if node.value == "PYTEST_CURRENT_TEST":

@@ -90,6 +90,24 @@ def test_dotfiles_and_bullet_paths():
     assert ("file", "add", ".pre-commit-config.yaml") in got
 
 
+def test_backticked_non_ascii_paths_are_taken_whole():
+    # issue #137: Hindi vowel signs are not \w, so _PATH matched only the tail of the name.
+    assert kinds("Updated `app/नाम.py`") == [("file", "change", "app/नाम.py")]
+    assert kinds("Updated `app/café.py`") == [("file", "change", "app/café.py")]
+    assert bad("Updated `app/नाम.py`", ev(C.FileDiff("app/नाम.py", added=["x = 1"]))) == []
+    assert kinds("Added `tool run app/नाम.py`") == []
+
+
+def test_backticked_paths_without_combining_marks_keep_the_path_match():
+    # Only a match that starts after a combining mark takes the whole backticked text.
+    assert kinds("Updated `app\\x.py`") == [("file", "change", "x.py")]
+    assert kinds("Updated `src/**/x.py`") == [("file", "change", "x.py")]
+    assert kinds("Updated `--config=ruff.toml`") == [("file", "change", "ruff.toml")]
+    assert kinds("Updated `https://example.com/docs/x.py`") == []
+    assert bad("Updated `app\\x.py`", ev(C.FileDiff("x.py", added=["y = 1"]))) == []
+    assert bad("Updated `--config=ruff.toml`", ev(C.FileDiff("ruff.toml", added=["a = 1"]))) == []
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
@@ -418,6 +436,31 @@ def test_js_totals_decide_over_an_error_in_the_output(tmp_path):
 def test_every_known_runner_gets_past_the_quick_word_check(command):
     assert C._test_command(command)[1]
     assert C._test_command("npm run build") is None
+
+
+@pytest.mark.parametrize(
+    "command, output, status",
+    [
+        ("npm t", "Tests:       12 passed, 12 total", "backed"),
+        ("pnpm t", "Tests:       1 failed, 11 passed, 12 total", "contradicted"),
+        ("cargo t", "test result: ok. 9 passed; 0 failed; 0 ignored", "backed"),
+        ("nose2", "Ran 3 tests in 0.001s\n\nOK", "backed"),
+        ("python -m nose2 -v", "Ran 3 tests in 0.001s\n\nFAILED (failures=1)", "contradicted"),
+        ("behave", "3 scenarios passed, 0 failed, 0 skipped", "unknown"),
+        ("npx ava", "  3 tests passed", "unknown"),
+        ("npx cypress run", "All specs passed!", "unknown"),
+    ],
+)
+def test_short_and_less_common_test_commands_are_recognized(tmp_path, command, output, status):
+    assert _test_result(tmp_path, command, output) == status
+
+
+@pytest.mark.parametrize(
+    "command", ["cargo tree", "npm test-results", "npm trust", "npx cypress open", "javac Main.java"]
+)
+def test_commands_that_only_look_like_a_test_run(command):
+    found = C._test_command(command)
+    assert found is None or not found[1]
 
 
 def test_missing_result_is_not_a_failure(tmp_path):
