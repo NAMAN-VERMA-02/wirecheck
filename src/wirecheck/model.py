@@ -144,6 +144,7 @@ class NameCall:
 
     callee: str
     call: CallSite
+    arg_type: str = ""  # type of a plain-name first argument when known (kept for `replace` calls only)
 
 
 @dataclass

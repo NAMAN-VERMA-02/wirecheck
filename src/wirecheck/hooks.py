@@ -92,9 +92,30 @@ def _with_note(out: dict | None, note: str) -> dict | None:
     return {**(out or {}), "systemMessage": " ".join(filter(None, [(out or {}).get("systemMessage"), note]))}
 
 
+def _config_error_message(exc: SystemExit) -> str:
+    detail = (
+        exc.code.strip()
+        if isinstance(exc.code, str) and exc.code.strip()
+        else "wirecheck: could not read configuration"
+    )
+    return f"{detail}; nothing was checked."
+
+
+_CLAIM_RULES = frozenset({"WC601", "WC602"})
+
+
+def _finding_key(f: Any) -> str:
+    # Claim findings quote the report sentence in `message`, so rewording the same false claim
+    # must still hash to the same fingerprint for the Stop hook's loop guard. The evidence after the quote
+    # counts: "no test ran" and then "the tests failed" are two problems, even for the same claim.
+    if f.rule in _CLAIM_RULES and f.symbol:
+        return f"{f.rule}|{f.path}|{f.symbol}|{f.message.rpartition('), but ')[2]}"
+    return f"{f.rule}|{f.path}|{f.symbol}|{f.message}"
+
+
 def _fingerprint(result: Any, threshold: Severity) -> str:
     items = sorted(
-        f"{f.rule}|{f.path}|{f.symbol}|{f.message}"
+        _finding_key(f)
         for f in (getattr(result, "findings", []) or [])
         if Severity(str(f.severity)).rank >= threshold.rank
     )
@@ -198,7 +219,10 @@ def _full_gate(payload: dict, message: Any, transcript: Any, make_payload: Any, 
 
     root = find_repo_root(payload.get("cwd") or os.getcwd())
     base = _start_of_work(root, session)
-    cfg, changed = config_before(root, base)  # the agent must not switch its own check off
+    try:
+        cfg, changed = config_before(root, base)  # the agent must not switch its own check off
+    except SystemExit as exc:
+        return {"systemMessage": _config_error_message(exc)}
     note = _OLD_SETTINGS if changed else ""
     threshold = cfg.fail_on
     result = engine.run_check(
@@ -265,7 +289,7 @@ def gemini_after_agent(payload: dict) -> dict | None:
     )
 
 
-def _post_tool(payload: dict, make_payload: Any, session: str) -> dict | None:
+def _post_tool(payload: dict, make_payload: Any, session: str, error_key: str = "systemMessage") -> dict | None:
     """Fast per-file check of the file a file-writing tool just touched."""
     tool_input = payload.get("tool_input") or {}
     file_path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path")
@@ -288,7 +312,10 @@ def _post_tool(payload: dict, make_payload: Any, session: str) -> dict | None:
 
     _remember_start(root, session)
 
-    cfg, _ = config_before(root, _start_of_work(root, session))
+    try:
+        cfg, _ = config_before(root, _start_of_work(root, session))
+    except SystemExit as exc:
+        return {error_key: _config_error_message(exc)}
     result = engine.run_check(root, config=cfg, paths=[rel], rules=set(engine.FAST_RULES), include_contracts=False)
     return make_payload(result)
 
@@ -326,7 +353,11 @@ def cursor_stop(payload: dict) -> dict | None:
     root = find_repo_root(_cursor_workspace(payload))
     session = _session(payload, "cursor:", "conversation_id")
     base = _start_of_work(root, session)
-    cfg, _ = config_before(root, base)  # Cursor has no message for the user, so nothing is said about new settings
+    try:
+        cfg, _ = config_before(root, base)  # Cursor has no message for the user, so nothing is said about new settings
+    except SystemExit as exc:
+        sys.stderr.write(_config_error_message(exc) + "\n")
+        return None
     result = engine.run_check(root, base, config=cfg, include_contracts=False)
     out = report.cursor_stop_payload(result, cfg.fail_on)
     state = _load_state(root)
@@ -340,7 +371,12 @@ def cursor_after_file_edit(payload: dict) -> dict | None:
     from . import report
 
     edit = {"cwd": str(_cursor_workspace(payload)), "tool_input": {"file_path": payload.get("file_path")}}
-    return _post_tool(edit, report.cursor_after_file_edit_payload, _session(payload, "cursor:", "conversation_id"))
+    return _post_tool(
+        edit,
+        report.cursor_after_file_edit_payload,
+        _session(payload, "cursor:", "conversation_id"),
+        error_key="additional_context",
+    )
 
 
 HOOKS = {

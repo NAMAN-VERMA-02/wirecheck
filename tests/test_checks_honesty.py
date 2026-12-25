@@ -222,6 +222,116 @@ def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
     assert f.severity.value == "info" and f.line > 2
 
 
+def test_wc402_moved_todo_indented_deeper_stays_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                # TODO: speed this up
+                return 1
+            """
+        )
+    ).commit("todo")
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                if fast:
+                    #   TODO: speed this up
+                    return 1
+                return 0
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_moved_todo_to_another_file_stays_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                # TODO: speed this up
+                return 1
+            """
+        )
+    ).commit("todo")
+    repo.write(
+        {
+            "app/pay.py": dedent(BASE["app/pay.py"]),
+            "app/fast.py": dedent(
+                """
+                def load(fast):
+                    # TODO: speed this up
+                    return 1
+                """
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_duplicate_and_really_new_todo_are_reported(repo):
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                # TODO: speed this up
+                return 1
+            """
+        )
+    ).commit("todo")
+    # Existing TODO indented deeper + a second identical TODO = 1 new TODO.
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                if fast:
+                    # TODO: speed this up
+                    return 1
+                # TODO: speed this up
+                return 0
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 1 and "speed this up" in found[0].message
+
+    # Existing TODO untouched + a second identical TODO = 1 new TODO.
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                # TODO: speed this up
+                return 1
+
+
+            def reload():
+                # TODO: speed this up
+                return 2
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 1 and "speed this up" in found[0].message
+
+    # Existing TODO moved deeper + a genuinely new TODO = only the new one is reported.
+    repo.write(
+        _pay(
+            """
+            def load(fast):
+                if fast:
+                    # TODO: speed this up
+                    return 1
+                # TODO: add retries
+                return 0
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC402")
+    assert "add retries" in f.message
+
+
 # WC403 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("exc", ["unittest.SkipTest('later')", "SkipTest('later')", "unittest.SkipTest", "SkipTest"])
 def test_wc403_raised_skip_added(repo, exc):
