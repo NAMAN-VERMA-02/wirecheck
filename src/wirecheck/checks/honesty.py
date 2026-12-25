@@ -271,7 +271,12 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                         qual,
                     )
                 continue
-            added_skips = [s for s in new.test_skips if s not in old.test_skips]
+            # A skip that is now inside an `if` runs less often than before, so it is not new.
+            added_skips = [
+                s
+                for s in new.test_skips
+                if s not in old.test_skips and s.removeprefix(pyfacts.SKIP_IN_IF) not in old.test_skips
+            ]
             # A direct module skip and a pre-existing unconditional mark do not newly skip a test.
             # Leave the comparisons of existing non-module markers, skipif and xfail unchanged.
             module_skip = pyfacts.PYTEST_MODULE_SKIP
@@ -281,7 +286,10 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 added_skips.remove(module_skip)
             if added_skips:
                 # `skipif(sys.platform == ...)` is routine; an unconditional skip or xfail hides a failure.
-                conditional = all(s.rsplit(".", 1)[-1] in ("skipif", "skipIf", "skipUnless") for s in added_skips)
+                conditional = all(
+                    s.startswith(pyfacts.SKIP_IN_IF) or s.rsplit(".", 1)[-1] in ("skipif", "skipIf", "skipUnless")
+                    for s in added_skips
+                )
                 yield finding(
                     "WC403",
                     Severity.WARNING if conditional else Severity.ERROR,

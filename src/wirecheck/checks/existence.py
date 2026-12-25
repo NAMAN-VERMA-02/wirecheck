@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import os
 import sys
 from collections.abc import Iterator
 
@@ -95,8 +96,19 @@ def _candidate_paths(ctx: CheckContext, dotted: str) -> list[str]:
     out = []
     for sr in ctx.index.source_roots:
         base = rel if sr == "." else f"{sr}/{rel}"
-        out += [f"{base}.py", f"{base}/__init__.py", f"{base}.pyi"]
+        out += [f"{base}.py", f"{base}/__init__.py", f"{base}.pyi", f"{base}.pyx"]
     return out
+
+
+def _same_case(ctx: CheckContext, rel: str) -> bool:
+    """Windows and macOS find `app/users.py` for `app/Users.py`; Python does not import it."""
+    path = ctx.index.root / rel
+    return ctx.index.staged_tree is not None or path.name in os.listdir(path.parent)
+
+
+def _on_disk(ctx: CheckContext, dotted: str) -> bool:
+    """The module has a file, though perhaps one we do not read: Cython, a lone stub, or an excluded file."""
+    return any(ctx.index.has_file(p) and _same_case(ctx, p) for p in _candidate_paths(ctx, dotted))
 
 
 def files_for_module(ctx: CheckContext, dotted: str) -> list[str]:
@@ -114,7 +126,8 @@ def files_for_module(ctx: CheckContext, dotted: str) -> list[str]:
 def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
     """True when some file that may be `dotted` defines `name`, or has `name` as a submodule."""
     idx = ctx.index
-    if files_for_module(ctx, f"{dotted}.{name}"):
+    submodule = f"{dotted}.{name}"
+    if files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
         return True
     for path in files_for_module(ctx, dotted):
         mod = idx.by_path.get(path)
@@ -132,10 +145,9 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
         return True  # e.g. `poetry.core` from the declared `poetry-core`, inside the `poetry` project
     if files_for_module(ctx, dotted):
         return True  # the file exists under a source root we did not detect (monorepos)
-    paths = _candidate_paths(ctx, dotted)
-    if any(ctx.index.has_file(p) for p in paths):
+    if _on_disk(ctx, dotted):
         return True  # on disk but not indexed (excluded, too large, untracked by choice)
-    return ctx.index.is_ignored(paths)  # generated code such as protobuf or schema classes
+    return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
@@ -336,6 +348,8 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             if idx.module_defines(target, ref.attr) is not False or ref.attr in idx.foreign_attr_stores:
                 continue  # defined, unknowable, or assigned onto some object at runtime
+            if _on_disk(ctx, f"{target.name}.{ref.attr}"):
+                continue  # a submodule we cannot read, e.g. `app/fast.pyx`
             if ctx.deps.is_external(target.name.split(".")[0]):
                 continue  # the name may refer to a third-party library rather than this module
             reported.add((ref.base, ref.attr))

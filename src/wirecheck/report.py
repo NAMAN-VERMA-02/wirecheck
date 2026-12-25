@@ -335,7 +335,9 @@ def render_junit(result: Any) -> str:
             out = ET.SubElement(case, "system-out")
             out.text = f"{_severity(f).value}: {detail}"
     ET.indent(suites, space="  ")
-    return _NOT_XML_RE.sub("\ufffd", ET.tostring(suites, encoding="unicode", xml_declaration=True)) + "\n"
+    text = _NOT_XML_RE.sub("\ufffd", ET.tostring(suites, encoding="unicode", xml_declaration=True))
+    # Pure ASCII with character references, like the JSON formats: valid whatever encoding the output gets.
+    return text.encode("ascii", "xmlcharrefreplace").decode("ascii") + "\n"
 
 
 # ------------------------------------------------------------------- github

@@ -211,6 +211,7 @@ class _Collector(ast.NodeVisitor):
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
+        self.own_name = ""  # the module-level function whose body is being read
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -297,10 +298,14 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        if self._at_top:
+            self.own_name = node.name
         self.func_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.func_depth -= 1
+        if self._at_top:
+            self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
         self.guards.pop()
@@ -531,10 +536,15 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     # -- names ----------------------------------------------------------------
+    def _is_recursion(self, name: str) -> bool:
+        """The function being read names itself, and not a parameter, local or import of the same name."""
+        return name == self.own_name and not any(name in env for env in self.envs[1:])
+
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
             self.mod.name_loads.append(NameUse(node.id, node.lineno))
-            self.mod.referenced_names.add(node.id)
+            if not self._is_recursion(node.id):
+                self.mod.referenced_names.add(node.id)
             if node.id in ("logger", "log", "_logger", "LOGGER", "_log"):
                 self.mod.uses_logging = True
         else:
@@ -649,8 +659,8 @@ class _Collector(ast.NodeVisitor):
         return arg.value
 
     def visit_Constant(self, node: ast.Constant) -> None:
-        if node.value == "PYTEST_CURRENT_TEST":
-            self.mod.markers.append(Marker(node.lineno, "test-special-case", "PYTEST_CURRENT_TEST"))
+        if node.value in pyfacts.PYTEST_ENV_VARS:
+            self.mod.markers.append(Marker(node.lineno, "test-special-case", node.value))
         if isinstance(node.value, str) and len(node.value) <= 300:
             self.mod.string_refs.update(_IDENT_RE.findall(node.value))
 

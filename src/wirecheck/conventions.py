@@ -125,7 +125,8 @@ def _library_modules(index: ProjectIndex, exclude_paths: set[str]) -> list[Modul
     return out
 
 
-def _test_name_candidates(module_path: str) -> set[str]:
+def test_name_candidates(module_path: str) -> set[str]:
+    """Names a test file of the module may have, for learning the habit and for judging a new module."""
     stem = PurePosixPath(module_path).stem
     return {f"test_{stem}.py", f"{stem}_test.py", f"tests_{stem}.py"}
 
@@ -205,7 +206,7 @@ def mine(index: ProjectIndex, exclude_paths: set[str] | None = None) -> Conventi
             continue
         if len(m.top_level()) == 0:
             continue
-        pairing["paired" if _test_name_candidates(m.path) & test_names else "unpaired"] += 1
+        pairing["paired" if test_name_candidates(m.path) & test_names else "unpaired"] += 1
     c = _majority(pairing, "tests.per_module")
     if c:
         conv.items[c.key] = c

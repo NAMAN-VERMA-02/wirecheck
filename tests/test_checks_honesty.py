@@ -371,6 +371,55 @@ def test_wc403_module_skip_only_newly_skips_tests(repo, decorator, expected):
     assert all(f.severity.value == "error" for f in hits)
 
 
+def _charge_with(first_lines: str) -> dict[str, str]:
+    text = "import sys\nimport unittest\n" + dedent(BASE["tests/test_pay.py"])
+    return {"tests/test_pay.py": text.replace("def test_charge():\n", f"def test_charge():\n{first_lines}\n")}
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "    if sys.platform == 'win32':\n        pytest.skip('posix only')",
+        "    if sys.platform == 'linux':\n        pass\n    else:\n        pytest.skip('linux only')",
+        "    if sys.platform == 'win32':\n        with open('x'):\n            pytest.skip('posix only')",
+        "    if sys.platform == 'win32':\n        raise unittest.SkipTest('posix only')",
+    ],
+    ids=["if", "else", "nested", "raise"],
+)
+def test_wc403_skip_inside_an_if_is_a_warning(repo, lines):
+    repo.write(_charge_with(lines))
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "now skipped (if: " in f.message and f.severity.value == "warning"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "    pytest.skip('later')",
+        "    if True:\n        pytest.skip('later')",
+        "    if sys.platform == 'win32':\n        pytest.skip('posix only')\n    pytest.skip('later')",
+        "    if sys.platform == 'win32':\n        print()\n    pytest.skip('later')",
+    ],
+    ids=["direct", "if True", "both", "after an if"],
+)
+def test_wc403_skip_that_always_applies_stays_an_error(repo, lines):
+    repo.write(_charge_with(lines))
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "now skipped" in f.message and f.severity.value == "error"
+
+
+def test_wc403_skip_moves_out_of_or_into_an_if(repo):
+    inside = _charge_with("    if sys.platform == 'win32':\n        pytest.skip('posix only')")
+    always = _charge_with("    pytest.skip('posix only')")
+    repo.write(inside).commit("conditional")
+    repo.write(always)
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "now skipped (pytest.skip)" in f.message and f.severity.value == "error"
+    repo.commit("always")
+    repo.write(inside)  # skips less often than before
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_reparses_stale_module_skip_cache(repo):
     text = dedent(BASE["tests/test_pay.py"])
     repo.write(
@@ -405,6 +454,73 @@ def test_wc403_assertions_removed(repo):
     assert "2 -> 0" in f.message and f.severity.value == "error"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    return\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except AssertionError:\n        pass\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except:\n        pass\n",
+        "    with contextlib.suppress(AssertionError):\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n",
+        "    with contextlib.suppress(Exception):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+    ],
+)
+def test_wc403_unreached_or_swallowed_assertions(repo, body):
+    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
+    repo.write({"tests/test_pay.py": text})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "2 -> 0" in f.message and f.severity.value == "error"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    if charge(0) == 0:\n        return\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except ValueError:\n        pass\n",
+        "    with contextlib.suppress(ValueError):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError:\n"
+        "        print('debug')\n"
+        "        raise\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError as e:\n"
+        "        raise RuntimeError('boom') from e\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError as e:\n"
+        "        pytest.fail(str(e))\n",
+    ],
+)
+def test_wc403_silent_for_reached_assertions(repo, body):
+    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
+    repo.write({"tests/test_pay.py": text})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    return\n    assert charge(1) == 100\n",
+        "    try:\n        assert charge(1) == 100\n    except AssertionError:\n        pass\n",
+        "    with contextlib.suppress(AssertionError):\n        assert charge(1) == 100\n",
+    ],
+)
+def test_wc403_silent_when_assertion_was_already_hidden(tmp_path, body):
+    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
+    repo = Repo(tmp_path).write({**BASE, "tests/test_pay.py": text}).commit()
+    repo.write({"tests/test_pay.py": text + "\n# touched\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_test_deleted(repo):
     text = dedent(BASE["tests/test_pay.py"])
     repo.write({"tests/test_pay.py": text[: text.index("def test_negative")]})
@@ -421,13 +537,14 @@ def test_wc403_silent_for_added_assertions_and_renames(repo):
 
 
 # WC404 ------------------------------------------------------------------------------
-def test_wc404_test_special_case(repo):
+@pytest.mark.parametrize("name", ["PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"])
+def test_wc404_test_special_case(repo, name):
     repo.write(
         {
             "app/pay.py": "import os, sys\n\n"
             + dedent(BASE["app/pay.py"]).replace(
                 "    return amount * 100",
-                "    if os.environ.get('PYTEST_CURRENT_TEST'):\n        return 100\n    return amount * 100",
+                f"    if os.environ.get('{name}'):\n        return 100\n    return amount * 100",
             )
         }
     )
@@ -435,11 +552,12 @@ def test_wc404_test_special_case(repo):
     assert f.severity.value == "error"
 
 
-def test_wc404_silent_in_conftest_and_tests(repo):
+@pytest.mark.parametrize("name", ["PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"])
+def test_wc404_silent_in_conftest_and_tests(repo, name):
     repo.write(
         {
-            "conftest.py": "import os\nX = os.environ.get('PYTEST_CURRENT_TEST')\n",
-            "tests/test_env.py": "import sys\n\ndef test_x():\n    assert 'pytest' in sys.modules\n",
+            "conftest.py": f"import os\nX = os.environ.get('{name}')\n",
+            "tests/test_env.py": f"import os, sys\nX = os.getenv('{name}')\n\ndef test_x():\n    assert 'pytest' in sys.modules\n",
         }
     )
     assert not findings_for(repo.check(), "WC404")

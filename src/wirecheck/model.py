@@ -218,7 +218,8 @@ class Module:
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
-    referenced_names: set[str] = field(default_factory=set)  # every identifier read (names and attrs)
+    # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
+    referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
     dunder_all: list[str] | None = None
     has_star_import: bool = False

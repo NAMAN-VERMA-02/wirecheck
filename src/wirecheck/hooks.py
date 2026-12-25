@@ -63,7 +63,8 @@ def git_toplevel(start: Path | str) -> Path | None:
         out = subprocess.run(
             ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -142,7 +143,11 @@ def _remember_start(root: Path, session: str) -> None:
     if "base" in entry:
         return
     out = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"], capture_output=True, text=True, timeout=15
+        ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
     )
     if out.returncode == 0:
         state[session] = {**entry, "base": out.stdout.strip()}
@@ -544,7 +549,8 @@ def _git_hooks_dir(root: Path) -> Path:
         out = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--git-path", "hooks"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
             timeout=15,
         )
         if out.returncode == 0 and out.stdout.strip():
@@ -575,7 +581,11 @@ def install_git(root: Path, force: bool = False, command: str | None = None) -> 
         if GIT_HOOK_MARKER not in existing and not force:
             raise FileExistsError(f"{path} exists and was not written by wirecheck; re-run with --force to replace it")
         backup = path.with_name(path.name + ".bak")
-        _atomic_write(backup, existing, mode=0o755)
+        n = 1
+        while backup.exists():  # an older backup may be the user's own hook
+            n += 1
+            backup = path.with_name(f"{path.name}.bak{n}")
+        shutil.copy2(path, backup)
     hooks_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, script, mode=0o755)
     return InstallResult(path, True, f"installed pre-commit hook at {path}", backup)
