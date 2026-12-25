@@ -639,6 +639,25 @@ def test_conda_extra_filenames_are_declared(tmp_path, filename):
     assert "conda-forge" not in names
 
 
+def test_conda_lists_without_indentation_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "environment.yml": """
+                channels:
+                - conda-forge
+                dependencies:
+                - numpy=1.2
+                - pip:
+                  - httpx
+                """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"numpy", "httpx"} <= names
+    assert "conda-forge" not in names
+
+
 def test_conda_short_form_dependencies_are_declared(tmp_path):
     write(
         tmp_path,

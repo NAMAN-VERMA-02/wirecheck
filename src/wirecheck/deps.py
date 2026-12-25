@@ -317,7 +317,7 @@ def _conda_dependencies(text: str) -> set[str]:
         if flow_depth > 0:
             consume_flow(stripped)
             continue
-        if not raw[:1].isspace():
+        if not raw[:1].isspace() and not stripped.startswith("-"):  # list items need no indentation
             if stripped.startswith("dependencies:"):
                 rest = stripped[len("dependencies:") :].strip()
                 if rest.startswith("["):
