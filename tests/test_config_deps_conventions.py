@@ -475,6 +475,65 @@ def test_requirements_include_in_staged_tree(tmp_path):
     assert {"polars", "duckdb"} <= oracle.declared
 
 
+_SETUPTOOLS_DYNAMIC = {
+    "pyproject.toml": """
+        [project]
+        name = "shop"
+        dynamic = ["dependencies", "optional-dependencies"]
+
+        [tool.setuptools.dynamic]
+        dependencies = {file = ["deps/base.txt", "deps/extra"]}
+
+        [tool.setuptools.dynamic.optional-dependencies]
+        dev = {file = "deps/dev.txt"}
+    """,
+    "deps/base.txt": "polars>=1\n-r nested.txt\n",
+    "deps/nested.txt": "httpx\n",
+    "deps/extra": "duckdb\n",
+    "deps/dev.txt": "black\n",
+    "deps/unlisted.txt": "should_not_be_read\n",
+}
+
+
+def test_setuptools_dynamic_dependency_files(tmp_path):
+    write(tmp_path, _SETUPTOOLS_DYNAMIC)
+    assert declared_distributions(tmp_path) == {"polars", "httpx", "duckdb", "black"}
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        'dependencies = {file = "../outside.txt"}',
+        'dependencies = {file = ["missing.txt", 3]}',
+        "dependencies = {file = 3}",
+        'dependencies = {attr = "shop.DEPS"}',
+        "dependencies = 3",
+        "optional-dependencies = 3",
+        "optional-dependencies = {dev = 3}",
+    ],
+)
+def test_setuptools_dynamic_table_without_a_readable_file(tmp_path, table):
+    root = tmp_path / "repo"
+    write(tmp_path, {"outside.txt": "should_not_be_read\n"})
+    write(root, {"pyproject.toml": f"[project]\ndependencies = ['click']\n[tool.setuptools.dynamic]\n{table}\n"})
+    assert declared_distributions(root) == {"click"}
+
+
+@pytest.mark.parametrize("folder", ["", "packages/shop/"])
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_setuptools_dynamic_dependencies_are_declared(tmp_path, folder, staged):
+    files = {"app/__init__.py": "", "app/a.py": "X = 1\n"}
+    for path, text in _SETUPTOOLS_DYNAMIC.items():
+        files[folder + path] = text.replace("polars", "first_fake_pkg").replace("duckdb", "second_fake_pkg")
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\nimport third_fake_pkg\n"})
+    repo.git("add", "-A")
+    if staged:  # the files must come from the git index
+        repo.delete(folder + "deps/base.txt", folder + "deps/extra")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "third_fake_pkg"
+
+
 def test_dependency_classification(tmp_path):
     write(tmp_path, {"requirements.txt": "pyyaml\nscikit-learn\n"})
     oracle = DependencyOracle(tmp_path, {"myproj"})

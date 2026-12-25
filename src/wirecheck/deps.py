@@ -151,6 +151,32 @@ def _requirement_includes(text: str) -> list[str]:
     return out
 
 
+def _setuptools_requirement_files(pyproject: str) -> list[str]:
+    """Files behind `dependencies = {file = [...]}` in `[tool.setuptools.dynamic]`, and its optional dependencies."""
+    try:
+        table = tomllib.loads(pyproject).get("tool", {})
+    except tomllib.TOMLDecodeError:
+        return []
+    for key in ("setuptools", "dynamic"):
+        table = table.get(key) if isinstance(table, dict) else None
+    if not isinstance(table, dict):
+        return []
+    optional = table.get("optional-dependencies")
+    out: list[str] = []
+    for source in [table.get("dependencies"), *(optional.values() if isinstance(optional, dict) else ())]:
+        files = source.get("file") if isinstance(source, dict) else None
+        files = [files] if isinstance(files, str) else files
+        out += [f for f in files if isinstance(f, str) and f] if isinstance(files, list) else []
+    return out
+
+
+def _included_files(path: str, text: str) -> list[str]:
+    """Requirements files that a manifest points to, relative to its directory."""
+    if PurePosixPath(path).name == "pyproject.toml":
+        return _setuptools_requirement_files(text)
+    return _requirement_includes(text)
+
+
 def _names_from_requirements(lines: list[str]) -> set[str]:
     out: set[str] = set()
     for raw in lines:
@@ -228,14 +254,14 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
                 rel = path.relative_to(root).as_posix()
                 text = decode_text(path.read_bytes())
                 texts[rel] = text
-                if rel.endswith((".txt", ".in", ".lock")):
+                if rel.endswith((".txt", ".in", ".lock")) or rel == "pyproject.toml":
                     resolved = path.resolve()
                     if resolved not in seen:
                         seen.add(resolved)
                         pending.append((resolved, text))
     while pending:
         current, text = pending.pop()
-        for inc in _requirement_includes(text):
+        for inc in _included_files(current.name, text):
             candidate = (current.parent / inc).resolve()
             try:
                 inc_rel = candidate.relative_to(root_resolved).as_posix()
@@ -296,11 +322,13 @@ def declared_distributions(root: Path) -> set[str]:
 def _parse_manifests(files: dict[str, str]) -> set[str]:
     names: set[str] = set()
     hatch_envs: object = None
+    dynamic: tuple[str, ...] = ()  # requirements files whatever their extension
     if "pyproject.toml" in files:
         try:
             data = tomllib.loads(files["pyproject.toml"])
         except (tomllib.TOMLDecodeError, OSError):
             data = {}
+        dynamic = tuple(posixpath.normpath(f) for f in _setuptools_requirement_files(files["pyproject.toml"]))
         project = data.get("project", {})
         names |= _walk_dep_tables(project.get("dependencies", []))
         for group in project.get("optional-dependencies", {}).values():
@@ -331,7 +359,8 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
             hatch_envs = None  # cannot trust potentially superseded embedded declarations
     names |= _hatch_env_dependencies(hatch_envs)
     for path, text in files.items():
-        if path.endswith((".txt", ".in", ".lock")):
+        # The path may start at the repository root, above this manifest's directory.
+        if path.endswith((".txt", ".in", ".lock")) or f"/{path}".endswith(tuple(f"/{f}" for f in dynamic)):
             names |= _names_from_requirements(text.splitlines())
     if "setup.cfg" in files:
         config = configparser.ConfigParser(interpolation=None)
@@ -425,14 +454,14 @@ class DependencyOracle:
         for rel, text in loaded.items():
             parent, name = selected[rel]
             groups.setdefault(parent, {})[name] = text
-            if name.endswith((".txt", ".in", ".lock")):
+            if name.endswith((".txt", ".in", ".lock")) or name == "pyproject.toml":
                 visited.add((parent, rel))
                 pending.append((parent, rel, text))
         while pending:
             parent, rel, text = pending.pop()
             base = PurePosixPath(rel).parent
             to_read: list[str] = []
-            for inc in _requirement_includes(text):
+            for inc in _included_files(rel, text):
                 inc_path = PurePosixPath(posixpath.normpath((base / inc).as_posix()))
                 if inc_path.is_absolute() or ".." in inc_path.parts:
                     continue  # outside repository
@@ -444,7 +473,7 @@ class DependencyOracle:
                     to_read.append(inc_rel)
             if to_read:
                 loaded.update(self.staged_tree.read(to_read))
-            for inc in _requirement_includes(text):
+            for inc in _included_files(rel, text):
                 inc_path = PurePosixPath(posixpath.normpath((base / inc).as_posix()))
                 if inc_path.is_absolute() or ".." in inc_path.parts:
                     continue

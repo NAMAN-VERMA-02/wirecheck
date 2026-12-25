@@ -104,6 +104,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
 PYTEST_MODULE_SKIP = "module: pytest.skip"
+SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
 
 
 def dotted(node: ast.AST | None) -> str:
@@ -278,17 +279,27 @@ def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
 
 
 def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
-    """(number of meaningful assertions, skip / xfail markers) for a test function."""
+    """(number of meaningful assertions, skip / xfail markers) for a test function.
+
+    A skip in the body that only runs inside an `if` is marked as `if: pytest.skip`.
+    """
     skips = []
     for deco in node.decorator_list:
         name = dotted(deco.func if isinstance(deco, ast.Call) else deco)
         if name.rsplit(".", 1)[-1] in SKIP_NAMES:
             skips.append(name)
+    in_if = {
+        id(sub)
+        for branch in _walk_own(node.body)
+        if isinstance(branch, ast.If) and not isinstance(branch.test, ast.Constant)  # `if True:` is no condition
+        for sub in _walk_own(branch.body + branch.orelse)
+    }
     ignored = _unreachable_assertions(node.body)
     asserts = 0
     for sub in _walk_own(node.body):
         if id(sub) in ignored:
             continue
+        prefix = SKIP_IN_IF if id(sub) in in_if else ""
         if isinstance(sub, ast.Assert):
             test = sub.test
             if isinstance(test, ast.Constant) and bool(test.value):
@@ -298,12 +309,12 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
             exc = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
             name = dotted(exc)
             if name in ("unittest.SkipTest", "SkipTest"):
-                skips.append(name)
+                skips.append(prefix + name)
         elif isinstance(sub, ast.Call):
             name = dotted(sub.func)
             last = name.rsplit(".", 1)[-1]
             if last in ("skip", "skipTest", "xfail"):
-                skips.append(name or last)
+                skips.append(prefix + (name or last))
             elif last.startswith("assert") or last in ("raises", "warns", "fail", "expect"):
                 asserts += 1
         elif isinstance(sub, ast.withitem):

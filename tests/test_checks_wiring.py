@@ -61,6 +61,48 @@ def test_wc301_only_tests_use_it_is_info(repo):
     assert f.severity.value == "info" and "only used by tests" in f.message
 
 
+def test_wc301_function_that_only_calls_itself(repo):
+    walk = "\n\ndef walk(node):\n    return walk(node.next) if node else 0\n"
+    repo.write({"app/core.py": dedent(BASE["app/core.py"]) + walk})
+    (f,) = findings_for(repo.check(), "WC301")
+    assert "`walk` is never used" in f.message and f.severity.value == "warning"
+
+
+def test_wc301_recursive_function_only_tests_call_is_info(repo):
+    walk = "\n\ndef walk(node):\n    return walk(node.next) if node else 0\n"
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"]) + walk,
+            "tests/test_core.py": "from app.core import walk\n\ndef test_it():\n    assert walk(None) == 0\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC301")
+    assert f.severity.value == "info" and "only used by tests" in f.message
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        {"app/core.py": "\n\ndef total_depth(node):\n    return walk(node)\n"},
+        {"app/core.py": "\n\nWALKERS = [walk]\n"},
+        {"app/main.py": "\n\ndef go(node):\n    from app.core import walk\n    return walk(node)\n"},
+        {"app/main.py": "\n\nimport app.core\n\ndef walk(node):\n    return app.core.walk(node)\n"},
+        {
+            "app/__init__.py": "from app.core import *\n",
+            "app/main.py": "\n\ndef walk(node):\n    from app import walk\n    return walk(node)\n",
+        },
+    ],
+    ids=["same module", "table", "other module", "wrapper of the same name", "wrapper that imports it by star"],
+)
+def test_wc301_silent_for_recursive_function_called_from_outside(repo, caller):
+    core = dedent(BASE["app/core.py"]) + "\n\ndef walk(node):\n    return walk(node.next) if node else 0\n"
+    files = {"app/__init__.py": "", "app/core.py": core, "app/main.py": dedent(BASE["app/main.py"])}
+    for path, text in caller.items():
+        files[path] += text
+    repo.write(files)
+    assert not [f for f in findings_for(repo.check(), "WC301") if f.path == "app/core.py" and "`walk`" in f.message]
+
+
 def test_wc301_silent_when_wired_decorated_or_exported(repo):
     repo.write(
         {
