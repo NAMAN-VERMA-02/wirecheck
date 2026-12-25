@@ -10,6 +10,8 @@
 - Ignore comments take rule names as well as IDs, such as `ignore[unknown-member]` (#222).
 
 **Important fixes**
+- WC104 reports a name that only another scope defines, such as a local of another function or a class attribute
+  used without `self.` (#232).
 - An ignore comment with a rule name, a space before the bracket or a typo no longer silences every rule on its line
   (#222). Only a comment without a bracket does. Findings that such a comment hid by accident will show up now.
 - A mistake in the settings no longer switches the agent hooks off without a word. They still let the agent go on, and

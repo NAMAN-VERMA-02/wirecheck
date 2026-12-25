@@ -258,6 +258,7 @@ class _Collector(ast.NodeVisitor):
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
         self.annotation_depth = 0
+        self.name_error_depth = 0  # inside `try: ... except NameError` and friends
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -372,6 +373,7 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        outer_name_error_depth, self.name_error_depth = self.name_error_depth, 0
         if self._at_top:
             self.own_name = node.name
         self.func_depth += 1
@@ -382,6 +384,7 @@ class _Collector(ast.NodeVisitor):
             self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
+        self.name_error_depth = outer_name_error_depth
         self.guards.pop()
         self.envs.pop()
         self.scope = outer_scope
@@ -599,11 +602,14 @@ class _Collector(ast.NodeVisitor):
             for h in node.handlers
         )
         probes = pyfacts.catches_attribute_error(node)
+        probes_name = pyfacts.expects_name_error(node)
         self.try_depth += 1
         self.attr_error_depth += probes
+        self.name_error_depth += probes_name
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
+        self.name_error_depth -= probes_name
         if not guard:
             self.try_depth -= 1
         for handler in node.handlers:
@@ -621,15 +627,18 @@ class _Collector(ast.NodeVisitor):
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
         may_fail = pyfacts.expects_import_error(node)
+        probes_name = pyfacts.expects_name_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.name_error_depth += probes_name
         self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.name_error_depth -= probes_name
         self.try_depth -= may_fail
 
     visit_AsyncWith = visit_With
@@ -685,7 +694,7 @@ class _Collector(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load):
             use = NameUse(node.id, node.lineno)
             self.mod.name_loads.append(use)
-            if not self.annotation_depth:
+            if not self.annotation_depth and not self.name_error_depth:
                 self.scoped_loads.append((use, self.scope))
             if not self._is_recursion(node.id):
                 self.mod.referenced_names.add(node.id)

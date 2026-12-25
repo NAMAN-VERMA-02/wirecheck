@@ -769,6 +769,7 @@ def catches_attribute_error(node: ast.Try) -> bool:
     return any(h.type is None or _names_attribute_error(h.type) for h in node.handlers)
 
 
+_EXPECTS_RE = re.compile(r"suppress$|raises$|assertRaises")
 _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
 
 
@@ -820,6 +821,19 @@ def suppresses_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
         ):
             return True
     return False
+
+
+def expects_name_error(node: ast.Try | ast.With | ast.AsyncWith) -> bool:
+    """Code that asks whether a name exists: `except NameError`, `suppress(NameError)`, `raises(NameError)`."""
+    if not isinstance(node, (ast.With, ast.AsyncWith)):
+        caught = [h.type for h in node.handlers]
+    else:
+        calls = [i.context_expr for i in node.items if isinstance(i.context_expr, ast.Call)]
+        caught = [a for c in calls if _EXPECTS_RE.match(dotted(c.func).rsplit(".", 1)[-1]) for a in c.args]
+    return any(
+        t is None or any(dotted(e) == "NameError" for e in (t.elts if isinstance(t, ast.Tuple) else [t]))
+        for t in caught
+    )
 
 
 def pytestmark_skips(body: list[ast.stmt]) -> list[str]:

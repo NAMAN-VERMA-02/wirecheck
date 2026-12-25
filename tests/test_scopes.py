@@ -32,6 +32,9 @@ def hidden(source):
         "[rows for rows in range(3)]\nprint(rows)\n",
         # the name of an except handler after the handler
         "def f():\n    try:\n        pass\n    except OSError as rows:\n        pass\n    return rows\n",
+        # a guard for another error, and the handler of a NameError guard
+        "def f():\n    rows = 1\n\ndef g():\n    try:\n        return rows\n    except (ValueError, OSError):\n        pass\n",
+        "def f():\n    rows = 1\n\ndef g():\n    try:\n        pass\n    except NameError:\n        return rows\n",
         # an import inside another function
         "def f():\n    import rows\n\ndef g():\n    return rows\n",
     ],
@@ -70,6 +73,10 @@ def test_names_bound_in_a_scope_the_load_cannot_see(source):
         # loop, with, match and unpacking targets in the same function
         "def f(items):\n    for a, (b, *c) in items:\n        pass\n    with open(a) as d:\n        pass\n    return b, c, d\n",
         "def f(v):\n    match v:\n        case {'a': x, **rest}:\n            return x, rest\n        case [y, *z] as w:\n            return y, z, w\n",
+        # code that asks whether the name exists
+        "def f():\n    import rows\n\ndef g():\n    try:\n        return rows\n    except NameError:\n        return None\n",
+        "def f():\n    rows = 1\n\ndef g():\n    with contextlib.suppress(ValueError, NameError):\n        return rows\n",
+        "def f():\n    rows = 1\n\ndef g():\n    with pytest.raises((NameError, TypeError)):\n        rows\n",
         # a method uses `super()` and `__class__`
         "class A:\n    def f(self):\n        return __class__, super().__init__\n",
     ],

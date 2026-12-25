@@ -306,6 +306,69 @@ def test_wc104_silent_for_windows_only_builtin(repo):
     assert not findings_for(repo.check(), "WC104")
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def load():\n    rows = [1]\n    return rows\n\n\ndef report():\n    load()\n    return len(rows)\n",
+        "class Store:\n    rows = []\n\n    def report(self):\n        return len(rows)\n",
+    ],
+    ids=["local of another function", "class attribute without self"],
+)
+def test_wc104_name_defined_only_in_another_scope(repo, source):
+    repo.write({"app/api.py": source})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`rows`" in f.message and "line 2" in f.hint
+
+
+def test_wc104_silent_for_names_an_enclosing_scope_defines(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                COUNT = 0
+
+
+                def outer(rows):
+                    def inner():
+                        nonlocal rows
+                        global COUNT
+                        COUNT += len(rows) + LIMIT
+                        return [r for r in rows if (last := r)], last
+
+                    try:
+                        return inner()
+                    except OSError as error:
+                        return error
+
+
+                LIMIT = 3
+
+
+                class Store:
+                    rows = [1]
+                    doubled = [r * 2 for r in rows]
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "import builtins\n\nbuiltins.rows = 1",
+        "import sys\n\nsetattr(sys.modules[__name__], 'rows', 1)",
+        "from enum import IntEnum, global_enum\n\n\n@global_enum\nclass E(IntEnum):\n    A = 1",
+    ],
+)
+def test_wc104_silent_for_other_scopes_when_names_can_be_injected(repo, header):
+    repo.write(
+        {
+            "app/api.py": f"{header}\n\n\ndef load():\n    rows = 1\n    return rows\n\n\ndef report():\n    return rows\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
 # WC105 ------------------------------------------------------------------------------
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(
