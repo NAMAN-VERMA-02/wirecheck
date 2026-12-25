@@ -610,6 +610,23 @@ def test_wc403_honest_prefix_rename_keeping_assertions_stays_silent(tmp_path):
     assert not findings_for(repo.check(), "WC403")
 
 
+def test_wc403_silent_when_a_test_is_split_in_two(tmp_path):
+    before = "def test_find():\n    assert find() == 1\n    assert find() != 2\n"
+    split = "def test_find_one():\n    assert find() == 1\n\n\ndef test_find_other():\n    assert find() != 2\n"
+    head = "from app.core import find\n\n\n"
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {"app/__init__.py": "", "app/core.py": "def find():\n    return 1\n", "tests/test_core.py": head + before}
+        )
+        .commit()
+    )
+    repo.write({"tests/test_core.py": head + split})
+    assert not findings_for(repo.check(), "WC403")
+    repo.write({"tests/test_core.py": head + split.split("\n\n\n")[0] + "\n"})  # one of the two is missing
+    assert findings_for(repo.check(), "WC403")
+
+
 # WC404 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("name", ["PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"])
 def test_wc404_test_special_case(repo, name):

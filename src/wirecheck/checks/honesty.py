@@ -173,15 +173,15 @@ def _test_symbols(m: Module | None) -> dict[str, Symbol]:
 
 def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
     """A deleted test that reappears under an extended or shortened name in the same file."""
+    kept = []  # one test may be split into several
     for new in ctx.new_symbols(m):
         if new.test_asserts < 0:
             continue
         if old.body_hash and old.body_hash == new.body_hash:
             return True
-        a, b = old.name, new.name
-        if (a.startswith(b) or b.startswith(a)) and new.test_asserts >= old.test_asserts:
-            return True
-    return False
+        if old.name.startswith(new.name) or new.name.startswith(old.name):
+            kept.append(new.test_asserts)
+    return bool(kept) and sum(kept) >= old.test_asserts
 
 
 def _new_test_names(ctx: CheckContext) -> set[str]:
