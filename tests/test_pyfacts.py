@@ -329,6 +329,18 @@ def test_test_facts_count_assertions_and_skips():
         ("# return placeholder values", "placeholder"),
         ("# not implemented", "not implemented"),
         ("# Refunds are not implemented yet", "not implemented"),
+        ("# your code goes here", "your code here"),
+        ("# Add your code here", "your code here"),
+        ("# the real call would go here", "would go here"),
+        ("# actual API call goes here", "would go here"),
+        ("# TBD", "TBD"),
+        ("# TBD: choose retry delay", "TBD"),
+        ("# stubbed out", "stubbed out"),
+        ("# this handler is stubbed-out", "stubbed out"),
+        ("# skipping validation for now", "skipping for now"),
+        ("# for now, skip auth checks", "skipping for now"),
+        ("# not production ready", "not production ready"),
+        ("# not ready for production", "not production ready"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -356,6 +368,13 @@ def test_give_up_markers(text, label):
         "# 501 Not Implemented",
         "# HTTP 501 (Not Implemented)",
         "# Not Implemented (501)",
+        "# your code runs here inside a sandbox",
+        "# format your code here before pushing",
+        "# an extra column would go here if enabled",
+        "# parse the TBD_STATUS environment variable",
+        "# use a stubbed client in unit tests",
+        "# skipping validation is allowed for admins",
+        "# verify the build is production ready before release",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):

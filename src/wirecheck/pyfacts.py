@@ -132,6 +132,36 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "your code here",
+        re.compile(
+            r"\byour (?:code|logic|implementation|handler) goes here\b"
+            r"|\b(?:add|put|insert|write) your (?:code|logic|implementation|handler) here\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "would go here",
+        re.compile(
+            r"\b(?:real|actual|full|proper) (?:[A-Za-z]+ )?"
+            r"(?:code|call|logic|query|check|request|implementation|work|handler) (?:would go|goes) here\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("TBD", re.compile(r"(?<![A-Za-z0-9_])TBD(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("stubbed out", re.compile(r"\bstubbed[- ]out\b", re.IGNORECASE)),
+    (
+        "skipping for now",
+        re.compile(
+            r"\bskip(?:ping|ped)?\b[^.\n]{0,40}\b(?:for now|temporarily|for the moment)\b"
+            r"|\b(?:for now|temporarily),?\s+skip(?:ping)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "not production ready",
+        re.compile(r"\bnot (?:yet )?(?:production[- ]ready|ready for production)\b", re.IGNORECASE),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
