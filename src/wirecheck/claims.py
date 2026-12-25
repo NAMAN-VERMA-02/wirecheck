@@ -616,7 +616,10 @@ _README = re.compile(r"(^|/)readme(\.\w+)?$", re.IGNORECASE)
 _CHANGELOG = re.compile(
     r"(^|/)(changelog|changes|history|news|release[-_ ]?notes)(\.\w+)?$|(^|/)changelog\.d/", re.IGNORECASE
 )
-_DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*\*\s|^\s*///|^\s*#|^\s*[A-Za-z][\w ,.\'`:()-]{15,}$')
+_DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*///')
+# Lines that can belong to a longer docstring or doc comment; the diff does not show its start.
+_MAYBE_DOC = re.compile(r"^\s*(?:\*\s|#)")
+_DOC_PROSE = re.compile(r"^\s*[A-Za-z][\w ,.'`:()-]{15,}$")
 
 
 @dataclass
@@ -693,6 +696,12 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "backed", ", ".join(sorted(set(hit))[:3]))
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
+        if (t.startswith("docstring") or t in ("docs", "documentation")) and any(
+            _MAYBE_DOC.search(line) or f.path.lower().endswith((".py", ".pyi")) and _DOC_PROSE.search(line)
+            for f in files
+            for line in f.added
+        ):
+            return Verdict(claim, "unknown", "the added lines may be in the middle of a longer docstring")
         return Verdict(claim, "unbacked", f"the change touches {what}")
     if claim.kind == "file":
         hit = [f for f in files if _path_matches(claim.target, f.path)]

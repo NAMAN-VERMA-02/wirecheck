@@ -615,6 +615,195 @@ def test_conda_dependencies_key_with_comment_is_declared(tmp_path):
     assert "conda-forge" not in names
 
 
+def test_tox_ini_dependencies_factors_and_includes_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "tox.ini": """
+                [base]
+                deps =
+                    attrs>=23
+
+                [testenv]
+                deps =
+                    {[base]deps}
+                    pytest>=8
+                    py312: requests>=2
+                    py311,py312: httpx>=0.27
+                    !py310: polars
+                    py{313,314}: duckdb
+                    {lint,docs}: mkdocs
+                    -r deps/extra.txt
+                    -r{toxinidir}/deps/more
+                    -c constraints.txt
+                    .
+
+                [testenv:lint]
+                deps =
+                    ruff>=0.6
+                """,
+            "deps/extra.txt": "click>=8\n",
+            "deps/more": "pyyaml>=6\n",
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"attrs", "pytest", "requests", "httpx", "polars", "click", "pyyaml", "ruff"} <= names
+    assert {"duckdb", "mkdocs"} <= names
+    assert "constraints-txt" not in names
+    assert not {"py", "py312"} & names
+
+
+def test_noxfile_install_dependencies_and_includes_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "noxfile.py": """
+                import nox
+
+                EXTRA = ["polars>=1", "duckdb"]
+
+                @nox.session
+                def tests(session):
+                    session.install(".")
+                    session.install("-e", ".[dev]")
+                    session.install("-e", "packages/localpkg")
+                    session.install("-c", "constraints.txt", "requests>=2")
+                    session.install("httpx", *EXTRA)
+                    session.install("-r", "deps/dev.txt")
+                    session.install("--requirement=deps/pinned")
+                    session.install("--upgrade", "click>=8")
+                """,
+            "deps/dev.txt": "pytest>=8\n",
+            "deps/pinned": "pyyaml>=6\n",
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"requests", "httpx", "polars", "duckdb", "pytest", "pyyaml", "click"} <= names
+    assert "constraints-txt" not in names
+    assert "localpkg" not in names
+    assert "upgrade" not in names
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_tox_and_nox_declared_imports_pass_check(tmp_path, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "tox.ini": "[testenv]\ndeps =\n    py312: first_fake_pkg>=1\n    -r deps/tox.txt\n",
+                "deps/tox.txt": "second_fake_pkg\n",
+                "noxfile.py": 'def tests(session):\n    session.install(".", "-e", ".", "third_fake_pkg")\n',
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/a.py": (
+                "import first_fake_pkg\nimport second_fake_pkg\nimport third_fake_pkg\nimport fourth_missing_pkg\n"
+            )
+        }
+    )
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("tox.ini", "deps/tox.txt", "noxfile.py")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "fourth_missing_pkg"
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["environment-dev.yml", "environment-cpu.yaml", "environment_test.yml", "conda.yml", "conda-env.yaml"],
+)
+def test_conda_extra_filenames_are_declared(tmp_path, filename):
+    write(
+        tmp_path,
+        {
+            filename: """
+                name: dev
+                channels:
+                  - conda-forge
+                dependencies:
+                  - polars=1.0
+                  - pip:
+                    - httpx>=0.27
+                """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "httpx"} <= names
+    assert "conda-forge" not in names
+
+
+def test_conda_lists_without_indentation_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "environment.yml": """
+                channels:
+                - conda-forge
+                dependencies:
+                - numpy=1.2
+                - pip:
+                  - httpx
+                """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"numpy", "httpx"} <= names
+    assert "conda-forge" not in names
+
+
+def test_conda_short_form_dependencies_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "environment-dev.yml": """
+                name: demo
+                channels: [conda-forge, defaults]
+                dependencies: [python, "requests[socks]>=2.0,<3.0", conda-forge::polars=1.0]  # inline
+                """,
+            "environment-extra.yaml": """
+                dependencies: [
+                  httpx>=0.27,
+                  'pyyaml',
+                ]
+                """,
+            "conda.yml": """
+                dependencies:
+                  - pip: [click>=8, "attrs"]
+                """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"python", "requests", "polars", "httpx", "pyyaml", "click", "attrs"} <= names
+    assert "conda-forge" not in names
+    assert "defaults" not in names
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_conda_variant_filename_and_short_form_pass_check(tmp_path, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "services/ml/environment-dev.yml": "dependencies: [python, first_fake_pkg, second_fake_pkg=1.0]\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\nimport third_fake_pkg\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("services/ml/environment-dev.yml")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "third_fake_pkg"
+
+
 @pytest.mark.parametrize(
     "module, dist",
     [

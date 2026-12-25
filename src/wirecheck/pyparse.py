@@ -27,7 +27,9 @@ from .model import (
     Symbol,
 )
 
-_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
+# Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
+_IGNORE_FILE_RE = re.compile(r"#\s*wirecheck:\s*ignore-file(?:\s*\[([A-Za-z0-9_,\s]+)\])?\s*")
+_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?!-file)(?:\[([A-Za-z0-9_,\s]+)\])?")
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
@@ -171,15 +173,22 @@ def _has_docstring(node: ast.AST) -> bool:
     return ast.get_docstring(node, clean=False) is not None  # type: ignore[arg-type]
 
 
-def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
-    """Inline suppressions and give-up markers, from comments only."""
+def _scan_comments(
+    source: str, first_statement_line: int | None = None
+) -> tuple[dict[int, set[str]], list[Marker], set[str]]:
+    """Inline suppressions, give-up markers and whole-file ignores, from comments only."""
     suppressions: dict[int, set[str]] = {}
+    file_suppressions: set[str] = set()
     markers: list[Marker] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type != tokenize.COMMENT:
                 continue
             line = tok.start[0]
+            f = _IGNORE_FILE_RE.fullmatch(tok.string)
+            if f and (first_statement_line is None or line < first_statement_line):
+                rules = {r.strip().upper() for r in f.group(1).split(",")} if f.group(1) else {"*"}
+                file_suppressions.update(r for r in rules if r)
             m = _SUPPRESS_RE.search(tok.string)
             if m:
                 rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
@@ -194,7 +203,7 @@ def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
                 markers.append(Marker(line, "give-up", label, text))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
-    return suppressions, markers
+    return suppressions, markers, file_suppressions
 
 
 class _Collector(ast.NodeVisitor):
@@ -724,7 +733,11 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     mod.has_module_getattr = "__getattr__" in mod.symbols
     if is_test:
         _apply_shared_skips(mod, tree)
-    mod.suppressions, comment_markers = _scan_comments(source)
+    first_line = None
+    if tree.body:
+        first = tree.body[0]
+        first_line = min([first.lineno, *(d.lineno for d in getattr(first, "decorator_list", []))])
+    mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line)
     mod.markers.extend(comment_markers)
     mod.markers.sort(key=lambda mk: mk.line)
     return mod

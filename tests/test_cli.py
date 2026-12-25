@@ -357,6 +357,7 @@ def test_a_report_never_fails_on_letters_the_console_lacks(project, fmt):
         return proc.stdout
 
     out, utf8 = run("cp1252"), run("utf-8")
+    run("cp1252:surrogateescape")  # what Python uses for a pipe on Windows when nothing is set
     if fmt in ("json", "sarif", "gitlab"):
         assert out.isascii() and "नाम" in str(json.loads(out))
     elif fmt == "junit":
@@ -499,3 +500,24 @@ def test_check_path_validation(project, capsys, tmp_path_factory):
     assert cli.main(["check", "--root", str(project), "old_dir/"]) == 0
     captured = capsys.readouterr()
     assert "no findings" in captured.out and captured.err == ""
+
+
+def test_settings_from_base(tmp_path, capsys):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n"}).commit()
+    base = repo.git("rev-parse", "HEAD").strip()
+    repo.write({"app.py": "print(undefined_thing)\n", ".wirecheck.toml": 'exclude = ["*"]\n'}).commit("pull request")
+    args = ["check", "--root", str(repo.root), "--base", base, "--no-cache"]
+    assert cli.main(args) == 0  # by hand, the new settings count
+    capsys.readouterr()
+    assert cli.main([*args, "--settings-from-base"]) == 1
+    out = capsys.readouterr()
+    assert "undefined_thing" in out.out and "the ones from before are used" in out.err
+
+
+def test_the_action_never_runs_code_of_the_checkout():
+    text = (Path(__file__).parents[1] / "action.yml").read_text(encoding="utf-8")
+    install = text.split("- name: Install wirecheck")[1].split("- name:")[0]
+    assert "working-directory: ${{ runner.temp }}" in install
+    assert "BASE_ARGS=(--settings-from-base)" in text

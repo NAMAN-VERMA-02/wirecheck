@@ -168,7 +168,7 @@ Other claims ("added tests", "created `retry.py`", "no breaking changes") are ch
 | **Codex and other MCP clients** | `wirecheck mcp`: four tools (check, context, contracts, lookup) |
 | **Git** | `wirecheck install git`, or the pre-commit framework (below): checks what you commit |
 | **Pull requests** | the GitHub Action (below): marks the lines and uploads SARIF |
-| **By hand** | `wirecheck check` with common selection and output options such as `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|markdown`. JUnit output is planned for the next release. |
+| **By hand** | `wirecheck check` with common selection and output options such as `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|junit\|markdown` |
 
 A loop guard lets the agent stop when it truly cannot fix an error.
 
@@ -180,7 +180,7 @@ Add this to `.pre-commit-config.yaml` in your repository:
 ```yaml
 repos:
   - repo: https://github.com/NAMAN-VERMA-02/wirecheck
-    rev: v0.4.0
+    rev: v0.5.0
     hooks:
       - id: wirecheck
 ```
@@ -337,7 +337,12 @@ known_packages = ["mycompany_lib"]      # import names to always accept, for WC1
 not replace them, so the usual folders such as `.venv` and `tests` stay
 covered when you add your own.
 
-Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`).
+The agent hooks and the GitHub Action use the settings from **before** the change, so a change cannot switch its own
+check off. They say so when the settings differ. New settings count there once they are committed or merged. A plain
+`wirecheck check` uses them at once; `--settings-from-base` gives it the strict behaviour too.
+
+Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`). Put `# wirecheck: ignore-file`
+before the first statement to silence the whole file, or name the rules with `# wirecheck: ignore-file[WC105]`.
 
 </details>
 
@@ -345,6 +350,8 @@ Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`).
 
 * Python only for now. TypeScript is next: [the design](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/TYPESCRIPT.md).
 * It does not decide whether the logic is right. Tests do that.
+* It is no wall against an agent that wants to cheat. An agent with a shell can also edit its own hook settings. The
+  hooks are there for honest mistakes, the check on the pull request is harder to get around.
 * It does not replace a type checker. Types are followed only in simple cases.
 * The hooks notice an agent's commits only when it edited a file with its edit tool first. After a pull, merge or
   rebase they check only what is not committed yet, so that other people's work never blocks the agent.
@@ -387,6 +394,9 @@ These people have code in wirecheck. Thank you.
 <a href="https://github.com/KaranDev316"><img src="https://github.com/KaranDev316.png?size=96" width="44" height="44" alt="KaranDev316" title="KaranDev316"></a>
 <a href="https://github.com/IamWasee"><img src="https://github.com/IamWasee.png?size=96" width="44" height="44" alt="IamWasee" title="IamWasee"></a>
 <a href="https://github.com/Ashwani219"><img src="https://github.com/Ashwani219.png?size=96" width="44" height="44" alt="Ashwani219" title="Ashwani219"></a>
+<a href="https://github.com/Anshieee"><img src="https://github.com/Anshieee.png?size=96" width="44" height="44" alt="Anshieee" title="Anshieee"></a>
+<a href="https://github.com/moaedsamer"><img src="https://github.com/moaedsamer.png?size=96" width="44" height="44" alt="moaedsamer" title="moaedsamer"></a>
+<a href="https://github.com/lw-liuwang"><img src="https://github.com/lw-liuwang.png?size=96" width="44" height="44" alt="lw-liuwang" title="lw-liuwang"></a>
 
 ## License
 

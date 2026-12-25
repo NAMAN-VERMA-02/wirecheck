@@ -2,6 +2,8 @@
 
 from textwrap import dedent
 
+import pytest
+
 from wirecheck.model import Severity
 from wirecheck.pyparse import parse_module, resolve_relative
 
@@ -250,6 +252,44 @@ def test_suppressions():
     assert m.suppressions[2] == {"*"}
     assert m.suppressions[3] == {"WC102", "WC101"}
     assert 4 not in m.suppressions
+
+
+def test_file_suppressions():
+    m = parse(
+        """
+        # wirecheck: ignore-file
+        import a  # wirecheck: ignore[WC101]
+        """
+    )
+    assert m.file_suppressions == {"*"}
+    assert m.suppressions[3] == {"WC101"}
+
+
+def test_file_suppression_with_rules():
+    m = parse("# wirecheck: ignore-file[WC104, wc102]\nimport a\n")
+    assert m.file_suppressions == {"WC104", "WC102"}
+    assert m.suppressions == {}
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# wirecheck: ignore-file[undefined-name]",
+        "# wirecheck: ignore-file[WC104",
+        "# wirecheck: ignore-files",
+        '# Do not add "# wirecheck: ignore-file" here.',
+    ],
+)
+def test_malformed_file_suppression_silences_nothing(comment):
+    m = parse(f"{comment}\nimport a\n")
+    assert m.file_suppressions == set()
+    assert m.suppressions == {}
+
+
+def test_file_suppression_after_first_statement_is_ignored():
+    m = parse("import a\n# wirecheck: ignore-file\n")
+    assert m.file_suppressions == set()
+    assert m.suppressions == {}
 
 
 # robustness -------------------------------------------------------------------
