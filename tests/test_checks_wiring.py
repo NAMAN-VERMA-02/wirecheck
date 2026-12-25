@@ -142,6 +142,32 @@ def test_wc302_silent_when_imported_or_entry_point(repo):
     assert not findings_for(repo.check(), "WC302")
 
 
+@pytest.mark.parametrize("statement", ["import two", "from two import f"])
+def test_wc302_counts_bare_import_between_neighboring_scripts(tmp_path, statement):
+    repo = Repo(tmp_path).write({"README.md": "Scripts\n"}).commit()
+    repo.write(
+        {
+            "flat/one.py": statement + "\n\nif __name__ == '__main__':\n    print('hello')\n",
+            "flat/two.py": "def f():\n    return 1\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC302")
+
+
+def test_wc302_does_not_count_bare_import_from_another_directory(tmp_path):
+    repo = Repo(tmp_path).write({"other/one.py": "import two\n"}).commit()
+    repo.write({"flat/two.py": "def f():\n    return 1\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.symbol == "flat.two"
+
+
+def test_wc302_does_not_treat_absolute_import_as_a_package_relative_import(tmp_path):
+    repo = Repo(tmp_path).write({"pkg/__init__.py": "", "pkg/one.py": "import two\n"}).commit()
+    repo.write({"pkg/two.py": "def f():\n    return 1\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.symbol == "pkg.two"
+
+
 def test_wc302_silent_when_named_in_config(repo):
     repo.write(
         {
