@@ -616,7 +616,7 @@ _README = re.compile(r"(^|/)readme(\.\w+)?$", re.IGNORECASE)
 _CHANGELOG = re.compile(
     r"(^|/)(changelog|changes|history|news|release[-_ ]?notes)(\.\w+)?$|(^|/)changelog\.d/", re.IGNORECASE
 )
-_DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*\*\s|^\s*///|^\s*#|^\s*[A-Za-z][\w ,.\'`:()-]{15,}$')
+_DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*///')
 
 
 @dataclass
@@ -693,6 +693,10 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "backed", ", ".join(sorted(set(hit))[:3]))
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
+        if (t.startswith("docstring") or t in ("docs", "documentation")) and any(
+            f.path.lower().endswith((".py", ".pyi")) and any(line.strip() for line in f.added) for f in files
+        ):
+            return Verdict(claim, "unknown", "lines added to a Python file may be in the middle of a longer docstring")
         return Verdict(claim, "unbacked", f"the change touches {what}")
     if claim.kind == "file":
         hit = [f for f in files if _path_matches(claim.target, f.path)]
