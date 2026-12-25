@@ -616,7 +616,9 @@ class _Collector(ast.NodeVisitor):
                     MemberAccess(_dotted(func.value) or "?", typ, func.attr, node.lineno, site)
                 )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
-            self.mod.name_calls.append(NameCall(callee, site))
+            first = node.args[0] if node.args else None
+            arg_type = self._receiver_type(first) if isinstance(first, ast.Name) and callee.endswith("replace") else ""
+            self.mod.name_calls.append(NameCall(callee, site, arg_type))
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
