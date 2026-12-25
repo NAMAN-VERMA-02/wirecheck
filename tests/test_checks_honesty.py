@@ -537,6 +537,40 @@ def test_wc403_silent_for_added_assertions_and_renames(repo):
     assert not findings_for(repo.check(), "WC403")
 
 
+@pytest.mark.parametrize("new_name", ["_test_negative", "check_negative", "testing_negative"])
+def test_wc403_function_renamed_to_non_test_name_is_reported(repo, new_name):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", f"def {new_name}")
+    repo.write({"tests/test_pay.py": text})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "test_negative" in f.message and new_name in f.message
+    assert f.severity.value == "error"
+
+
+def test_wc403_function_renamed_to_another_test_name_stays_silent(repo):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", "def test_below_zero")
+    repo.write({"tests/test_pay.py": text})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("new_path", ["tests/old_pay.py", "app/old_pay.py"])
+@pytest.mark.parametrize("staged", [True, False])
+def test_wc403_file_renamed_to_non_test_name_is_reported(repo, new_path, staged):
+    if staged:
+        repo.git("mv", "tests/test_pay.py", new_path)
+    else:
+        content = (repo.root / "tests/test_pay.py").read_text(encoding="utf-8")
+        repo.delete("tests/test_pay.py").write({new_path: content})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "tests/test_pay.py" in f.message and new_path in f.message
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize("new_path", ["tests/test_billing.py", "tests/billing_test.py"])
+def test_wc403_file_renamed_to_another_test_name_stays_silent(repo, new_path):
+    repo.git("mv", "tests/test_pay.py", new_path)
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_prefix_rename_that_drops_assertions_is_reported(tmp_path):
     before = dedent(
         """
