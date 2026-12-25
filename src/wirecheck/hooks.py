@@ -92,9 +92,20 @@ def _with_note(out: dict | None, note: str) -> dict | None:
     return {**(out or {}), "systemMessage": " ".join(filter(None, [(out or {}).get("systemMessage"), note]))}
 
 
+_CLAIM_RULES = frozenset({"WC601", "WC602"})
+
+
+def _finding_key(f: Any) -> str:
+    # Claim findings quote the report sentence in `message`, so rewording the same false claim
+    # must still hash to the same fingerprint for the Stop hook's loop guard.
+    if f.rule in _CLAIM_RULES and f.symbol:
+        return f"{f.rule}|{f.path}|{f.symbol}"
+    return f"{f.rule}|{f.path}|{f.symbol}|{f.message}"
+
+
 def _fingerprint(result: Any, threshold: Severity) -> str:
     items = sorted(
-        f"{f.rule}|{f.path}|{f.symbol}|{f.message}"
+        _finding_key(f)
         for f in (getattr(result, "findings", []) or [])
         if Severity(str(f.severity)).rank >= threshold.rank
     )

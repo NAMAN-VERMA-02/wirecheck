@@ -750,3 +750,107 @@ def test_the_fallback_command_does_not_import_from_the_project(tmp_path, monkeyp
         [sys.executable, "-P", "-m", "wirecheck", "--version"], cwd=tmp_path, capture_output=True, text=True
     )
     assert out.returncode == 0 and "from the project" not in out.stdout
+
+
+def _write_transcript(path: Path, edited_file: Path) -> Path:
+    entries = [
+        {"type": "user", "message": {"role": "user", "content": "Fix the fee helper."}},
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "e1",
+                        "name": "Edit",
+                        "input": {"file_path": str(edited_file), "new_string": "return 6\n"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}],
+            },
+        },
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("reworded", ["Tests are passing.", "The test suite passes."])
+def test_stop_loop_guard_allows_reworded_tests_pass_claim(tmp_path, reworded):
+    repo = Repo(tmp_path / "r").write(BASE).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    transcript = _write_transcript(tmp_path / "session.jsonl", repo.root / "shop/ship.py")
+    base_payload = {"cwd": str(repo.root), "session_id": "s-reword", "transcript_path": str(transcript)}
+
+    first = run("claude-stop", {**base_payload, "stop_hook_active": False, "last_assistant_message": "All tests pass."})
+    assert first["decision"] == "block" and "WC602" in first["reason"]
+
+    second = run("claude-stop", {**base_payload, "stop_hook_active": True, "last_assistant_message": reworded})
+    assert second is not None and "decision" not in second
+    assert "unresolved" in second["systemMessage"]
+
+
+@pytest.mark.parametrize(
+    ("first_report", "second_report"),
+    [
+        ("Updated shop/missing.py.", "Modified shop/missing.py."),
+        ("Added unit tests.", "Wrote new tests for shipping."),
+        ("Updated the docs.", "Revised the documentation."),
+        ("Added `parse_date`.", "Implemented `parse_date`."),
+    ],
+)
+def test_stop_loop_guard_allows_reworded_unbacked_claims(tmp_path, first_report, second_report):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "warning"\n'}).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    base_payload = {"cwd": str(repo.root), "session_id": "s-wc601"}
+
+    first = run("claude-stop", {**base_payload, "stop_hook_active": False, "last_assistant_message": first_report})
+    assert first["decision"] == "block" and "WC601" in first["reason"]
+
+    second = run("claude-stop", {**base_payload, "stop_hook_active": True, "last_assistant_message": second_report})
+    assert second is not None and "decision" not in second
+    assert "unresolved" in second["systemMessage"]
+
+
+@pytest.mark.parametrize(
+    ("first_report", "second_report"),
+    [
+        ("Updated shop/one.py.", "Updated shop/two.py."),
+        ("Added unit tests.", "Updated the README."),
+        ("Updated the README.", "Updated the CHANGELOG."),
+        ("Added `parse_date`.", "Removed `parse_date`."),
+        ("Renamed `old_fn` to `new_a`.", "Renamed `old_fn` to `new_b`."),
+    ],
+)
+def test_stop_still_blocks_when_different_unbacked_claim_replaces_first(tmp_path, first_report, second_report):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "warning"\n'}).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    base_payload = {"cwd": str(repo.root), "session_id": "s-diff"}
+
+    first = run("claude-stop", {**base_payload, "stop_hook_active": False, "last_assistant_message": first_report})
+    assert first["decision"] == "block"
+
+    second = run("claude-stop", {**base_payload, "stop_hook_active": True, "last_assistant_message": second_report})
+    assert second["decision"] == "block"
+
+
+def test_stop_still_blocks_when_different_contradicted_claim_replaces_first(tmp_path):
+    from wirecheck import claims
+
+    ev = claims.Evidence(
+        test_runs=[],
+        broken_callers=[Finding("WC202", Severity.ERROR, "shop/quote.py", 4, "bad call")],
+    )
+    _, f_tests = claims.check_report("All tests pass.", ev)
+    _, f_compat = claims.check_report("No breaking changes.", ev)
+    assert [f.rule for f in f_tests] == ["WC602"]
+    assert [f.rule for f in f_compat] == ["WC602"]
+    assert hooks._fingerprint(FakeResult(tmp_path, findings=f_tests), Severity.ERROR) != hooks._fingerprint(
+        FakeResult(tmp_path, findings=f_compat), Severity.ERROR
+    )
