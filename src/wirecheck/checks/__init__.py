@@ -220,7 +220,7 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
         mod = ctx.index.module_at(f.path)
         if mod is not None:
             sup = mod.suppressions.get(f.line, set())
-            if "*" in sup or f.rule in sup:
+            if "*" in sup or f.rule in sup or "*" in mod.file_suppressions or f.rule in mod.file_suppressions:
                 continue
         if f.rule in cfg.severity:
             f.severity = cfg.severity[f.rule]
