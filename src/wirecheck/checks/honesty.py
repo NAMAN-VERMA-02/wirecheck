@@ -84,7 +84,11 @@ _STUB_BODIES = {
     "ellipsis": "`...`",
     "docstring": "only a docstring",
     "not-implemented": "`raise NotImplementedError`",
+    "return-stub": "a `return` saying it is not implemented",
+    "print-stub": "a `print` saying it is not implemented",
+    "assert-stub": "`assert False` saying it is not implemented",
 }
+_SEVERE_STUBS = {"not-implemented", "return-stub", "print-stub", "assert-stub"}
 
 
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
@@ -128,7 +132,7 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             if _placeholder_allowed(ctx, m, sym):
                 continue
             markers = _markers_in(m, sym)
-            severe = sym.stub == "not-implemented" or bool(markers)
+            severe = sym.stub in _SEVERE_STUBS or bool(markers)
             body = _STUB_BODIES[sym.stub]
             extra = f" and is marked {', '.join(repr(x) for x in sorted(set(markers)))}" if markers else ""
             if sym.qualname in gutted:
