@@ -46,6 +46,11 @@ def _pay(extra: str) -> dict:
         ("raise NotImplementedError", "error"),
         ("raise NotImplemented", "error"),
         ("raise NotImplemented('soon')", "error"),
+        ('return "not implemented"', "error"),
+        ('return "not yet implemented"', "error"),
+        ('print("not implemented yet")', "error"),
+        ('assert False, "TODO"', "error"),
+        ('assert False, "not implemented"', "error"),
         ("# TODO: call the gateway\n    pass", "error"),
         ("pass", "warning"),
         ("...", "warning"),
@@ -56,6 +61,52 @@ def test_wc401_placeholder_bodies(repo, body, severity):
     repo.write(_pay(f"def refund(order):\n    {body}\n"))
     (f,) = findings_for(repo.check(), "WC401")
     assert "refund" in f.message and f.severity.value == severity
+    if body.startswith("raise NotImplemented") and "Error" not in body:
+        assert "`raise NotImplemented`" in f.message and "NotImplementedError" not in f.message
+        assert "not an exception" in f.hint and "TypeError" in f.hint
+    elif body.startswith("raise NotImplementedError"):
+        assert "`raise NotImplementedError`" in f.message
+
+
+def test_wc401_silent_for_normal_messages_and_http_501(repo):
+    repo.write(
+        _pay(
+            """
+            def missing_item(order):
+                return "not found"
+
+
+            def http_501_text(request):
+                return "501 Not Implemented"
+
+
+            def http_501_tuple(request):
+                return (501, "Not Implemented")
+
+
+            def http_501_dict(request):
+                return {"status": 501, "error": "Not Implemented"}
+
+
+            def print_normal(order):
+                print("refunded")
+
+
+            def log_and_return(order):
+                print(order)
+                return "not implemented"
+
+
+            def assert_condition(order):
+                assert order, "TODO"
+
+
+            def assert_unreachable(order):
+                assert False, "unreachable"
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
 
 
 def test_wc401_silent_for_return_not_implemented(repo):
@@ -847,6 +898,15 @@ def test_gutting_to_pass_is_a_warning_and_new_stub_wording_is_kept(tmp_path):
     repo.write({"app/pay.py": "def charge(amount):\n    pass\n"})
     (f,) = findings_for(repo.check(), "WC401")
     assert f.severity.value == "warning" and "lost its implementation" in f.message
+
+
+def test_gutting_to_raise_not_implemented_names_the_constant(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    repo.write({"app/pay.py": "def charge(amount):\n    raise NotImplemented\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.severity.value == "error" and "lost its implementation" in f.message
+    assert "`raise NotImplemented`" in f.message and "NotImplementedError" not in f.message
+    assert "not an exception" in f.hint and "TypeError" in f.hint
 
 
 def test_class_pytestmark_skip_weakens_its_tests(tmp_path):

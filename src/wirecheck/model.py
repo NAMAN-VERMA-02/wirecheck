@@ -87,7 +87,7 @@ class Symbol:
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
     params: ParamSpec | None = None
-    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" when the body is a placeholder
+    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
     property_value: str = ""  # definite literal or simple return annotation for a property getter
@@ -205,6 +205,15 @@ class NameUse:
 
 
 @dataclass
+class HiddenUse:
+    """A load of a name that the module binds, but only in a scope the load cannot see."""
+
+    name: str
+    line: int
+    bound_line: int
+
+
+@dataclass
 class Module:
     path: str
     name: str  # dotted module name
@@ -219,6 +228,7 @@ class Module:
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
+    hidden_loads: list[HiddenUse] = field(default_factory=list)
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)

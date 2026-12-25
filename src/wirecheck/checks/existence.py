@@ -6,6 +6,7 @@ import builtins
 import os
 import sys
 from collections.abc import Iterator
+from pathlib import PurePosixPath
 
 from ..model import Finding, Module, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
@@ -250,19 +251,30 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
+
+
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
     """Top-level names that code outside this change already imports (absolute imports only)."""
     tops: set[str] = set()
     for m in ctx.index.by_path.values():
         changed = m.path in ctx.changes.changed_files
+        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
-            tops.add(imp.module.split(".")[0])
+            top = imp.module.split(".")[0]
+            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                continue
+            tops.add(top)
     for m in ctx.index.scripts.values():
+        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if not imp.level and imp.module and m.path not in ctx.changes.changed_files:
-                tops.add(imp.module.split(".")[0])
+                top = imp.module.split(".")[0]
+                if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                    continue
+                tops.add(top)
     return tops
 
 
@@ -272,12 +284,15 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
+        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
+            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                continue  # pip supplies setuptools/wheel for legacy setup.py builds
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
