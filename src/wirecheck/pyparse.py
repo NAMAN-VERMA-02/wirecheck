@@ -19,6 +19,7 @@ from .config import ALL_RULES
 from .model import (
     AttrRef,
     DynamicImport,
+    HiddenUse,
     ImportRef,
     Marker,
     MemberAccess,
@@ -215,6 +216,29 @@ def _scan_comments(
     return suppressions, markers, file_suppressions
 
 
+class _Scope:
+    """One Python namespace: which names a load in it can see."""
+
+    __slots__ = ("kind", "parent", "bound")
+
+    def __init__(self, kind: str, parent: _Scope | None = None) -> None:
+        # "module", "class", "function" (also lambda), "comprehension", or "block": the extra
+        # namespace of `except ... as e` and of type parameters.
+        self.kind = kind
+        self.parent = parent
+        self.bound: set[str] = set()
+
+    def sees(self, name: str) -> bool:
+        scope: _Scope | None = self
+        class_visible = True  # a class body sees its own names, the scopes nested in it do not
+        while scope is not None:
+            if name in scope.bound and (scope.kind != "class" or class_visible):
+                return True
+            class_visible = class_visible and scope.kind == "block"
+            scope = scope.parent
+        return False
+
+
 class _Collector(ast.NodeVisitor):
     def __init__(self, mod: Module) -> None:
         self.mod = mod
@@ -230,6 +254,10 @@ class _Collector(ast.NodeVisitor):
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
         self.own_name = ""  # the module-level function whose body is being read
+        self.module_scope = self.scope = _Scope("module")
+        self.scoped_loads: list[tuple[NameUse, _Scope]] = []
+        self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
+        self.annotation_depth = 0
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -270,13 +298,36 @@ class _Collector(ast.NodeVisitor):
     def _at_top(self) -> bool:
         return self.func_depth == 0 and not self.class_stack
 
-    def _bind(self, name: str) -> None:
+    def _record_bound(self, name: str, line: int) -> None:
         self.mod.bound_names.add(name)
+        self.bound_lines.setdefault(name, line)
+
+    def _scope_bind(self, name: str, line: int) -> None:
+        self._record_bound(name, line)
+        scope = self.scope
+        while scope.kind == "block" and scope.parent is not None:
+            scope = scope.parent
+        scope.bound.add(name)
+
+    def _bind(self, name: str, line: int) -> None:
+        self._scope_bind(name, line)
         if self._at_top:
             self.mod.top_bound.add(name)
 
+    def _bind_params(self, args: ast.arguments) -> None:
+        for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+            if arg is not None:
+                self.scope.bound.add(arg.arg)
+
+    def _visit_annotation(self, node: ast.expr | None) -> None:
+        # Annotations are often not evaluated at run time, so their scope is not judged.
+        if node is not None:
+            self.annotation_depth += 1
+            self.visit(node)
+            self.annotation_depth -= 1
+
     def _add_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self._bind(node.name)
+        self._bind(node.name, node.lineno)
         if self.func_depth == 0 and len(self.class_stack) <= 1:
             qual = ".".join(self.class_stack + [node.name])
             digest, size = _body_fingerprint(node)
@@ -304,11 +355,15 @@ class _Collector(ast.NodeVisitor):
         self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
+        outer_scope = self.scope
+        if getattr(node, "type_params", None):
+            self.scope = _Scope("block", outer_scope)
         self.visit(node.args)
-        if node.returns is not None:
-            self.visit(node.returns)
+        self._visit_annotation(node.returns)
         for tp in getattr(node, "type_params", []) or []:
             self.visit(tp)
+        self.scope = _Scope("function", self.scope)
+        self._bind_params(node.args)
         self_type = ""
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
@@ -328,6 +383,7 @@ class _Collector(ast.NodeVisitor):
         self.call_error_depth = outer_call_error_depth
         self.guards.pop()
         self.envs.pop()
+        self.scope = outer_scope
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._add_function(node)
@@ -336,7 +392,7 @@ class _Collector(ast.NodeVisitor):
         self._add_function(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._bind(node.name)
+        self._bind(node.name, node.lineno)
         if self.func_depth == 0 and not self.class_stack:
             self.mod.symbols[node.name] = Symbol(
                 name=node.name,
@@ -354,6 +410,9 @@ class _Collector(ast.NodeVisitor):
         self._docstring_markers(node)
         for deco in node.decorator_list:
             self.visit(deco)
+        outer_scope = self.scope
+        if getattr(node, "type_params", None):
+            self.scope = _Scope("block", outer_scope)
         for base in node.bases:
             self.visit(base)
         for kw in node.keywords:
@@ -361,9 +420,52 @@ class _Collector(ast.NodeVisitor):
         for tp in getattr(node, "type_params", []) or []:
             self.visit(tp)
         self.class_stack.append(node.name)
+        self.scope = _Scope("class", self.scope)
         for stmt in node.body:
             self.visit(stmt)
+        self.scope = outer_scope
         self.class_stack.pop()
+
+    # -- other scopes ----------------------------------------------------------
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self.visit(node.args)  # defaults belong to the enclosing scope
+        outer_scope, self.scope = self.scope, _Scope("function", self.scope)
+        self._bind_params(node.args)
+        self.visit(node.body)
+        self.scope = outer_scope
+
+    def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp) -> None:
+        outer_scope = self.scope
+        inner = self.scope = _Scope("comprehension", outer_scope)
+        for part in [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]:
+            self.visit(part)
+        for i, gen in enumerate(node.generators):
+            self.visit(gen.target)
+            self.scope = inner if i else outer_scope  # the first iterable is evaluated outside
+            self.visit(gen.iter)
+            self.scope = inner
+            for condition in gen.ifs:
+                self.visit(condition)
+        self.scope = outer_scope
+
+    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        # `:=` inside a comprehension binds in the scope around it.
+        current = self.scope
+        while self.scope.kind == "comprehension" and self.scope.parent is not None:
+            self.scope = self.scope.parent
+        self.visit(node.target)
+        self.scope = current
+        self.visit(node.value)
+
+    def visit_TypeAlias(self, node: ast.AST) -> None:  # Python 3.12 `type X[T] = ...`
+        self.visit(node.name)  # type: ignore[attr-defined]
+        outer_scope, self.scope = self.scope, _Scope("block", self.scope)
+        for tp in node.type_params:  # type: ignore[attr-defined]
+            self.visit(tp)
+        self.visit(node.value)  # type: ignore[attr-defined]
+        self.scope = outer_scope
 
     def _record_assign_targets(self, targets: list[ast.expr], line: int, end: int) -> None:
         if self.func_depth or self.class_stack:
@@ -398,7 +500,10 @@ class _Collector(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._record_assign_targets([node.target], node.lineno, getattr(node, "end_lineno", node.lineno))
-        self.generic_visit(node)
+        self.visit(node.target)
+        self._visit_annotation(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         if (
@@ -432,7 +537,7 @@ class _Collector(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             local = alias.asname or alias.name.split(".")[0]
-            self._bind(local)
+            self._bind(local, node.lineno)
             self.mod.imports.append(
                 ImportRef(
                     module=alias.name,
@@ -469,7 +574,7 @@ class _Collector(ast.NodeVisitor):
                 )
                 continue
             local = alias.asname or alias.name
-            self._bind(local)
+            self._bind(local, node.lineno)
             self.mod.imports.append(
                 ImportRef(
                     module=target,
@@ -556,9 +661,19 @@ class _Collector(ast.NodeVisitor):
         reraises = isinstance(last, ast.Raise) and last.exc is None
         if node.type is None and not reraises:
             self.mod.bare_excepts.append(node.lineno)
+        if node.type is not None:
+            self.visit(node.type)
+        outer_scope = self.scope
         if node.name:
-            self._bind(node.name)
-        self.generic_visit(node)
+            # Python deletes the name when the handler ends, so only the handler sees it.
+            self._record_bound(node.name, node.lineno)
+            if self._at_top:
+                self.mod.top_bound.add(node.name)
+            self.scope = _Scope("block", outer_scope)
+            self.scope.bound.add(node.name)
+        for stmt in node.body:
+            self.visit(stmt)
+        self.scope = outer_scope
 
     # -- names ----------------------------------------------------------------
     def _is_recursion(self, name: str) -> bool:
@@ -567,13 +682,16 @@ class _Collector(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
-            self.mod.name_loads.append(NameUse(node.id, node.lineno))
+            use = NameUse(node.id, node.lineno)
+            self.mod.name_loads.append(use)
+            if not self.annotation_depth:
+                self.scoped_loads.append((use, self.scope))
             if not self._is_recursion(node.id):
                 self.mod.referenced_names.add(node.id)
             if node.id in ("logger", "log", "_logger", "LOGGER", "_log"):
                 self.mod.uses_logging = True
         else:
-            self._bind(node.id)
+            self._bind(node.id, node.lineno)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
@@ -590,35 +708,38 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_arg(self, node: ast.arg) -> None:
-        self.mod.bound_names.add(node.arg)
-        if node.annotation is not None:
-            self.visit(node.annotation)
+        self._record_bound(node.arg, node.lineno)
+        self._visit_annotation(node.annotation)
 
     def visit_Global(self, node: ast.Global) -> None:
-        self.mod.bound_names.update(node.names)
+        for name in node.names:
+            self._record_bound(name, node.lineno)
+            self.module_scope.bound.add(name)
         self.mod.top_bound.update(node.names)
 
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
-        self.mod.bound_names.update(node.names)
+        for name in node.names:
+            self._scope_bind(name, node.lineno)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
         if node.name:
-            self.mod.bound_names.add(node.name)
+            self._scope_bind(node.name, node.lineno)
         self.generic_visit(node)
 
     def visit_MatchStar(self, node: ast.MatchStar) -> None:
         if node.name:
-            self.mod.bound_names.add(node.name)
+            self._scope_bind(node.name, node.lineno)
 
     def visit_MatchMapping(self, node: ast.MatchMapping) -> None:
         if node.rest:
-            self.mod.bound_names.add(node.rest)
+            self._scope_bind(node.rest, node.lineno)
         self.generic_visit(node)
 
     def visit_TypeVar(self, node: ast.AST) -> None:  # Python 3.12 type params
         name = getattr(node, "name", None)
         if name:
-            self.mod.bound_names.add(name)
+            self._record_bound(name, getattr(node, "lineno", 0))
+            self.scope.bound.add(name)
         self.generic_visit(node)
 
     visit_ParamSpec = visit_TypeVar
@@ -752,6 +873,11 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
+    mod.hidden_loads = [
+        HiddenUse(use.name, use.line, collector.bound_lines[use.name])
+        for use, scope in collector.scoped_loads
+        if use.name in mod.bound_names and not scope.sees(use.name)
+    ]
     # `__getattr__, __dir__, _ = lazy.attach(...)` binds it without a definition.
     mod.has_module_getattr = "__getattr__" in mod.symbols or "__getattr__" in mod.top_bound
     if is_test:
