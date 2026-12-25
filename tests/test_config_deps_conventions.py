@@ -98,7 +98,7 @@ def test_wrong_setting_type_names_the_setting_and_expected_type(tmp_path, settin
 @pytest.mark.parametrize(
     ("line", "message"),
     [
-        ('fail_on = "warn"', "fail_on: 'warn' is not a severity; use error, warning or info"),
+        ('fail_on = "warn"', "fail_on: 'warn' is not a severity; use error, warning, info or never"),
         ('severity = { WC104 = "high" }', "severity.WC104: 'high' is not a severity; use error, warning or info"),
         (
             'severity = { undefined-name = "off" }',

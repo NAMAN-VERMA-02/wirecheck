@@ -319,7 +319,7 @@ Everything works without configuration. To tune it, add to `pyproject.toml`:
 
 ```toml
 [tool.wirecheck]
-fail_on = "error"                       # error | warning | info
+fail_on = "error"                       # error | warning | info | never
 disable = ["WC307"]                     # rule ids or names
 enable = ["WC506"]                      # turn on rules that are off by default
 severity = { WC304 = "info" }

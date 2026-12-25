@@ -9,6 +9,7 @@ import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from .model import Severity
 
@@ -212,7 +213,7 @@ class Config:
     disable: set[str] = field(default_factory=set)
     enable: set[str] = field(default_factory=set)
     severity: dict[str, Severity] = field(default_factory=dict)
-    fail_on: Severity = Severity.ERROR
+    fail_on: Severity | Literal["never"] = Severity.ERROR  # "never": report findings, never fail
     min_confidence: float = 0.8  # how consistent a convention must be before drift is reported
     min_support: int = 8  # how many examples a convention needs before it is trusted
     decorated_is_wired: bool = True  # a decorator usually registers a function somewhere
@@ -240,6 +241,15 @@ class Config:
 def _rule_key(value: object) -> str:
     text = str(value).strip()
     return text.upper() if text.upper().startswith("WC") else text
+
+
+def _fail_on(value: str) -> Severity | Literal["never"]:
+    if value.lower() == "never":
+        return "never"
+    try:
+        return Severity(value.lower())
+    except ValueError:
+        raise ValueError(f"fail_on: {value!r} is not a severity; use error, warning, info or never") from None
 
 
 def _severity(setting: str, value: str) -> Severity:
@@ -277,7 +287,7 @@ def _apply(cfg: Config, data: dict) -> None:
     if "fail_on" in data:
         if not isinstance(data["fail_on"], str):
             raise ValueError("fail_on must be a string")
-        cfg.fail_on = _severity("fail_on", data["fail_on"])
+        cfg.fail_on = _fail_on(data["fail_on"])
     if "min_confidence" in data:
         if type(data["min_confidence"]) not in (int, float):
             raise ValueError("min_confidence must be a number")
