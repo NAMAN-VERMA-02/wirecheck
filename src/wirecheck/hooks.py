@@ -574,9 +574,8 @@ def install_git(root: Path, force: bool = False, command: str | None = None) -> 
             return InstallResult(path, False, f"wirecheck pre-commit hook already installed at {path}")
         if GIT_HOOK_MARKER not in existing and not force:
             raise FileExistsError(f"{path} exists and was not written by wirecheck; re-run with --force to replace it")
-        if GIT_HOOK_MARKER not in existing:
-            backup = path.with_name(path.name + ".bak")
-            _atomic_write(backup, existing, mode=0o755)
+        backup = path.with_name(path.name + ".bak")
+        _atomic_write(backup, existing, mode=0o755)
     hooks_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, script, mode=0o755)
     return InstallResult(path, True, f"installed pre-commit hook at {path}", backup)

@@ -321,7 +321,39 @@ def test_install_git(repo):
     assert res.changed and "wirecheck check --staged" in text and text.startswith("#!/bin/sh")
     if os.name != "nt":  # no exec bit on Windows; Git for Windows runs the hook through sh
         assert hook.stat().st_mode & 0o111
-    assert not hooks.install_git(repo, command="wirecheck").changed
+    again = hooks.install_git(repo, command="wirecheck")
+    assert not again.changed
+    assert again.backup is None
+    assert not hook.with_name("pre-commit.bak").exists()
+
+
+def test_install_git_backs_up_user_modified_hook(repo, capsys, monkeypatch):
+    from wirecheck import cli
+
+    monkeypatch.setattr(hooks, "wirecheck_command", lambda: "wirecheck")
+    hooks.install_git(repo, command="wirecheck")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    customized = hook.read_text(encoding="utf-8").replace(
+        "exec wirecheck check --staged\n",
+        "npm run lint || exit 1\nexec wirecheck check --staged\n",
+    )
+    hook.write_text(customized, encoding="utf-8", newline="\n")
+
+    assert cli.main(["install", "git", "--root", str(repo)]) == 0
+    out = capsys.readouterr().out
+    backup = hook.with_name("pre-commit.bak")
+    assert backup.exists()
+    assert backup.read_text(encoding="utf-8") == customized
+    assert str(backup) in out
+    assert "npm run lint" not in hook.read_text(encoding="utf-8")
+    assert "exec wirecheck check --staged" in hook.read_text(encoding="utf-8")
+
+    # Reinstalling with nothing changed is a no-op and writes no backup.
+    backup.unlink()
+    assert cli.main(["install", "git", "--root", str(repo)]) == 0
+    out_again = capsys.readouterr().out
+    assert not backup.exists()
+    assert "previous version saved" not in out_again
 
 
 def test_install_git_refuses_foreign_hook(repo):
