@@ -303,3 +303,25 @@ def test_package_flag_and_module_getattr():
     m = parse_module("def __getattr__(name):\n    return 1\n", "pkg/__init__.py", "pkg")
     assert m.is_package
     assert m.has_module_getattr
+
+
+# Bracketed ignore comments never fall back to silencing every rule ----------------
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        ("# wirecheck: ignore[unknown-member]", {"UNKNOWN-MEMBER"}),
+        ("# wirecheck: ignore [WC307]", {"WC307"}),
+        ("# wirecheck: ignore[WC307]", {"WC307"}),
+        ("# wirecheck: ignore", {"*"}),
+        ("# wirecheck: ignore[WC307, unknown-member]", {"WC307", "UNKNOWN-MEMBER"}),
+    ],
+)
+def test_ignore_comment_rules(comment, expected):
+    m = parse(f"import a  {comment}\n")
+    assert m.suppressions[1] == expected
+
+
+@pytest.mark.parametrize("comment", ["# wirecheck: ignore[]", "# wirecheck: ignore[!!]", "# wirecheck: ignore[WC307"])
+def test_malformed_bracket_never_silences_all(comment):
+    m = parse(f"import a  {comment}\n")
+    assert "*" not in m.suppressions.get(1, set())

@@ -58,6 +58,22 @@ def test_wc101_import_of_missing_name(repo):
     assert "get_user" in f.hint
 
 
+@pytest.mark.parametrize(
+    ("comment", "reported"),
+    [
+        ("", True),
+        ("  # wirecheck: ignore[WC307]", True),
+        ("  # wirecheck: ignore[unknown-member]", True),
+        ("  # wirecheck: ignore [WC307]", True),
+        ("  # wirecheck: ignore[WC101]", False),
+        ("  # wirecheck: ignore", False),
+    ],
+)
+def test_wc101_ignore_comment_only_silences_the_rules_it_names(repo, comment, reported):
+    repo.write({"app/api.py": f"from app.users import fetch_user{comment}\n\nfetch_user(1)\n"})
+    assert bool(findings_for(repo.check(), "WC101")) is reported
+
+
 def test_wc101_import_of_missing_module(repo):
     repo.write({"app/api.py": "import app.userz\n"})
     (f,) = findings_for(repo.check(), "WC101")

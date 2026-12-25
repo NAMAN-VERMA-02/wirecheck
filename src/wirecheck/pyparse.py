@@ -29,7 +29,10 @@ from .model import (
 
 # Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
 _IGNORE_FILE_RE = re.compile(r"#\s*wirecheck:\s*ignore-file(?:\s*\[([A-Za-z0-9_,\s]+)\])?\s*")
-_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?!-file)(?:\[([A-Za-z0-9_,\s]+)\])?")
+# Group 1 is the bracket part, if any: once a bracket is present the comment never silences every rule, even when
+# the contents are unknown or malformed. Only a comment with no bracket at all means "all rules".
+_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?!-file)(\s*\[([^\]]*)\]?)?")
+_RULE_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
@@ -191,8 +194,13 @@ def _scan_comments(
                 file_suppressions.update(r for r in rules if r)
             m = _SUPPRESS_RE.search(tok.string)
             if m:
-                rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
-                suppressions.setdefault(line, set()).update(r for r in rules if r)
+                if m.group(1) is None:
+                    rules = {"*"}
+                else:
+                    parts = (r.strip() for r in m.group(2).split(","))
+                    rules = {r.upper() for r in parts if _RULE_NAME_RE.fullmatch(r)}
+                if rules:
+                    suppressions.setdefault(line, set()).update(rules)
             n = _NOQA_RE.search(tok.string)
             if n:
                 mapped = {_NOQA_MAP[c.strip().upper()] for c in n.group(1).split(",") if c.strip().upper() in _NOQA_MAP}
