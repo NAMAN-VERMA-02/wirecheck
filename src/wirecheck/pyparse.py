@@ -626,7 +626,11 @@ class _Collector(ast.NodeVisitor):
                 )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
             first = node.args[0] if node.args else None
-            arg_type = self._receiver_type(first) if isinstance(first, ast.Name) and callee.endswith("replace") else ""
+            arg_type = ""
+            if isinstance(first, ast.Name) and callee.endswith("replace"):
+                head = callee.split(".")[0]
+                if not any(head in env for env in self.envs[1:]):  # a local name hides the import
+                    arg_type = self._receiver_type(first)
             self.mod.name_calls.append(NameCall(callee, site, arg_type))
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):

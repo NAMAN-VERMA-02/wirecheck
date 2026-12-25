@@ -154,7 +154,7 @@ def _replace_calls(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, str
     for acc in m.member_accesses:
         if acc.attr == "_replace" and acc.call is not None and acc.call.checkable:
             cls = idx.resolve_type(m, acc.type_expr)
-            if cls is not None:
+            if cls is not None and idx.lookup_member_owner(cls, "_replace") is None:  # not the class's own method
                 yield acc.call, cls, f"{cls.rsplit('.', 1)[-1]}._replace(...)"
 
 
@@ -167,7 +167,12 @@ def bad_replace_calls(ctx: CheckContext) -> Iterator[Finding]:
             if got is None or got[1] != "fields" or not ctx.is_new_line(m, call.line):
                 continue
             names = got[0].positional + got[0].kwonly
-            unknown = [k for k in call.kwnames if k not in names]
+            # `obj` may be a subclass here (`isinstance` in a branch), so its fields count too.
+            unknown = [
+                k
+                for k in call.kwnames
+                if k not in names and all(idx.class_has_member(d, k) is False for d in idx.descendants(cls))
+            ]
             if not unknown:
                 continue
             hint = f"Fields: {', '.join(names)}."

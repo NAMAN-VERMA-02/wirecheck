@@ -483,3 +483,23 @@ def test_wc201_namedtuple_replace_with_unknown_field_is_flagged(repo):
     repo.write(_append("app/api.py", f"{extra}\n\n{body}"))
     (hit,) = findings_for(repo.check(), "WC201")
     assert "no field `c`" in hit.message and "_replace" in hit.message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def f(p: Own):\n    return p._replace(b=2)\n",
+        "def f(p: Point):\n    if isinstance(p, Point3):\n        return replace(p, z=2)\n    return p\n",
+        "def f(p: Point):\n    def replace(o, **kw):\n        return o\n\n    return replace(p, z=2)\n",
+        "def f(p: Point, replace):\n    return replace(p, xx=2)\n",
+    ],
+    ids=["own-method", "subclass-field", "local-function", "parameter"],
+)
+def test_wc201_correct_replace_calls_are_silent(repo, body):
+    classes = (
+        "from dataclasses import dataclass, replace\n\n\n"
+        "@dataclass\nclass Point3(Point):\n    z: int = 0\n\n\n"
+        "@dataclass\nclass Own:\n    a: int\n\n    def _replace(self, **kw):\n        return self\n\n\n"
+    )
+    repo.write(_append("app/api.py", classes + body))
+    assert not findings_for(repo.check(), "WC201")
