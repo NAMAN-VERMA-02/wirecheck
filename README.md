@@ -172,6 +172,8 @@ Other claims ("added tests", "created `retry.py`", "no breaking changes") are ch
 
 A loop guard lets the agent stop when it truly cannot fix an error.
 
+`wirecheck uninstall` with `claude`, `gemini`, `cursor`, `statusline` or `git` removes what `install` wrote and leaves the rest as it was. For git it also puts back the hook that was replaced.
+
 <details>
 <summary><b>pre-commit</b></summary>
 
