@@ -58,6 +58,23 @@ def test_wc101_import_of_missing_name(repo):
     assert "get_user" in f.hint
 
 
+@pytest.mark.parametrize(
+    ("comment", "reported"),
+    [
+        ("", True),
+        ("  # wirecheck: ignore[WC307]", True),
+        ("  # wirecheck: ignore[unknown-member]", True),
+        ("  # wirecheck: ignore [WC307]", True),
+        ("  # wirecheck: ignore[WC101]", False),
+        ("  # wirecheck: ignore[unresolved-import]", False),
+        ("  # wirecheck: ignore", False),
+    ],
+)
+def test_wc101_ignore_comment_only_silences_the_rules_it_names(repo, comment, reported):
+    repo.write({"app/api.py": f"from app.users import fetch_user{comment}\n\nfetch_user(1)\n"})
+    assert bool(findings_for(repo.check(), "WC101")) is reported
+
+
 def test_wc101_import_of_missing_module(repo):
     repo.write({"app/api.py": "import app.userz\n"})
     (f,) = findings_for(repo.check(), "WC101")
@@ -448,6 +465,22 @@ def test_syntax_error_names_the_running_python(tmp_path):
     (f,) = findings_for(repo.check(), "WC100")
     assert f.severity.value == "error" and f.line == 1
     assert f"Python {sys.version_info.major}.{sys.version_info.minor} cannot parse this file" in f.message
+
+
+def test_wc101_ignores_gitignored_module(tmp_path):
+    repo = Repo(tmp_path).write({".gitignore": "app/generated.py\n", "app/__init__.py": ""}).commit()
+    repo.write(
+        {
+            "app/use.py": """
+                import app.generated
+                from app.generated import Schema
+                import app.missing
+                from app.missing import Missing
+            """
+        }
+    )
+    wc101 = findings_for(repo.check(), "WC101")
+    assert [f.symbol for f in wc101] == ["app.missing", "app.missing"]
 
 
 def test_syntax_error_already_present_at_base_is_information(tmp_path):

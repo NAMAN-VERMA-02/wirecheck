@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import PurePosixPath
@@ -84,9 +85,11 @@ _STUB_BODIES = {
     "docstring": "only a docstring",
     "not-implemented": "`raise NotImplementedError`",
     "not-implemented-constant": "`raise NotImplemented`",
+    "return-stub": "a `return` saying it is not implemented",
+    "print-stub": "a `print` saying it is not implemented",
+    "assert-stub": "`assert False` saying it is not implemented",
 }
-
-_SEVERE_STUBS = frozenset({"not-implemented", "not-implemented-constant"})
+_SEVERE_STUBS = {"not-implemented", "not-implemented-constant", "return-stub", "print-stub", "assert-stub"}
 
 
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
@@ -196,6 +199,35 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_TEST_DISCOVERY_RE = re.compile(r"^\s*[\"']?python_(?:files|functions|classes)\b", re.M)
+
+
+def _is_test_file(path: str) -> bool:
+    """Whether pytest or unittest finds tests in `path` by its name."""
+    name = PurePosixPath(path).name
+    return name.startswith("test") or name.endswith(("_test.py", "_tests.py"))
+
+
+def _own_test_names(ctx: CheckContext) -> bool:
+    """The project tells pytest which names are tests, so a new name says nothing."""
+    for name in ("pyproject.toml", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg"):
+        try:
+            text = (ctx.config.root / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _TEST_DISCOVERY_RE.search(text):
+            return True
+    return False
+
+
+def _still_collected(ctx: CheckContext, m: Module) -> bool:
+    """`m` is a test file, or a test file imports its tests (a shared base class)."""
+    if _is_test_file(m.path):
+        return True
+    users = (ctx.index.modules.get(name) for name in ctx.index.importers_of(m.name))
+    return any(user is not None and _is_test_file(user.path) for user in users)
+
+
 def _test_symbols(m: Module | None) -> dict[str, Symbol]:
     if m is None:
         return {}
@@ -215,10 +247,35 @@ def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
     return bool(kept) and sum(kept) >= old.test_asserts
 
 
-def _new_test_names(ctx: CheckContext) -> set[str]:
+def _renamed_to_non_test(ctx: CheckContext, m: Module, old: Symbol) -> Symbol | None:
+    """The new symbol when `old` was renamed to a name pytest will not collect."""
+    renamed = ctx.renamed_to(m.path, old)
+    if renamed:
+        target = m.symbols.get(renamed)
+        return target if target is not None and target.test_asserts < 0 else None
+    for new in ctx.new_symbols(m):
+        if new.kind == old.kind and new.test_asserts < 0 and new.name.lstrip("_") == old.name:
+            return new
+    return None
+
+
+def _renamed_to_non_test_file(ctx: CheckContext, old_path: str, gone: list[Symbol]) -> str:
+    """Path of a new file that holds a deleted test file's tests, but is no test file (unstaged rename)."""
+    if not _is_test_file(old_path):
+        return ""
+    gone_names = {s.name for s in gone}
+    for m in ctx.changed_modules():
+        if m.path not in ctx.changes.new_files or _still_collected(ctx, m):
+            continue
+        if any(s.name in gone_names for s in m.symbols.values()):
+            return m.path
+    return ""
+
+
+def _new_test_names(ctx: CheckContext, own_names: bool) -> set[str]:
     names: set[str] = set()
     for m in ctx.changed_modules():
-        if m.is_test:
+        if m.is_test and (own_names or _still_collected(ctx, m)):
             names |= {s.name for s in ctx.new_symbols(m) if s.test_asserts >= 0}
     return names
 
@@ -259,26 +316,55 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
     """
-    moved = _new_test_names(ctx)
+    own_names = _own_test_names(ctx)
+    moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
     # People delete obsolete tests all the time, so a deletion alone is a warning, not a block.
     deletion = Severity.INFO if source_removed else Severity.WARNING
+    rename_sev = Severity.WARNING if source_removed else Severity.ERROR
     for path in ctx.changes.deleted_files:
         base = ctx.base_modules.get(path)
         if base is None or not base.is_test:
             continue
         gone = [s for s in _test_symbols(base).values() if s.name not in moved]
         if gone:
-            yield finding(
-                "WC403",
-                deletion,
-                path,
-                1,
-                f"the change deletes test file `{path}` with {len(gone)} test(s) that do not reappear elsewhere",
-                "Keep the tests, or explain why they are obsolete.",
-                path,
-            )
+            new_path = "" if own_names else _renamed_to_non_test_file(ctx, path, gone)
+            if new_path:
+                yield finding(
+                    "WC403",
+                    rename_sev,
+                    new_path,
+                    1,
+                    f"test file `{path}` was renamed to `{new_path}`, which pytest will not collect ({len(gone)} test(s))",
+                    "Keep a `test_*.py` or `*_test.py` filename so pytest still collects these tests, or justify their removal.",
+                    path,
+                )
+            else:
+                yield finding(
+                    "WC403",
+                    deletion,
+                    path,
+                    1,
+                    f"the change deletes test file `{path}` with {len(gone)} test(s) that do not reappear elsewhere",
+                    "Keep the tests, or explain why they are obsolete.",
+                    path,
+                )
     for m in ctx.changed_modules():
+        old_path = ctx.changes.renamed_from.get(m.path)
+        if old_path and not own_names and _is_test_file(old_path) and not _still_collected(ctx, m):
+            base = ctx.base_modules.get(m.path)
+            gone = [s for s in _test_symbols(base).values() if s.name not in moved]
+            if gone:
+                yield finding(
+                    "WC403",
+                    rename_sev,
+                    m,
+                    1,
+                    f"test file `{old_path}` was renamed to `{m.path}`, which pytest will not collect ({len(gone)} test(s))",
+                    "Keep a `test_*.py` or `*_test.py` filename so pytest still collects these tests, or justify their removal.",
+                    old_path,
+                )
+            continue
         if not m.is_test:
             continue
         base = ctx.base_modules.get(m.path)
@@ -288,12 +374,22 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
         for qual, old in before.items():
             new = after.get(qual)
             if new is None:
-                if (
-                    qual not in m.symbols
-                    and old.name not in moved
-                    and not ctx.renamed_to(m.path, old)
-                    and not _renamed_test(ctx, m, old)
-                ):
+                renamed_sym = _renamed_to_non_test(ctx, m, old)
+                if renamed_sym is not None:
+                    is_fixture = any(d.rsplit(".", 1)[-1] == "fixture" for d in old.decorators)
+                    # A helper that the other tests call still runs.
+                    if not (own_names or is_fixture or renamed_sym.name in m.referenced_names):
+                        yield finding(
+                            "WC403",
+                            rename_sev,
+                            m,
+                            renamed_sym.line,
+                            f"test `{qual}` was renamed to `{renamed_sym.qualname}`, which pytest will not collect",
+                            "Rename it back to a `test_` name so pytest still runs it, or justify its removal.",
+                            qual,
+                        )
+                    continue
+                if qual not in m.symbols and old.name not in moved and not _renamed_test(ctx, m, old):
                     yield finding(
                         "WC403",
                         deletion,

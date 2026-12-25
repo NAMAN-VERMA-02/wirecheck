@@ -223,6 +223,8 @@ class Module:
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
     dunder_all: list[str] | None = None
+    dunder_all_lines: dict[str, int] = field(default_factory=dict)  # name in `__all__` -> its line
+    dunder_all_partial: bool = False  # `__all__` also uses `other.__all__`, `__all__.remove(name)` or the like
     has_star_import: bool = False
     has_module_getattr: bool = False
     dynamic_imports: bool = False  # importlib / pkgutil / __import__ usage

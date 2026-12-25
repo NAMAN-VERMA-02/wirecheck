@@ -427,6 +427,91 @@ def test_wc203_silent_when_callers_updated(repo):
     assert not findings_for(repo.check(), "WC203")
 
 
+STORE = """
+    from app.disk import sync
+
+    __all__ = [
+        "load",
+        "save",
+        "sync",
+    ]
+
+    def load():
+        return 1
+
+    def save(value):
+        return value
+    """
+WITHOUT_SAVE = dedent(STORE).replace("def save(value):\n    return value\n", "")
+
+
+@pytest.mark.parametrize(
+    ("changed", "line", "message", "hint"),
+    [
+        (WITHOUT_SAVE, 5, "lists `save`, which this change removes", "Take `save` out"),
+        (
+            dedent(STORE).replace("def save(", "def store("),
+            5,
+            "lists `save`, which this change renamed to `store`",
+            "List `store` instead",
+        ),
+        (dedent(STORE).replace("from app.disk import sync\n", ""), 4, "lists `sync`", "Take `sync` out"),
+        # The edit touches the line of `__all__` itself.
+        (
+            '__all__ = ["load", "save", "new"]\ndef load():\n    return 1\ndef new():\n    return 2\n',
+            1,
+            "lists `save`",
+            "",
+        ),
+    ],
+)
+def test_wc203_removed_name_still_in_dunder_all(tmp_path, changed, line, message, hint):
+    disk = "def sync():\n    return 0\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/disk.py": disk, "app/store.py": STORE}).commit()
+    repo.write({"app/store.py": changed})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line) == ("app/store.py", line)
+    assert message in f.message and hint in f.hint and "from app.store import *" in f.hint
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        WITHOUT_SAVE.replace('    "save",\n', ""),
+        WITHOUT_SAVE + "\ndef __getattr__(name):\n    return name\n",
+        WITHOUT_SAVE + "\nimport lazy\n__getattr__, __dir__, _ = lazy.attach(__name__)\n",
+        WITHOUT_SAVE + "\nfrom app.disk import *\n",
+        WITHOUT_SAVE + "\nfrom app.disk import sync as save\n",
+        WITHOUT_SAVE + "\nfrom app import disk\n__all__ += disk.__all__\n",
+        WITHOUT_SAVE + "\ntry:\n    from fast import save\nexcept ImportError:\n    save = None\n",
+        WITHOUT_SAVE + '\n__all__.remove("save")\n',
+        WITHOUT_SAVE + '\nglobals()["save"] = load\n',
+    ],
+    ids=[
+        "updated",
+        "getattr",
+        "lazy-getattr",
+        "star-import",
+        "imported",
+        "built-from-another-module",
+        "try",
+        "remove",
+        "globals",
+    ],
+)
+def test_wc203_dunder_all_that_still_holds_or_cannot_be_known(tmp_path, changed):
+    disk = "__all__ = ['sync']\ndef sync():\n    return 0\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/disk.py": disk, "app/store.py": STORE}).commit()
+    repo.write({"app/store.py": changed})
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_name_missing_from_dunder_all_before_the_change_is_not_reported(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": WITHOUT_SAVE.split("\n", 2)[2]}).commit()
+    repo.write({"app/store.py": WITHOUT_SAVE.split("\n", 2)[2] + "\ndef other():\n    return 3\n"})
+    assert not findings_for(repo.check(), "WC203")
+
+
 def test_deleted_module_hint_names_the_new_module_that_defines_the_name(tmp_path):
     repo = (
         Repo(tmp_path)

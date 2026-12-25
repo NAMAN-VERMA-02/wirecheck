@@ -106,6 +106,12 @@ def test_stop_active_without_our_previous_block_still_blocks(fake_engine, repo):
     assert out["decision"] == "block"
 
 
+def test_stop_does_not_block_when_config_fail_on_is_never(fake_engine, repo):
+    (repo / ".wirecheck.toml").write_text('fail_on = "never"\n')
+    fake_engine.state["findings"] = [ERR]
+    assert run("claude-stop", {"cwd": str(repo), "session_id": "n", "stop_hook_active": False}) is None
+
+
 def test_post_tool_runs_fast_rules_on_edited_file(fake_engine, repo):
     fake_engine.state["findings"] = [ERR]
     payload = {
@@ -755,9 +761,9 @@ def test_the_fallback_command_does_not_import_from_the_project(tmp_path, monkeyp
 @pytest.mark.parametrize(
     ("config_file", "content", "expected_error"),
     [
-        (".wirecheck.toml", 'fail_on = "never"\n', "fail_on"),
+        (".wirecheck.toml", 'fail_on = "sometimes"\n', "fail_on"),
         (".wirecheck.toml", "fail_on = [\n", ".wirecheck.toml"),
-        ("pyproject.toml", '[tool.wirecheck]\nfail_on = "never"\n', "[tool.wirecheck]"),
+        ("pyproject.toml", '[tool.wirecheck]\nfail_on = "sometimes"\n', "[tool.wirecheck]"),
     ],
 )
 @pytest.mark.parametrize("hook_kind", ["claude-stop", "gemini-after-agent"])
@@ -773,7 +779,7 @@ def test_stop_hooks_report_broken_config_without_blocking(tmp_path, config_file,
 
 
 def test_stop_hook_reports_broken_config_before_first_commit(tmp_path):
-    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'})
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "sometimes"\n'})
     repo.write({"shop/quote.py": BAD})
 
     out = run("claude-stop", {"cwd": str(repo.root), "session_id": "s-uncommitted"})
@@ -791,7 +797,7 @@ def test_stop_hook_reports_broken_config_before_first_commit(tmp_path):
     ],
 )
 def test_edit_hooks_report_broken_config_without_blocking(tmp_path, hook_kind, key):
-    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'}).commit()
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "sometimes"\n'}).commit()
     target = repo.root / "shop/quote.py"
     repo.write({"shop/quote.py": BAD})
     payload = {
@@ -810,7 +816,7 @@ def test_edit_hooks_report_broken_config_without_blocking(tmp_path, hook_kind, k
 
 
 def test_cursor_stop_reports_broken_config_on_stderr_without_followup(tmp_path, capsys):
-    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'}).commit()
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "sometimes"\n'}).commit()
     repo.write({"shop/quote.py": BAD})
 
     out = run("cursor-stop", {"workspace_roots": [str(repo.root)], "conversation_id": "s-cur", "status": "completed"})
