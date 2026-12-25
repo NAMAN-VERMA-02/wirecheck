@@ -619,7 +619,7 @@ _CHANGELOG = re.compile(
 _DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*///')
 # Lines that can belong to a longer docstring or doc comment; the diff does not show its start.
 _MAYBE_DOC = re.compile(r"^\s*(?:\*\s|#)")
-_PROSE = re.compile(r"^\s*[A-Za-z][\w ,.'`:()-]{15,}$")
+_DOC_PROSE = re.compile(r"^\s*[A-Za-z][\w ,.'`:()-]{15,}$")
 
 
 @dataclass
@@ -697,7 +697,7 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
         if (t.startswith("docstring") or t in ("docs", "documentation")) and any(
-            _MAYBE_DOC.search(line) or f.path.lower().endswith((".py", ".pyi")) and _PROSE.search(line)
+            _MAYBE_DOC.search(line) or f.path.lower().endswith((".py", ".pyi")) and _DOC_PROSE.search(line)
             for f in files
             for line in f.added
         ):
