@@ -396,6 +396,27 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
     return asserts, skips
 
 
+def property_value(node: FunctionNode) -> str:
+    """A plain property getter that returns a known non-callable value, or an unknown empty string."""
+    if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
+        return ""
+    if not isinstance(node.decorator_list[0], ast.Name) or node.decorator_list[0].id != "property":
+        return ""
+    if node.returns is not None:
+        ann = annotation_type(node.returns)
+        # Unknown annotations (including Callable, aliases, Any and object) are not proof.
+        return ann if ann in {"int", "float", "bool", "str", "bytes", "complex", "list", "tuple", "dict", "set"} else ""
+    body = node.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    # Only a single unconditional literal return; do not guess about arbitrary expressions.
+    if len(body) == 1 and isinstance(body[0], ast.Return):
+        value = body[0].value
+        if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set)):
+            return "literal"
+    return ""
+
+
 def class_info(node: ast.ClassDef) -> ClassInfo:
     """Collect every member a class visibly defines, and whether that list can be trusted."""
     info = ClassInfo(

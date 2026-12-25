@@ -404,6 +404,119 @@ def test_wc202_method_signature_change(repo):
     assert f.path == "app/api.py" and "strict" in f.message
 
 
+# A property can be accessed as a value, but a converted method must not still be called.
+@pytest.mark.parametrize("new_call", [False, True])
+def test_wc202_method_converted_to_property(tmp_path, new_call):
+    models = "class Cart:\n    def total(self):\n        return 1\n"
+    caller = "from models import Cart\n\ncart = Cart()\ncart.total()\n"
+    repo = Repo(tmp_path).write({"models.py": models, "use.py": caller if not new_call else ""}).commit()
+    repo.write({"models.py": models.replace("    def total", "    @property\n    def total"), "use.py": caller})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "use.py" and f.line == 4
+    assert "Cart.total" in f.message and "property" in f.message
+    assert "models.py:3" in f.hint and "parentheses" in f.hint
+
+
+@pytest.mark.parametrize("getter", ["return lambda: 1", "return self.callback"])
+def test_wc202_callable_or_unknown_property_is_silent(tmp_path, getter):
+    before = "class Cart:\n    def total(self):\n        return 1\n"
+    caller = "from models import Cart\ncart = Cart()\ncart.total()\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": f"class Cart:\n    @property\n    def total(self):\n        {getter}\n"})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_callable_property_annotation_is_silent(tmp_path):
+    before = "from typing import Callable\nclass Cart:\n    def total(self):\n        return 1\n"
+    caller = "from models import Cart\ncart = Cart()\ncart.total()\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write(
+        {
+            "models.py": "from typing import Callable\nclass Cart:\n    @property\n    def total(self) -> Callable[[], int]:\n        return lambda: 1\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_existing_property_is_silent(tmp_path):
+    models = "class Cart:\n    @property\n    def total(self):\n        return 1\n"
+    repo = Repo(tmp_path).write({"models.py": models}).commit()
+    repo.write({"use.py": "from models import Cart\ncart = Cart()\ncart.total()\n"})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_property_access_without_call_is_silent(tmp_path):
+    before = "class Cart:\n    def total(self):\n        return 1\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"models.py": before, "use.py": "from models import Cart\ncart = Cart()\ncart.total()\n"})
+        .commit()
+    )
+    repo.write(
+        {
+            "models.py": before.replace("    def total", "    @property\n    def total"),
+            "use.py": "from models import Cart\ncart = Cart()\ncart.total\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize("annotation", ["int", "str", "'int'"])
+def test_wc202_annotated_non_callable_property(tmp_path, annotation):
+    before = "class Cart:\n    def total(self):\n        return self.value\n"
+    caller = "from models import Cart\ncart = Cart()\ncart.total()\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": before.replace("def total(self):", f"@property\n    def total(self) -> {annotation}:")})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "use.py" and "Cart.total" in f.message
+
+
+def test_wc202_new_property_and_call_is_silent(tmp_path):
+    repo = Repo(tmp_path).write({"models.py": "class Cart:\n    pass\n"}).commit()
+    repo.write(
+        {
+            "models.py": "class Cart:\n    @property\n    def total(self):\n        return 1\n",
+            "use.py": "from models import Cart\ncart = Cart()\ncart.total()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_wc202_inherited_property_dispatch(tmp_path, override):
+    child = (
+        "class Child(Cart):\n    def total(self):\n        return 2\n" if override else "class Child(Cart):\n    pass\n"
+    )
+    models = "class Cart:\n    def total(self):\n        return 1\n\n" + child
+    caller = "from models import Child\ncart = Child()\ncart.total()\n"
+    repo = Repo(tmp_path).write({"models.py": models, "use.py": caller}).commit()
+    repo.write({"models.py": models.replace("class Cart:\n    def", "class Cart:\n    @property\n    def", 1)})
+    assert len(findings_for(repo.check(), "WC202")) == (0 if override else 1)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "from external import Base\nclass Cart(Base):\n    def total(self):\n        return 1\n",
+        "class Cart:\n    def __getattribute__(self, name):\n        return lambda: 1\n    def total(self):\n        return 1\n",
+        "from external import property\nclass Cart:\n    def total(self):\n        return 1\n",
+    ],
+)
+def test_wc202_uncertain_property_dispatch_is_silent(tmp_path, before):
+    caller = "from models import Cart\ncart = Cart()\ncart.total()\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": before.replace("    def total", "    @property\n    def total")})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_preexisting_invalid_call_is_silent(tmp_path):
+    before = "class Cart:\n    def total(self):\n        return 1\n"
+    caller = "from models import Cart\ncart = Cart()\ncart.total(1)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": before.replace("    def total", "    @property\n    def total")})
+    assert not findings_for(repo.check(), "WC202")
+
+
 # WC203 ------------------------------------------------------------------------------
 def test_wc203_renamed_function_still_imported(repo):
     changed = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")
