@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
-from ..model import Finding, Module, Severity
+from ..model import Finding, HiddenUse, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -380,18 +380,37 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# Code that can add names to a module, or to builtins, which no binding shows.
+_NAME_INJECTORS = {"builtins", "modules", "f_globals", "global_enum", "_convert_"}
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
-    """WC104: names read in new code that are bound nowhere in their module."""
+    """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
         known = m.bound_names | _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        loads: list[NameUse | HiddenUse] = [u for u in m.name_loads if u.name not in known]
+        if not _NAME_INJECTORS & m.referenced_names:
+            loads += [u for u in m.hidden_loads if u.name not in _BUILTIN_NAMES and u.name != "_"]
         reported: set[str] = set()
-        for use in m.name_loads:
-            if use.name in known or use.name in reported or not ctx.is_new_line(m, use.line):
+        for use in loads:
+            if use.name in reported or not ctx.is_new_line(m, use.line):
                 continue
             reported.add(use.name)
+            if isinstance(use, HiddenUse):
+                yield finding(
+                    "WC104",
+                    Severity.ERROR,
+                    m,
+                    use.line,
+                    f"`{use.name}` is used here, but only another scope defines it",
+                    f"This line cannot see the `{use.name}` bound at line {use.bound_line}. Pass it in or define it "
+                    "here. A class attribute needs `self.` or the class name.",
+                    use.name,
+                )
+                continue
             if all_names is None:
                 all_names = {s.name for s in ctx.index.all_symbols()}
             yield finding(
