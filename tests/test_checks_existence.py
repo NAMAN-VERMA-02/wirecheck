@@ -231,6 +231,44 @@ def test_wc102_silent_for_sibling_script_module(repo):
     assert not findings_for(repo.check(), "WC102")
 
 
+@pytest.mark.parametrize(
+    ("stmt", "module", "version", "hint_word"),
+    [
+        ("import distutils\n", "distutils", "3.12", "packaging"),
+        ("from distutils.version import LooseVersion\n", "distutils", "3.12", "shutil"),
+        ("import imp\n", "imp", "3.12", "importlib"),
+        ("import asyncore\n", "asyncore", "3.12", "asyncio"),
+        ("import cgi\n", "cgi", "3.13", "urllib.parse"),
+        ("import imghdr\n", "imghdr", "3.13", "filetype"),
+        ("import pipes\n", "pipes", "3.13", "subprocess"),
+        ("import telnetlib\n", "telnetlib", "3.13", "telnetlib3"),
+    ],
+)
+def test_wc102_removed_stdlib_modules_report_version_and_hint(repo, stmt, module, version, hint_word):
+    if module in sys.stdlib_module_names:
+        pytest.skip(f"{module} is still in stdlib on this Python")
+    repo.write({"app/api.py": stmt})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "error"
+    assert f"`{module}` was removed in Python {version}" in f.message
+    assert hint_word in f.hint
+    assert "PyPI" not in f.hint
+
+
+def test_wc102_removed_stdlib_inside_try_stays_silent(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                try:
+                    import distutils
+                except ImportError:
+                    distutils = None
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC102")
+
+
 # WC103 ------------------------------------------------------------------------------
 def test_wc103_missing_module_attribute(repo):
     repo.write({"app/api.py": "from app import users\n\nusers.fetch_user(1)\n"})

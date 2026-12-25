@@ -253,6 +253,37 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
 
 _SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
 
+# Standard library modules removed in Python 3.12 and 3.13 -> (version, replacement hint).
+_REMOVED_STDLIB: dict[str, tuple[str, str]] = {
+    # Python 3.12
+    "asynchat": ("3.12", "Use `asyncio` instead."),
+    "asyncore": ("3.12", "Use `asyncio` instead."),
+    "distutils": ("3.12", "Use `shutil` or `packaging` (or `setuptools` for build scripts) instead."),
+    "imp": ("3.12", "Use `importlib` instead."),
+    "smtpd": ("3.12", "Use `aiosmtpd` instead."),
+    # Python 3.13 (PEP 594 and lib2to3)
+    "aifc": ("3.13", "Use `standard-aifc` or `soundfile` instead."),
+    "audioop": ("3.13", "Use `audioop-lts` instead."),
+    "cgi": ("3.13", "Use `urllib.parse`, `email.message`, or `python-multipart` instead."),
+    "cgitb": ("3.13", "Use `traceback` instead."),
+    "chunk": ("3.13", "Use `standard-chunk` instead."),
+    "crypt": ("3.13", "Use `hashlib`, `hmac`, `secrets`, or a password-hashing library instead."),
+    "imghdr": ("3.13", "Use `filetype`, `puremagic`, or `Pillow` instead."),
+    "lib2to3": ("3.13", "Use `ast` or `libcst` instead."),
+    "mailcap": ("3.13", "Use `mimetypes` instead."),
+    "msilib": ("3.13", "Use an external Windows installer tool instead."),
+    "nis": ("3.13", "There is no standard library replacement."),
+    "nntplib": ("3.13", "Use `pynntp` instead."),
+    "ossaudiodev": ("3.13", "Use `sounddevice` or `pyaudio` instead."),
+    "pipes": ("3.13", "Use `subprocess` and `shlex.quote` instead."),
+    "sndhdr": ("3.13", "Use `filetype` or `puremagic` instead."),
+    "spwd": ("3.13", "Use `python-pam` instead."),
+    "sunau": ("3.13", "Use `standard-sunau` or `soundfile` instead."),
+    "telnetlib": ("3.13", "Use `telnetlib3` instead."),
+    "uu": ("3.13", "Use `base64` instead."),
+    "xdrlib": ("3.13", "Use `struct` instead."),
+}
+
 
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
     """Top-level names that code outside this change already imports (absolute imports only)."""
@@ -306,16 +337,29 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if kind == "unknown":
                 # A lazy import inside a function, or one in a script, is often an optional extra.
                 relaxed = imp.in_function or not ctx.is_library(m)
-                yield finding(
-                    "WC102",
-                    Severity.WARNING if relaxed else Severity.ERROR,
-                    m,
-                    imp.line,
-                    f"package `{top}` is not installed and not declared as a dependency",
-                    "It may not exist (a hallucinated package, a supply-chain risk). Verify it on PyPI, "
-                    "then declare it in pyproject.toml or requirements.",
-                    top,
-                )
+                removed = _REMOVED_STDLIB.get(top)
+                if removed is not None:
+                    version, hint = removed
+                    yield finding(
+                        "WC102",
+                        Severity.WARNING if relaxed else Severity.ERROR,
+                        m,
+                        imp.line,
+                        f"standard library module `{top}` was removed in Python {version}",
+                        hint,
+                        top,
+                    )
+                else:
+                    yield finding(
+                        "WC102",
+                        Severity.WARNING if relaxed else Severity.ERROR,
+                        m,
+                        imp.line,
+                        f"package `{top}` is not installed and not declared as a dependency",
+                        "It may not exist (a hallucinated package, a supply-chain risk). Verify it on PyPI, "
+                        "then declare it in pyproject.toml or requirements.",
+                        top,
+                    )
             elif kind == "installed-undeclared" and declared_any and not imp.type_checking:
                 yield finding(
                     "WC102",
