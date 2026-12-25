@@ -80,13 +80,16 @@ def find_repo_root(start: Path | str) -> Path:
     return git_toplevel(start) or start
 
 
-def _fail_on(root: Path) -> Severity:
-    try:
-        from .config import load_config
+_OLD_SETTINGS = (
+    "wirecheck: this change edits wirecheck's own settings. It was checked with the settings from before; "
+    "the new ones count once they are committed and new work starts."
+)
 
-        return load_config(root).fail_on
-    except BaseException:  # noqa: BLE001 - load_config raises SystemExit on bad config
-        return Severity.ERROR
+
+def _with_note(out: dict | None, note: str) -> dict | None:
+    if not note:
+        return out
+    return {**(out or {}), "systemMessage": " ".join(filter(None, [(out or {}).get("systemMessage"), note]))}
 
 
 def _fingerprint(result: Any, threshold: Severity) -> str:
@@ -191,13 +194,17 @@ def _full_gate(payload: dict, message: Any, transcript: Any, make_payload: Any, 
     retried once because of exactly these findings and could not resolve them.
     """
     from . import engine
+    from .config import config_before
 
     root = find_repo_root(payload.get("cwd") or os.getcwd())
-    threshold = _fail_on(root)
     base = _start_of_work(root, session)
+    cfg, changed = config_before(root, base)  # the agent must not switch its own check off
+    note = _OLD_SETTINGS if changed else ""
+    threshold = cfg.fail_on
     result = engine.run_check(
         root,
         base,
+        config=cfg,
         include_contracts=False,
         report=message if isinstance(message, str) else None,
         transcript=transcript if transcript and Path(transcript).is_file() else None,
@@ -207,7 +214,7 @@ def _full_gate(payload: dict, message: Any, transcript: Any, make_payload: Any, 
     if out is None:
         if state.pop(session, None) is not None:
             _save_state(root, state)
-        return None
+        return _with_note(None, note)
     fp = _fingerprint(result, threshold)
     previous = state.get(session, {}) if isinstance(state.get(session), dict) else {}
     if payload.get("stop_hook_active") and previous.get("fingerprint") == fp:
@@ -216,15 +223,14 @@ def _full_gate(payload: dict, message: Any, transcript: Any, make_payload: Any, 
         state.pop(session, None)
         _save_state(root, state)
         n = sum(1 for f in result.findings if Severity(str(f.severity)).rank >= threshold.rank)
-        return {
-            "systemMessage": (
-                f"wirecheck: {n} finding(s) remain unresolved after one retry; allowing stop. "
-                f"Run `wirecheck check{f' --base {base[:12]}' if base else ''}` to review them."
-            )
-        }
+        message = (
+            f"wirecheck: {n} finding(s) remain unresolved after one retry; allowing stop. "
+            f"Run `wirecheck check{f' --base {base[:12]}' if base else ''}` to review them."
+        )
+        return _with_note({"systemMessage": message}, note)
     state[session] = {**previous, "fingerprint": fp}
     _save_state(root, state)
-    return out
+    return _with_note(out, note)
 
 
 def claude_stop(payload: dict) -> dict | None:
@@ -278,10 +284,12 @@ def _post_tool(payload: dict, make_payload: Any, session: str) -> dict | None:
             return None
     rel = target.relative_to(root).as_posix()
     from . import engine
+    from .config import config_before
 
     _remember_start(root, session)
 
-    result = engine.run_check(root, paths=[rel], rules=set(engine.FAST_RULES), include_contracts=False)
+    cfg, _ = config_before(root, _start_of_work(root, session))
+    result = engine.run_check(root, config=cfg, paths=[rel], rules=set(engine.FAST_RULES), include_contracts=False)
     return make_payload(result)
 
 
@@ -313,12 +321,14 @@ def cursor_stop(payload: dict) -> dict | None:
     if payload.get("status") in ("aborted", "error"):
         return None
     from . import engine, report
+    from .config import config_before
 
     root = find_repo_root(_cursor_workspace(payload))
-    threshold = _fail_on(root)
     session = _session(payload, "cursor:", "conversation_id")
-    result = engine.run_check(root, _start_of_work(root, session), include_contracts=False)
-    out = report.cursor_stop_payload(result, threshold)
+    base = _start_of_work(root, session)
+    cfg, _ = config_before(root, base)  # Cursor has no message for the user, so nothing is said about new settings
+    result = engine.run_check(root, base, config=cfg, include_contracts=False)
+    out = report.cursor_stop_payload(result, cfg.fail_on)
     state = _load_state(root)
     if out is None and state.pop(session, None) is not None:
         _save_state(root, state)
@@ -381,7 +391,7 @@ def wirecheck_command() -> str:
     exe = shutil.which("wirecheck")
     if exe:
         return "wirecheck"
-    return f"{shlex.quote(sys.executable)} -m wirecheck"
+    return f"{shlex.quote(sys.executable)} -P -m wirecheck"  # -P: never import from the project
 
 
 def _has_command(entries: Any, needle: str) -> bool:
