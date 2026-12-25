@@ -56,6 +56,11 @@ def test_wc401_placeholder_bodies(repo, body, severity):
     repo.write(_pay(f"def refund(order):\n    {body}\n"))
     (f,) = findings_for(repo.check(), "WC401")
     assert "refund" in f.message and f.severity.value == severity
+    if body.startswith("raise NotImplemented") and "Error" not in body:
+        assert "`raise NotImplemented`" in f.message and "NotImplementedError" not in f.message
+        assert "not an exception" in f.hint and "TypeError" in f.hint
+    elif body.startswith("raise NotImplementedError"):
+        assert "`raise NotImplementedError`" in f.message
 
 
 def test_wc401_silent_for_return_not_implemented(repo):
@@ -785,6 +790,15 @@ def test_gutting_to_pass_is_a_warning_and_new_stub_wording_is_kept(tmp_path):
     repo.write({"app/pay.py": "def charge(amount):\n    pass\n"})
     (f,) = findings_for(repo.check(), "WC401")
     assert f.severity.value == "warning" and "lost its implementation" in f.message
+
+
+def test_gutting_to_raise_not_implemented_names_the_constant(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    repo.write({"app/pay.py": "def charge(amount):\n    raise NotImplemented\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.severity.value == "error" and "lost its implementation" in f.message
+    assert "`raise NotImplemented`" in f.message and "NotImplementedError" not in f.message
+    assert "not an exception" in f.hint and "TypeError" in f.hint
 
 
 def test_class_pytestmark_skip_weakens_its_tests(tmp_path):

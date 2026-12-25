@@ -172,7 +172,7 @@ RULE_DOCS = {
     "Example: a new `_slug(s)` that copies `text.slugify(s)` line for line.",
     "WC307": "A new function has the same name and arity as an existing project function elsewhere. "
     "Example: a second `format_money(amount)` in views.py while utils.format_money exists.",
-    "WC401": "A new function's body is only `pass`, `...`, a docstring or `raise NotImplementedError` and it is not "
+    "WC401": "A new function's body is only `pass`, `...`, a docstring, `raise NotImplementedError` or `raise NotImplemented` and it is not "
     "abstract. Example: `def refund(order): pass`.",
     "WC402": "New comments or docstrings show the work was left unfinished or faked: TODO, 'in a real "
     "implementation', 'for simplicity', 'placeholder', 'mock data', '... existing code ...'.",

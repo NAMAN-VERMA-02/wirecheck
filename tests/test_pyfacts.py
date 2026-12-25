@@ -247,6 +247,8 @@ def test_annotation_type_forms():
         ("...", "ellipsis"),
         ("raise NotImplementedError", "not-implemented"),
         ("raise NotImplementedError('later')", "not-implemented"),
+        ("raise NotImplemented", "not-implemented-constant"),
+        ("raise NotImplemented('later')", "not-implemented-constant"),
         ("'''Only a docstring.'''", "docstring"),
         ("return 1", ""),
         ("x = 1\n    pass", ""),

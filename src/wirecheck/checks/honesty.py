@@ -83,7 +83,10 @@ _STUB_BODIES = {
     "ellipsis": "`...`",
     "docstring": "only a docstring",
     "not-implemented": "`raise NotImplementedError`",
+    "not-implemented-constant": "`raise NotImplemented`",
 }
+
+_SEVERE_STUBS = frozenset({"not-implemented", "not-implemented-constant"})
 
 
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
@@ -127,7 +130,7 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             if _placeholder_allowed(ctx, m, sym):
                 continue
             markers = _markers_in(m, sym)
-            severe = sym.stub == "not-implemented" or bool(markers)
+            severe = sym.stub in _SEVERE_STUBS or bool(markers)
             body = _STUB_BODIES[sym.stub]
             extra = f" and is marked {', '.join(repr(x) for x in sorted(set(markers)))}" if markers else ""
             if sym.qualname in gutted:
@@ -136,6 +139,11 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             else:
                 msg = f"new {sym.kind} `{sym.qualname}` has no implementation: its body is {body}{extra}"
                 hint = "Implement it, or remove it and the code that expects it."
+            if sym.stub == "not-implemented-constant":
+                hint += (
+                    " `NotImplemented` is not an exception, so Python raises a TypeError instead;"
+                    " use `NotImplementedError`."
+                )
             yield finding("WC401", Severity.ERROR if severe else Severity.WARNING, m, sym.line, msg, hint, sym.qualname)
 
 
