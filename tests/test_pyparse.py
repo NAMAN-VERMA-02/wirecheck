@@ -2,6 +2,8 @@
 
 from textwrap import dedent
 
+import pytest
+
 from wirecheck.model import Severity
 from wirecheck.pyparse import parse_module, resolve_relative
 
