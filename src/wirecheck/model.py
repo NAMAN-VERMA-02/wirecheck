@@ -144,6 +144,7 @@ class NameCall:
 
     callee: str
     call: CallSite
+    arg_type: str = ""  # type of a plain-name first argument when known (kept for `replace` calls only)
 
 
 @dataclass
@@ -178,6 +179,15 @@ class ImportRef:
     in_try: bool = False  # inside try/except (optional dependency)
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
+
+
+@dataclass
+class DynamicImport:
+    """A literal module name passed to importlib.import_module()."""
+
+    module: str
+    line: int
+    in_try: bool = False
 
 
 @dataclass
@@ -216,16 +226,19 @@ class Module:
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
-    referenced_names: set[str] = field(default_factory=set)  # every identifier read (names and attrs)
+    # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
+    referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
     dunder_all: list[str] | None = None
     has_star_import: bool = False
     has_module_getattr: bool = False
     dynamic_imports: bool = False  # importlib / pkgutil / __import__ usage
+    dynamic_import_calls: list[DynamicImport] = field(default_factory=list)
     uses_logging: bool = False
     print_calls: list[int] = field(default_factory=list)
     bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
+    file_suppressions: set[str] = field(default_factory=set)  # whole-file rule ids ("*" = all)
     lines: int = 0
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     name_calls: list[NameCall] = field(default_factory=list)

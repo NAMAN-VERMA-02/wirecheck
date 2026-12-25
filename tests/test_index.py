@@ -154,7 +154,7 @@ def test_save_cache_streams_one_module_at_a_time(tmp_path, monkeypatch):
 
     monkeypatch.setattr(index_mod.json, "dumps", guard)
     first.save_cache()
-    monkeypatch.undo()
+    monkeypatch.setattr(index_mod.json, "dumps", real_dumps)
     # One dump per module plus its key, never one dump for the whole cache.
     assert sum(isinstance(obj, dict) for obj in seen) == len(first._parse_used)
     second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
@@ -190,8 +190,8 @@ def test_parse_cached_copy_after_a_miss_does_not_reach_the_cache(tmp_path):
 def test_corrupt_cache_entry_is_reparsed_and_rewritten(tmp_path):
     (tmp_path / "a.py").write_text("X = 1\n")
     key = index_mod._cache_key("X = 1\n", "a.py", "a", False)
-    cache = tmp_path / ".wirecheck" / "cache.json"
-    cache.parent.mkdir()
+    cache = index_mod._cache_path(tmp_path)
+    cache.parent.mkdir(parents=True)
     cache.write_text(
         json.dumps({"schema": index_mod._CACHE_SCHEMA, "version": __version__, "files": {key: {"bogus": 1}}})
     )
@@ -271,3 +271,26 @@ def test_int_and_str_enums_have_builtin_members():
     has = index_mod.ProjectIndex._builtin_has
     assert has("enum.IntEnum", "bit_length") and has("IntFlag", "bit_length") and has("StrEnum", "upper")
     assert not has("Enum", "upper") and has("Enum", "value")
+
+
+def test_cache_deferred_fields_are_positional_rows(tmp_path):
+    files = {"a.py": "def f(x):\n    return x\n\n\nVALUE = f(1)\n"}
+    first = make(tmp_path, files, use_cache=True)
+    first.save_cache()
+    raw = json.loads(index_mod._cache_path(tmp_path).read_text(encoding="utf-8"))
+    for entry in raw["files"].values():
+        for field_name in ("attr_refs", "name_loads", "name_calls", "member_accesses"):
+            assert all(isinstance(row, list) for row in entry[field_name])
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert second.modules[name] == mod
+    # Reading a deferred list after a warm load gives the same records, and
+    # saving again without touching the rest keeps every fact.
+    assert [call.callee for call in second.modules["a"].name_calls] == ["f"]
+    second._cache_dirty = True
+    second.save_cache()
+    third = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert third.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert third.modules[name] == mod

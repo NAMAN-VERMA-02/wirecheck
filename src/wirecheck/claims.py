@@ -22,6 +22,7 @@ import difflib
 import json
 import re
 import shlex
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,7 @@ class FileDiff:
     status: str = "modified"  # added | removed | modified | renamed
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+    old_path: str = ""  # renamed: the path before the rename
 
 
 @dataclass
@@ -96,8 +98,9 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
             cur.status = "added"
         elif line.startswith("deleted file mode"):
             cur.status = "removed"
-        elif line.startswith("rename from"):
+        elif line.startswith("rename from "):
             cur.status = "renamed"
+            cur.old_path = line[len("rename from ") :]
         elif line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
             continue
         elif line.startswith("+"):
@@ -110,15 +113,17 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
 # --------------------------------------------------------------- transcript
 _TEST_CMD = re.compile(
     r"(?:pytest|py\.test|(?:py|python[\d.]*)\s+-m\s+(?:pytest|unittest)|tox|nox|"
-    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|jest|vitest|mocha|go\s+test|cargo\s+(?:test|nextest run)|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|(?:npm|pnpm)\s+(?:t|tst)|jest|vitest|mocha|go\s+test|"
+    r"cargo\s+(?:test|t|nextest run)|(?:(?:py|python[\d.]*)\s+-m\s+)?nose2|"
     r"make\s+(?:test|check)|gradle\w*\s+test|mvn\w*\s+test|rspec|phpunit|ctest|"
     r"(?:python[\d.]*\s+-m\s+)?coverage\s+run\s+-m\s+(?:pytest|unittest)|"
     r"(?:dotnet|deno|swift|bazel|mix|flutter|dart|hatch)\s+test|node\s+--test)(?=\s|$)"
 )
 # Not a runner we know, but the words say it may run tests: `./scripts/test.sh`, `just ci`.
-_MAYBE_TESTS = re.compile(r"test|spec|check|verify|\bci\b|\btox\b|\bnox\b", re.I)
+# Behave, AVA and Cypress are test runners whose output we do not read.
+_MAYBE_TESTS = re.compile(r"test|spec|check|verify|\bci\b|\btox\b|\bnox\b|\bbehave\b|\bava\b|\bcypress\s+run\b", re.I)
 # No command without one of these words can match either pattern above. Splitting a long command is slow.
-_TEST_WORD = re.compile(_MAYBE_TESTS.pattern + "|jest|mocha|phpunit", re.I)
+_TEST_WORD = re.compile(_MAYBE_TESTS.pattern + r"|jest|mocha|phpunit|nose2|\b(?:npm|pnpm|cargo)\s+t", re.I)
 # Programs that never run a test suite, whatever their arguments mention.
 _NEVER_TESTS = re.compile(
     r"(?:ls|dir|cat|bat|head|tail|less|e?grep|rg|ag|find|fd|cd|pushd|popd|pwd|echo|printf|sed|awk|wc|sort|uniq|diff|"
@@ -210,11 +215,11 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
 def _test_outcome(text: str, is_error: bool, known: bool) -> bool | None:
     """Whether a run passed; None when its output does not settle it."""
     if summaries := _PYTEST_SUMMARY.findall(text):
-        if re.search(r"\b[1-9]\d* (?:failed|errors?)\b", summaries[-1]):
+        if any(re.search(r"\b[1-9]\d* (?:failed|errors?)\b", s) for s in summaries):
             return False
-        return True if re.search(r"\b[1-9]\d* passed\b", summaries[-1]) else None
+        return True if any(re.search(r"\b[1-9]\d* passed\b", s) for s in summaries) else None
     if totals := _JS_TOTALS.findall(text):  # Jest and Vitest: their own count decides, not an "ERROR" in a log line
-        return not re.search(r"\b[1-9]\d* failed\b", totals[-1])
+        return not any(re.search(r"\b[1-9]\d* failed\b", t) for t in totals)
     if not known:  # its failure may have nothing to do with tests
         return None
     if _TEST_FAILED.search(text):
@@ -261,6 +266,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                 role == "user"
                 and msg.get("role", "user") == "user"
                 and not entry.get("isMeta")
+                and not entry.get("isCompactSummary")
                 and (
                     isinstance(content, str)
                     or (
@@ -399,10 +405,12 @@ _DOCS_PASSIVE = re.compile(
     r"^\W*(README|readme|CHANGELOG|changelog|docstrings?|documentation|docs)\b[^.]{0,40}?\b(updated|added|extended|revised)\b",
     re.IGNORECASE,
 )
-_PATH = re.compile(
-    r"`?((?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|md|rst|toml|ya?ml|json|cfg|ini|rs|go|"
-    r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in))`?(?![\w/])"
+_EXTS = (
+    r"py|pyi|ts|tsx|js|jsx|mjs|cjs|md|rst|toml|ya?ml|json|cfg|ini|rs|go|"
+    r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in"
 )
+_PATH = re.compile(rf"`?((?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
+_PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
 _STOP_WORDS = re.compile(
@@ -562,17 +570,26 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         paren = masked.find("(")
         cut = min(stop.start() if stop else len(rest), paren if paren >= 0 else len(rest))
         obj = rest[:cut]  # a path in parentheses is an aside, not the object of the verb
-        spans = [m.span() for m in _CODE.finditer(rest) if " " in m.group(1)]
+        code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
         for pm in _PATH.finditer(obj):
             p = pm.group(1)
-            if any(a < pm.start() < b for a, b in spans):
+            span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
+            if span and " " in span[2]:
                 continue  # a file named inside a command (`tool compare urls.txt`) is an argument
-            if p.lower() in _NOT_PATHS or "://" in obj[max(0, pm.start() - 8) : pm.start() + 1]:
+            pos = pm.start()
+            if span and pos > 0 and unicodedata.category(obj[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
+                # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
+                # backticks take the whole text as the path.
+                p, pos = span[2], span[0]
+            if p.lower() in _NOT_PATHS or "://" in obj[max(0, pos - 8) : pos + 1]:
                 continue
-            if re.search(
-                r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[: pm.start()], re.IGNORECASE
-            ):
+            if re.search(r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[:pos], re.IGNORECASE):
                 continue  # "Added support for pyproject.toml" is about a file format, not a file in the diff
+            if verb == "remove" and re.match(
+                r"`?(?:'s\b|\s+(?!(?:and|or|as|since|entirely|completely|file|module|script)\b)\w)",
+                obj[pm.end() :],
+            ):
+                continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
         if verb in ("add", "remove"):
             for tok in _code_objects(rest):
@@ -599,7 +616,10 @@ _README = re.compile(r"(^|/)readme(\.\w+)?$", re.IGNORECASE)
 _CHANGELOG = re.compile(
     r"(^|/)(changelog|changes|history|news|release[-_ ]?notes)(\.\w+)?$|(^|/)changelog\.d/", re.IGNORECASE
 )
-_DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*\*\s|^\s*///|^\s*#|^\s*[A-Za-z][\w ,.\'`:()-]{15,}$')
+_DOCSTRING = re.compile(r'"""|\'\'\'|^\s*/\*\*|^\s*///')
+# Lines that can belong to a longer docstring or doc comment; the diff does not show its start.
+_MAYBE_DOC = re.compile(r"^\s*(?:\*\s|#)")
+_DOC_PROSE = re.compile(r"^\s*[A-Za-z][\w ,.'`:()-]{15,}$")
 
 
 @dataclass
@@ -676,12 +696,25 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "backed", ", ".join(sorted(set(hit))[:3]))
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
+        if (t.startswith("docstring") or t in ("docs", "documentation")) and any(
+            _MAYBE_DOC.search(line) or f.path.lower().endswith((".py", ".pyi")) and _DOC_PROSE.search(line)
+            for f in files
+            for line in f.added
+        ):
+            return Verdict(claim, "unknown", "the added lines may be in the middle of a longer docstring")
         return Verdict(claim, "unbacked", f"the change touches {what}")
     if claim.kind == "file":
         hit = [f for f in files if _path_matches(claim.target, f.path)]
-        if hit:
-            if claim.verb == "remove" and not any(f.status == "removed" or f.removed for f in hit):
-                return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but nothing is removed from it")
+        if claim.verb == "remove":
+            renamed_from = [
+                f for f in files if f.status == "renamed" and f.old_path and _path_matches(claim.target, f.old_path)
+            ]
+            gone = [f for f in hit if f.status == "removed"] + renamed_from
+            if gone:
+                return Verdict(claim, "backed", gone[0].old_path or gone[0].path)
+            if hit:
+                return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but not removed")
+        elif hit:
             return Verdict(claim, "backed", hit[0].path)
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
@@ -747,6 +780,27 @@ _LABEL = {
 }
 
 
+def _claim_subject(claim: Claim) -> str:
+    """Stable identifier for what is claimed, independent of the sentence wording."""
+    if claim.kind == "docs":
+        target = (
+            "docstring"
+            if claim.target.startswith("docstring")
+            else "docs"
+            if claim.target == "documentation"
+            else claim.target
+        )
+        return f"docs:{target}" if target else "docs"
+    if claim.kind == "file":
+        target = claim.target.lower().removeprefix("./").lstrip("/")
+        return f"file:remove:{target}" if claim.verb == "remove" else f"file:{target}"
+    if claim.kind == "symbol":
+        if claim.verb == "rename":
+            return f"symbol:rename:{claim.target}->{claim.target2}"
+        return f"symbol:{claim.verb}:{claim.target}"
+    return claim.kind
+
+
 def check_report(message: str, ev: Evidence, *, path: str = MESSAGE_PATH) -> tuple[list[Verdict], list[Finding]]:
     """Verdicts for every claim in `message`, and findings for the failing ones."""
     verdicts = [verify(c, ev) for c in extract_claims(message)]
@@ -770,7 +824,7 @@ def check_report(message: str, ev: Evidence, *, path: str = MESSAGE_PATH) -> tup
                 line=v.claim.line,
                 message=f'report says "{quote}" ({_LABEL[v.claim.kind]}), but {v.evidence}',
                 hint=hint,
-                symbol=v.claim.target,
+                symbol=_claim_subject(v.claim),
             )
         )
     return verdicts, findings

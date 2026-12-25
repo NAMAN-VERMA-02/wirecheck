@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 
 from ..index import ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
@@ -128,6 +129,56 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
                 if close:
                     hint = f"{close} {hint}"
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
+
+
+def _is_dataclasses_replace(m: Module, callee: str) -> bool:
+    """`callee` names `dataclasses.replace` through this module's imports."""
+    head, _, rest = callee.partition(".")
+    for imp in m.imports:
+        if imp.alias != head or imp.level:
+            continue
+        if imp.name is None:
+            return f"{imp.module}.{rest}" == "dataclasses.replace"
+        return not rest and (imp.module, imp.name) == ("dataclasses", "replace")
+    return False
+
+
+def _replace_calls(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, str, str]]:
+    """(call, class fq, label) for `dataclasses.replace(obj, ...)` and `obj._replace(...)` on a typed `obj`."""
+    idx = ctx.index
+    for nc in m.name_calls:
+        if nc.arg_type and nc.call.checkable and _is_dataclasses_replace(m, nc.callee):
+            cls = idx.resolve_type(m, nc.arg_type)
+            if cls is not None:
+                yield nc.call, cls, f"dataclasses.replace({cls.rsplit('.', 1)[-1]}, ...)"
+    for acc in m.member_accesses:
+        if acc.attr == "_replace" and acc.call is not None and acc.call.checkable:
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is not None and idx.lookup_member_owner(cls, "_replace") is None:  # not the class's own method
+                yield acc.call, cls, f"{cls.rsplit('.', 1)[-1]}._replace(...)"
+
+
+def bad_replace_calls(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `replace`/`_replace` with keywords that are not fields of a project dataclass or NamedTuple."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        for call, cls, label in _replace_calls(ctx, m):
+            got = idx.constructor_spec(cls)
+            if got is None or got[1] != "fields" or not ctx.is_new_line(m, call.line):
+                continue
+            names = got[0].positional + got[0].kwonly
+            # `obj` may be a subclass here (`isinstance` in a branch), so its fields count too.
+            unknown = [
+                k
+                for k in call.kwnames
+                if k not in names and all(idx.class_has_member(d, k) is False for d in idx.descendants(cls))
+            ]
+            if not unknown:
+                continue
+            hint = f"Fields: {', '.join(names)}."
+            if close := did_you_mean(unknown[0], names):
+                hint = f"{close} {hint}"
+            yield finding("WC201", Severity.ERROR, m, call.line, f"`{label}` has no field `{unknown[0]}`", hint, cls)
 
 
 def _display_spec(target: Target) -> ParamSpec:
@@ -326,4 +377,8 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
-RULES = {"WC201": bad_calls, "WC202": broken_callers, "WC203": dangling_references}
+RULES = {
+    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx)),
+    "WC202": broken_callers,
+    "WC203": dangling_references,
+}

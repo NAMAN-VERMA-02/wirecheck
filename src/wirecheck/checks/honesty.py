@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
@@ -138,27 +139,49 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC401", Severity.ERROR if severe else Severity.WARNING, m, sym.line, msg, hint, sym.qualname)
 
 
+def _give_up_lines(m: Module) -> list[tuple[int, str]]:
+    """One (line, normalised text) pair per line carrying a give-up marker."""
+    seen: set[int] = set()
+    out: list[tuple[int, str]] = []
+    for mk in m.markers:
+        if mk.kind != "give-up" or mk.line in seen:
+            continue
+        seen.add(mk.line)
+        out.append((mk.line, (mk.excerpt or mk.text).strip()))
+    return out
+
+
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     """WC402: new comments or docstrings that admit the work is unfinished or faked."""
-    for m in ctx.changed_modules():
-        if m.is_test:
-            continue
+    changed = [m for m in ctx.changed_modules() if not m.is_test]
+    before = Counter(
+        text
+        for base in ctx.base_modules.values()
+        if base is not None and not base.is_test
+        for _, text in _give_up_lines(base)
+    )
+    kept = Counter(text for m in changed for line, text in _give_up_lines(m) if not ctx.is_new_line(m, line))
+    moved = before - kept
+    for m in changed:
         stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
-        seen: set[int] = set()
-        for mk in m.markers:
-            if mk.kind != "give-up" or mk.line in seen or not ctx.is_new_line(m, mk.line):
+        for line, text in _give_up_lines(m):
+            if not ctx.is_new_line(m, line):
                 continue
-            seen.add(mk.line)
-            in_stub = any(a <= mk.line <= b for a, b in stub_spans)
-            labels = sorted({x.text for x in m.markers if x.line == mk.line and x.kind == "give-up"})
+            if moved[text] > 0:
+                moved[text] -= 1
+                continue
+            in_stub = any(a <= line <= b for a, b in stub_spans)
+            line_markers = [x for x in m.markers if x.line == line and x.kind == "give-up"]
+            labels = sorted({x.text for x in line_markers})
             tag_only = set(labels) <= _TAG_LABELS
             sev = Severity.INFO if tag_only and not in_stub else Severity.WARNING
-            quoted = f'"{mk.excerpt}"' if mk.excerpt else ", ".join(f"'{x}'" for x in labels)
+            excerpt = line_markers[0].excerpt
+            quoted = f'"{excerpt}"' if excerpt else ", ".join(f"'{x}'" for x in labels)
             yield finding(
                 "WC402",
                 sev,
                 m,
-                mk.line,
+                line,
                 f"new code says it is unfinished: {quoted}",
                 f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
@@ -173,13 +196,15 @@ def _test_symbols(m: Module | None) -> dict[str, Symbol]:
 
 def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
     """A deleted test that reappears under an extended or shortened name in the same file."""
+    kept = []  # one test may be split into several
     for new in ctx.new_symbols(m):
         if new.test_asserts < 0:
             continue
-        a, b = old.name, new.name
-        if a.startswith(b) or b.startswith(a) or (old.body_hash and old.body_hash == new.body_hash):
+        if old.body_hash and old.body_hash == new.body_hash:
             return True
-    return False
+        if old.name.startswith(new.name) or new.name.startswith(old.name):
+            kept.append(new.test_asserts)
+    return bool(kept) and sum(kept) >= old.test_asserts
 
 
 def _new_test_names(ctx: CheckContext) -> set[str]:
@@ -271,7 +296,12 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                         qual,
                     )
                 continue
-            added_skips = [s for s in new.test_skips if s not in old.test_skips]
+            # A skip that is now inside an `if` runs less often than before, so it is not new.
+            added_skips = [
+                s
+                for s in new.test_skips
+                if s not in old.test_skips and s.removeprefix(pyfacts.SKIP_IN_IF) not in old.test_skips
+            ]
             # A direct module skip and a pre-existing unconditional mark do not newly skip a test.
             # Leave the comparisons of existing non-module markers, skipif and xfail unchanged.
             module_skip = pyfacts.PYTEST_MODULE_SKIP
@@ -281,7 +311,10 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 added_skips.remove(module_skip)
             if added_skips:
                 # `skipif(sys.platform == ...)` is routine; an unconditional skip or xfail hides a failure.
-                conditional = all(s.rsplit(".", 1)[-1] in ("skipif", "skipIf", "skipUnless") for s in added_skips)
+                conditional = all(
+                    s.startswith(pyfacts.SKIP_IN_IF) or s.rsplit(".", 1)[-1] in ("skipif", "skipIf", "skipUnless")
+                    for s in added_skips
+                )
                 yield finding(
                     "WC403",
                     Severity.WARNING if conditional else Severity.ERROR,

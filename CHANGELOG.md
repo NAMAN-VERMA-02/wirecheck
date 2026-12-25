@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.5.0 (2026-12-25)
+
+**Safer against the change it checks**
+- The GitHub Action no longer runs a `pip` module that lies in the checked project (#209, like all four points here).
+- New hooks that call `python -m wirecheck` use `-P`, so they do not import from the project. A hook you already have
+  keeps its command: if it holds `-m wirecheck`, put `-P` before the `-m`.
+- The caches moved out of the project into your user cache folder, so a pull request cannot bring a cache that hides
+  findings. `.wirecheck/cache.json` and `.wirecheck/history.json` can be deleted.
+- The agent hooks and the Action use wirecheck's settings from before the change. `check --settings-from-base` does the
+  same by hand.
+
+**Fewer false alarms**
+- WC101 stays silent when the import is expected to fail: inside `with pytest.raises(ImportError)`,
+  `assertRaises(ImportError)` or `suppress(ImportError)`.
+- WC101 leaves Cython modules (`.pyx`) alone (#171).
+- WC102 reads the requirements files named in `[tool.setuptools.dynamic]` (#173).
+- WC302 counts an import between two scripts in the same folder (#196).
+- WC402 leaves normal words such as "split the sample data" and "501 Not Implemented" alone (#170).
+- WC403 reports a skip inside an `if` as a warning, like `skipif` (#172).
+- WC501 leaves method names alone that a base class prescribes (#148).
+- WC505 accepts a test file with another name when it imports the new module (#175).
+- "All tests pass" claims: `npm t`, `cargo t`, `nose2`, Behave, AVA and Cypress are known test commands (#169), and a
+  compacted Claude Code conversation keeps its earlier test runs (#192).
+
+**Catches more**
+- WC101 finds `from app.Users import find` on Windows and macOS when the file is `users.py` (#171).
+- WC101 finds missing modules in `importlib.import_module("...")` (#165).
+- WC301 reports a function that only calls itself (#174).
+- WC403 does not count assertions after a `return` or inside a `try` that hides the failure (#166).
+- WC403 reports a deleted test when a new one with a similar name has fewer assertions (#193).
+- WC403 notices a new `raise SkipTest` (#163).
+- WC404 knows `PYTEST_VERSION` and `PYTEST_XDIST_WORKER` (#164).
+- "Deleted `x.py`" must be a real deletion, not an edit (#162). A failed test run is no longer hidden by a later one in
+  the same command (#194).
+
+**Windows**
+- `check` and the hooks work when the path of the repository has non-English letters. Before, the Stop hook let every
+  change pass there (#190).
+- Printing a name such as `नाम` to a pipe or a file no longer ends in an error (#168, #206).
+
+**Other**
+- `check --format junit` writes a JUnit report (#158). It stays valid XML when a finding contains control characters.
+- Claims about files with non-English names in backticks are read as a whole (#151).
+- Error messages name the setting whose value makes no sense (#149), and WC100 names the running Python version (#161).
+- GitHub annotations about the agent's message no longer name `<agent report>` as a file (#152).
+- Less memory when the cache is warm: 613 MB instead of 814 MB at the peak on a large project (#160).
+- A page for almost every rule under `docs/rules` (#154, #155, #156, #157).
+- `wirecheck install git` keeps an exact copy of a hook that it replaces (#189), also when you changed our own hook,
+  and never overwrites an older copy (#191).
+
+Thanks to @ShashankS1011, @IamWasee, @osamaPY, @KaranDev316, @MhDTam, @moaedsamer, @Anshieee and @lw-liuwang for the
+pull requests in this release.
+
 ## 0.4.0 (2026-12-25)
 
 **Important fixes**

@@ -151,6 +151,187 @@ def _requirement_includes(text: str) -> list[str]:
     return out
 
 
+def _setuptools_requirement_files(pyproject: str) -> list[str]:
+    """Files behind `dependencies = {file = [...]}` in `[tool.setuptools.dynamic]`, and its optional dependencies."""
+    try:
+        table = tomllib.loads(pyproject).get("tool", {})
+    except tomllib.TOMLDecodeError:
+        return []
+    for key in ("setuptools", "dynamic"):
+        table = table.get(key) if isinstance(table, dict) else None
+    if not isinstance(table, dict):
+        return []
+    optional = table.get("optional-dependencies")
+    out: list[str] = []
+    for source in [table.get("dependencies"), *(optional.values() if isinstance(optional, dict) else ())]:
+        files = source.get("file") if isinstance(source, dict) else None
+        files = [files] if isinstance(files, str) else files
+        out += [f for f in files if isinstance(f, str) and f] if isinstance(files, list) else []
+    return out
+
+
+_TOX_FACTOR_RE = re.compile(r"^[A-Za-z0-9_.,!{}-]+\s*:(?!//)\s*(.+)$")
+_TOX_SUBST_RE = re.compile(r"^\{\[([^\]]+)\]([^}]+)\}$")
+_PIP_VALUE_FLAGS = frozenset(
+    {
+        "-e",
+        "--editable",
+        "-c",
+        "--constraint",
+        "-f",
+        "--find-links",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-t",
+        "--target",
+    }
+)
+
+
+def _tox_items(text: str) -> tuple[list[str], list[str]]:
+    """Return `(requirement_specs, included_req_files)` from `deps` in `tox.ini`."""
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read_string(text)
+    except configparser.Error:
+        return [], []
+
+    def raw_lines(section: str, option: str, seen: set[tuple[str, str]]) -> list[str]:
+        key = (section, option)
+        if key in seen or not config.has_option(section, option):
+            return []
+        seen = seen | {key}
+        out: list[str] = []
+        for raw in config.get(section, option).splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            sub = _TOX_SUBST_RE.match(line)
+            if sub:
+                out.extend(raw_lines(sub.group(1).strip(), sub.group(2).strip(), seen))
+                continue
+            out.append(line)
+        return out
+
+    lines: list[str] = []
+    for section in config.sections():
+        if section == "testenv" or section.startswith("testenv:"):
+            lines.extend(raw_lines(section, "deps", set()))
+
+    specs: list[str] = []
+    includes: list[str] = []
+    for line in lines:
+        m_fac = _TOX_FACTOR_RE.match(line)
+        if m_fac:
+            line = m_fac.group(1).strip()
+        m_inc = _REQ_INCLUDE_RE.match(line)
+        if m_inc:
+            target = m_inc.group(1).strip()
+            if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"'):
+                target = target[1:-1].strip()
+            for prefix in ("{toxinidir}/", "{toxinidir}\\", "{tox_root}/", "{tox_root}\\"):
+                if target.startswith(prefix):
+                    target = target[len(prefix) :]
+                    break
+            if target and not target.startswith(("http://", "https://", "file:", "git+", "{")):
+                includes.append(target)
+            continue
+        specs.append(line)
+    return specs, includes
+
+
+def _nox_install_items(text: str) -> tuple[list[str], list[str]]:
+    """Return `(requirement_specs, included_req_files)` from `session.install(...)` calls in `noxfile.py`."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return [], []
+    assigned: dict[str, list[ast.expr]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            assigned.setdefault(node.target.id, []).append(node.value)
+
+    def expand(expr: ast.expr, seen: set[str]) -> list[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return [expr.value]
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            out: list[str] = []
+            for elt in expr.elts:
+                out.extend(expand(elt, seen))
+            return out
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return expand(expr.left, seen) + expand(expr.right, seen)
+        if isinstance(expr, ast.Starred):
+            return expand(expr.value, seen)
+        if isinstance(expr, ast.Name) and expr.id not in seen:
+            seen = seen | {expr.id}
+            out = []
+            for val in assigned.get(expr.id, ()):
+                out.extend(expand(val, seen))
+            return out
+        return []
+
+    specs: list[str] = []
+    includes: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "install"):
+            continue
+        args: list[str] = []
+        for arg in node.args:
+            args.extend(expand(arg, set()))
+        skip_next = False
+        expect_req_file = False
+        for raw in args:
+            s = raw.strip()
+            if not s:
+                continue
+            if expect_req_file:
+                expect_req_file = False
+                if not s.startswith(("http://", "https://", "file:", "git+")):
+                    includes.append(s)
+                continue
+            if skip_next:
+                skip_next = False
+                m = re.search(r"#egg=([A-Za-z0-9._-]+)", s)
+                if m:
+                    specs.append(m.group(1))
+                continue
+            if s in ("-r", "--requirement"):
+                expect_req_file = True
+                continue
+            if s.startswith(("-r", "--requirement=")):
+                target = s[2:].strip() if s.startswith("-r") else s.split("=", 1)[1].strip()
+                if target and not target.startswith(("http://", "https://", "file:", "git+")):
+                    includes.append(target)
+                continue
+            if s in _PIP_VALUE_FLAGS:
+                skip_next = True
+                continue
+            if s.startswith("-") or s.startswith((".", "/", "\\")):
+                continue
+            if ("/" in s or "\\" in s) and "@" not in s and "#egg=" not in s:
+                continue
+            specs.append(s)
+    return specs, includes
+
+
+def _included_files(path: str, text: str) -> list[str]:
+    """Requirements files that a manifest points to, relative to its directory."""
+    name = PurePosixPath(path).name
+    if name == "pyproject.toml":
+        return _setuptools_requirement_files(text)
+    if name == "tox.ini":
+        return _tox_items(text)[1]
+    if name == "noxfile.py":
+        return _nox_install_items(text)[1]
+    return _requirement_includes(text)
+
+
 def _names_from_requirements(lines: list[str]) -> set[str]:
     out: set[str] = set()
     for raw in lines:
@@ -199,14 +380,141 @@ def _hatch_env_dependencies(envs: object) -> set[str]:
     return names
 
 
+def _is_conda_manifest(path: str) -> bool:
+    name = PurePosixPath(path).name
+    return name.endswith((".yml", ".yaml")) and name.startswith(("environment", "conda"))
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Drop an unquoted `# ...` comment from a single YAML line."""
+    quote = ""
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].strip()
+    return line.strip()
+
+
+def _conda_spec(item: str) -> str | None:
+    """Turn one conda or pip dependency entry into a requirement string."""
+    entry = item.strip()
+    if len(entry) >= 2 and entry[0] == entry[-1] and entry[0] in ("'", '"'):
+        entry = entry[1:-1].strip()
+    # Conda may qualify a package with its channel, as in
+    # ``conda-forge::polars=1.0``; only the package name matters.
+    entry = entry.split("::", 1)[-1].strip()
+    if not entry or ":" in entry:
+        return None
+    return entry.split("=", 1)[0]
+
+
+def _flow_items(text: str) -> list[str]:
+    """Split a YAML flow sequence body (without outer brackets) on unquoted commas."""
+    items: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    for ch in text:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        items.append("".join(buf).strip())
+    return [item for item in items if item]
+
+
+def _conda_dependencies(text: str) -> set[str]:
+    """Read package names from a conda environment YAML file without a YAML parser."""
+    specs: list[str] = []
+    in_deps = False
+    flow_depth = 0
+    flow_buf: list[str] = []
+
+    def consume_flow(chunk: str) -> None:
+        nonlocal flow_depth
+        quote = ""
+        for i, ch in enumerate(chunk):
+            if quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == "[":
+                flow_depth += 1
+            elif ch == "]":
+                flow_depth -= 1
+                if flow_depth == 0:
+                    flow_buf.append(chunk[:i])
+                    for item in _flow_items(" ".join(flow_buf)):
+                        spec = _conda_spec(item)
+                        if spec:
+                            specs.append(spec)
+                    flow_buf.clear()
+                    return
+        flow_buf.append(chunk)
+
+    for raw in text.splitlines():
+        stripped = _strip_yaml_comment(raw)
+        if not stripped:
+            continue
+        if flow_depth > 0:
+            consume_flow(stripped)
+            continue
+        if not raw[:1].isspace() and not stripped.startswith("-"):  # list items need no indentation
+            if stripped.startswith("dependencies:"):
+                rest = stripped[len("dependencies:") :].strip()
+                if rest.startswith("["):
+                    in_deps = False
+                    flow_depth = 1
+                    consume_flow(rest[1:])
+                else:
+                    in_deps = not rest
+            else:
+                in_deps = False
+            continue
+        if not in_deps:
+            continue
+        item = (
+            stripped[1:].strip()
+            if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace())
+            else stripped
+        )
+        if item.startswith("pip:"):
+            rest = item[len("pip:") :].strip()
+            if rest.startswith("["):
+                flow_depth = 1
+                consume_flow(rest[1:])
+            continue
+        spec = _conda_spec(item)
+        if spec:
+            specs.append(spec)
+    return _names_from_requirements(specs)
+
+
 _MANIFEST_PATTERNS = (
     "pyproject.toml",
     "hatch.toml",
     "setup.cfg",
     "setup.py",
     "Pipfile",
-    "environment.yml",
-    "environment.yaml",
+    "tox.ini",
+    "noxfile.py",
+    "environment*.yml",
+    "environment*.yaml",
+    "conda*.yml",
+    "conda*.yaml",
     "*requirements*.txt",
     "*requirements*.in",
     "requirements*.lock",
@@ -228,14 +536,14 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
                 rel = path.relative_to(root).as_posix()
                 text = decode_text(path.read_bytes())
                 texts[rel] = text
-                if rel.endswith((".txt", ".in", ".lock")):
+                if rel.endswith((".txt", ".in", ".lock")) or rel in ("pyproject.toml", "tox.ini", "noxfile.py"):
                     resolved = path.resolve()
                     if resolved not in seen:
                         seen.add(resolved)
                         pending.append((resolved, text))
     while pending:
         current, text = pending.pop()
-        for inc in _requirement_includes(text):
+        for inc in _included_files(current.name, text):
             candidate = (current.parent / inc).resolve()
             try:
                 inc_rel = candidate.relative_to(root_resolved).as_posix()
@@ -296,11 +604,13 @@ def declared_distributions(root: Path) -> set[str]:
 def _parse_manifests(files: dict[str, str]) -> set[str]:
     names: set[str] = set()
     hatch_envs: object = None
+    dynamic_files: list[str] = []  # requirements files whatever their extension
     if "pyproject.toml" in files:
         try:
             data = tomllib.loads(files["pyproject.toml"])
         except (tomllib.TOMLDecodeError, OSError):
             data = {}
+        dynamic_files.extend(_setuptools_requirement_files(files["pyproject.toml"]))
         project = data.get("project", {})
         names |= _walk_dep_tables(project.get("dependencies", []))
         for group in project.get("optional-dependencies", {}).values():
@@ -330,8 +640,18 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
         except (tomllib.TOMLDecodeError, OSError):
             hatch_envs = None  # cannot trust potentially superseded embedded declarations
     names |= _hatch_env_dependencies(hatch_envs)
+    if "tox.ini" in files:
+        tox_specs, tox_includes = _tox_items(files["tox.ini"])
+        names |= _names_from_requirements(tox_specs)
+        dynamic_files.extend(tox_includes)
+    if "noxfile.py" in files:
+        nox_specs, nox_includes = _nox_install_items(files["noxfile.py"])
+        names |= _names_from_requirements(nox_specs)
+        dynamic_files.extend(nox_includes)
+    dynamic = tuple(posixpath.normpath(f) for f in dynamic_files)
     for path, text in files.items():
-        if path.endswith((".txt", ".in", ".lock")):
+        # The path may start at the repository root, above this manifest's directory.
+        if path.endswith((".txt", ".in", ".lock")) or f"/{path}".endswith(tuple(f"/{f}" for f in dynamic)):
             names |= _names_from_requirements(text.splitlines())
     if "setup.cfg" in files:
         config = configparser.ConfigParser(interpolation=None)
@@ -356,25 +676,9 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
                 names |= {normalise(k) for k in data.get(key, {})}
         except (tomllib.TOMLDecodeError, OSError):
             pass
-    for env in ("environment.yml", "environment.yaml"):
-        if env in files:
-            in_channels = False
-            specs = []
-            for raw in files[env].splitlines():
-                stripped = raw.split(" #")[0].strip()
-                if stripped == "channels:":
-                    in_channels = True
-                    continue
-                if stripped and not raw[:1].isspace() and stripped.endswith(":"):
-                    in_channels = False
-                if in_channels or not stripped:
-                    continue
-                # Conda may qualify a package with its channel, as in
-                # ``conda-forge::polars=1.0``; only the package name matters.
-                line = stripped.lstrip("-").strip().split("::", 1)[-1].strip()
-                if ":" not in line:
-                    specs.append(line.split("=")[0])
-            names |= _names_from_requirements(specs)
+    for path, text in files.items():
+        if _is_conda_manifest(path):
+            names |= _conda_dependencies(text)
     # Home Assistant integrations declare libraries in custom_components/*/manifest.json.
     for path, text in files.items():
         if not path.endswith("manifest.json"):
@@ -408,7 +712,20 @@ class DependencyOracle:
         selected: dict[str, tuple[str, str]] = {}
         for rel in self.staged_tree.blobs:
             if not rel.endswith(
-                (".toml", ".cfg", ".txt", ".in", ".lock", ".json", ".yml", ".yaml", "setup.py", "Pipfile")
+                (
+                    ".toml",
+                    ".cfg",
+                    ".txt",
+                    ".in",
+                    ".lock",
+                    ".json",
+                    ".yml",
+                    ".yaml",
+                    "setup.py",
+                    "Pipfile",
+                    "tox.ini",
+                    "noxfile.py",
+                )
             ):
                 continue
             path = PurePosixPath(rel)
@@ -425,14 +742,14 @@ class DependencyOracle:
         for rel, text in loaded.items():
             parent, name = selected[rel]
             groups.setdefault(parent, {})[name] = text
-            if name.endswith((".txt", ".in", ".lock")):
+            if name.endswith((".txt", ".in", ".lock")) or name in ("pyproject.toml", "tox.ini", "noxfile.py"):
                 visited.add((parent, rel))
                 pending.append((parent, rel, text))
         while pending:
             parent, rel, text = pending.pop()
             base = PurePosixPath(rel).parent
             to_read: list[str] = []
-            for inc in _requirement_includes(text):
+            for inc in _included_files(rel, text):
                 inc_path = PurePosixPath(posixpath.normpath((base / inc).as_posix()))
                 if inc_path.is_absolute() or ".." in inc_path.parts:
                     continue  # outside repository
@@ -444,7 +761,7 @@ class DependencyOracle:
                     to_read.append(inc_rel)
             if to_read:
                 loaded.update(self.staged_tree.read(to_read))
-            for inc in _requirement_includes(text):
+            for inc in _included_files(rel, text):
                 inc_path = PurePosixPath(posixpath.normpath((base / inc).as_posix()))
                 if inc_path.is_absolute() or ".." in inc_path.parts:
                     continue

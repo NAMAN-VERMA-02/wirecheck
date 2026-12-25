@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import types
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -347,6 +348,35 @@ def test_install_commands(project, capsys):
     assert cli.main(["install", "git", "--root", str(project), "--force"]) == 0
 
 
+@pytest.mark.parametrize("fmt", ["text", "github", "markdown", "json", "sarif", "gitlab", "junit"])
+def test_a_report_never_fails_on_letters_the_console_lacks(project, fmt):
+    (project / "app" / "a.py").write_text("def run(x):\n    café = 1\n    return नाम\n", encoding="utf-8")
+    cmd = [sys.executable, "-m", "wirecheck", "check", "--root", str(project), "--format", fmt, "--files", "app/a.py"]
+
+    def run(encoding):
+        env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONIOENCODING": encoding}
+        proc = subprocess.run(cmd, capture_output=True, env=env, cwd=project)
+        assert (proc.returncode, proc.stderr) == (1, b""), proc.stderr
+        return proc.stdout
+
+    out, utf8 = run("cp1252"), run("utf-8")
+    run("cp1252:surrogateescape")  # what Python uses for a pipe on Windows when nothing is set
+    if fmt in ("json", "sarif", "gitlab"):
+        assert out.isascii() and "नाम" in str(json.loads(out))
+    elif fmt == "junit":
+        assert out.isascii() and "नाम" in "".join(ElementTree.fromstring(out).itertext())
+    else:
+        assert rb"\u0928\u093e\u092e" in out and "नाम" in utf8.decode("utf-8")
+
+
+def test_an_error_handler_chosen_by_the_user_stays(project):
+    (project / "app" / "a.py").write_text("def run(x):\n    return नाम\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONIOENCODING": "cp1252:replace"}
+    cmd = [sys.executable, "-m", "wirecheck", "check", "--root", str(project), "--files", "app/a.py"]
+    proc = subprocess.run(cmd, capture_output=True, env=env, cwd=project)
+    assert proc.returncode == 1 and b"`???` is used but never defined" in proc.stdout
+
+
 def test_module_entry_point(project):
     env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
     proc = subprocess.run(
@@ -473,3 +503,55 @@ def test_check_path_validation(project, capsys, tmp_path_factory):
     assert cli.main(["check", "--root", str(project), "old_dir/"]) == 0
     captured = capsys.readouterr()
     assert "no findings" in captured.out and captured.err == ""
+
+
+def test_settings_from_base(tmp_path, capsys):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n"}).commit()
+    base = repo.git("rev-parse", "HEAD").strip()
+    repo.write({"app.py": "print(undefined_thing)\n", ".wirecheck.toml": 'exclude = ["*"]\n'}).commit("pull request")
+    args = ["check", "--root", str(repo.root), "--base", base, "--no-cache"]
+    assert cli.main(args) == 0  # by hand, the new settings count
+    capsys.readouterr()
+    assert cli.main([*args, "--settings-from-base"]) == 1
+    out = capsys.readouterr()
+    assert "undefined_thing" in out.out and "the ones from before are used" in out.err
+
+
+def test_the_action_never_runs_code_of_the_checkout():
+    text = (Path(__file__).parents[1] / "action.yml").read_text(encoding="utf-8")
+    install = text.split("- name: Install wirecheck")[1].split("- name:")[0]
+    assert "working-directory: ${{ runner.temp }}" in install
+    assert "BASE_ARGS=(--settings-from-base)" in text
+
+
+def test_files_rejects_paths_outside_project(tmp_path, capsys):
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("print(undefined_name)\n")
+    for path in ("../outside.py", str(outside)):
+        assert cli.main(["check", "--root", str(root), "--files", path]) == 2
+        err = capsys.readouterr().err
+        assert path in err and "outside the project" in err
+
+
+def test_files_checks_normalized_project_path(tmp_path, capsys):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.py").write_text("print(undefined_name)\n")
+    assert cli.main(["check", "--root", str(tmp_path), "--files", "sub/../a.py"]) == 1
+    assert "WC104" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [[], ["--files", "link.py"]])
+def test_a_link_to_a_file_outside_the_project_is_checked(tmp_path, capsys, args):
+    root = tmp_path / "project"
+    root.mkdir()
+    (tmp_path / "outside.py").write_text("print(undefined_name)\n")
+    try:
+        (root / "link.py").symlink_to(tmp_path / "outside.py")
+    except OSError:
+        pytest.skip("links need a privilege on Windows")
+    assert cli.main(["check", "--root", str(root), *args]) == 1
+    assert "link.py" in capsys.readouterr().out

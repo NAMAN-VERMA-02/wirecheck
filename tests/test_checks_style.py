@@ -200,6 +200,27 @@ def test_inline_suppression(repo):
     assert not findings_for(repo.check(), "WC502")
 
 
+@pytest.mark.parametrize("header", ["# wirecheck: ignore-file", "# wirecheck: ignore-file[WC502]"])
+def test_file_suppression(repo, header):
+    repo.write(
+        {
+            "app/newmod.py": header + "\n" + NEW_MODULE,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert not findings_for(repo.check(), "WC502")
+
+
+def test_file_suppression_after_first_statement_has_no_effect(repo):
+    repo.write(
+        {
+            "app/newmod.py": NEW_MODULE.replace("import logging", "import logging\n# wirecheck: ignore-file"),
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert findings_for(repo.check(), "WC502")
+
+
 @pytest.mark.parametrize(
     ("call", "reported"),
     [
@@ -214,3 +235,39 @@ def test_print_to_a_file_is_not_reported_as_wc502(repo, call, reported):
     source = "import sys\nhandle = None\n" + NEW_MODULE.replace('print("debug", value)', call)
     repo.write({"app/newmod.py": source, "app/mod0.py": "import app.newmod\n" + _module(0)})
     assert bool(findings_for(repo.check(), "WC502")) is reported
+
+
+# WC505 ------------------------------------------------------------------------------
+CART = {"app/cart.py": "def total(items: list) -> int:\n    return sum(items)\n"}
+
+
+@pytest.mark.parametrize(
+    "path, code",
+    [
+        ("tests/test_app_cart.py", "from app.cart import total\n"),
+        ("tests/test_cart_api.py", "from app import cart\n"),
+        ("tests/cart/test_all.py", "import app.cart\n"),
+        ("tests/tests_cart.py", "import subprocess\n"),  # the name is enough
+        ("tests/cart_test.py", "import subprocess\n"),
+    ],
+)
+def test_wc505_silent_for_a_test_under_another_name(repo, path, code):
+    repo.write({**CART, path: code + "\n\ndef test_it():\n    assert True\n"})
+    assert not findings_for(repo.check(), "WC505")
+
+
+@pytest.mark.parametrize(
+    "path, code",
+    [
+        (
+            "tests/test_app_cart.py",
+            "from app.mod1 import compute_1\n\n\ndef test_it():\n    assert compute_1(1) == 2\n",
+        ),
+        ("tests/conftest.py", "from app.cart import total\n"),
+        ("app/main.py", "from app.cart import total\n\nprint(total([1]))\n"),
+    ],
+    ids=["test of another module", "conftest", "application code"],
+)
+def test_wc505_still_reports_a_module_without_a_test(repo, path, code):
+    repo.write({**CART, path: code})
+    assert "app.cart" in {f.symbol for f in findings_for(repo.check(), "WC505")}

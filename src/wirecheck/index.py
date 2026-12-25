@@ -21,12 +21,13 @@ from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
 from . import __version__
-from .config import Config
+from .config import Config, cache_dir
 from .gitdiff import StagedTree, decode_source
 from .model import (
     AttrRef,
     CallSite,
     ClassInfo,
+    DynamicImport,
     ImportRef,
     Marker,
     MemberAccess,
@@ -43,7 +44,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 18
+_CACHE_SCHEMA = 23
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -153,7 +154,14 @@ def list_files(root: Path, cfg: Config) -> list[str]:
 
 
 _MANIFEST_NAMES = {"pyproject.toml", "setup.py", "setup.cfg"}
-_DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {"Pipfile", "environment.yml", "environment.yaml", "hatch.toml"}
+_DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {
+    "Pipfile",
+    "environment.yml",
+    "environment.yaml",
+    "hatch.toml",
+    "tox.ini",
+    "noxfile.py",
+}
 _MAX_MANIFEST_DIRS = 200
 _IMPORT_RE = re.compile(r"^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import\b|import[ \t]+([A-Za-z_][\w.]*))", re.M)
 
@@ -182,7 +190,15 @@ def manifest_dirs(files: list[str], names: set[str] = _DEP_MANIFEST_NAMES) -> li
     found: set[str] = set()
     for f in files:
         base = f.rsplit("/", 1)[-1]
-        if base in names or (base.startswith("requirements") and base.endswith((".txt", ".in", ".lock"))):
+        if (
+            base in names
+            or (base.startswith("requirements") and base.endswith((".txt", ".in", ".lock")))
+            or (
+                names is _DEP_MANIFEST_NAMES
+                and base.startswith(("environment", "conda"))
+                and base.endswith((".yml", ".yaml"))
+            )
+        ):
             found.add(_parent(f))
     return sorted(found, key=lambda d: (d.count("/"), d))[:_MAX_MANIFEST_DIRS]
 
@@ -444,7 +460,8 @@ class ProjectIndex:
                 ["git", "-C", str(self.root), "check-ignore", "--no-index", "--stdin"],
                 input="\n".join(rel_paths),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="surrogateescape",
                 timeout=20,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -483,11 +500,25 @@ class ProjectIndex:
 
     def importers_of(self, target: str) -> set[str]:
         """Modules that import `target` (as a module, from it, or one of its submodules)."""
+        module = self.modules.get(target)
+        sibling_dir = None
+        if module is not None and "." in target and not module.is_package:
+            parent = _parent(module.path)
+            if not self.has_file(f"{parent}/__init__.py"):
+                sibling_dir = parent
+        bare_target = target.rsplit(".", 1)[-1]
         out: set[str] = set()
         for m in self.modules.values():
+            # Running a script adds its own directory to the import path.
+            same_script_dir = sibling_dir is not None and _parent(m.path) == sibling_dir
             for imp in m.imports:
                 full = f"{imp.module}.{imp.name}" if imp.name and imp.name != "*" else ""
-                if imp.module == target or imp.module.startswith(target + ".") or full == target:
+                if (
+                    imp.module == target
+                    or imp.module.startswith(target + ".")
+                    or full == target
+                    or (same_script_dir and imp.module == bare_target)
+                ):
                     out.add(m.name)
         out.discard(target)
         return out
@@ -812,10 +843,17 @@ def _signature_trusted(sym: Symbol) -> bool:
 
 # --------------------------------------------------------------------- caching
 def _cache_path(root: Path) -> Path:
-    return root / ".wirecheck" / "cache.json"
+    return cache_dir(root) / "parse.json"
 
 
-_SET_FIELDS = ("bound_names", "top_bound", "referenced_names", "string_refs", "foreign_attr_stores")
+_SET_FIELDS = (
+    "bound_names",
+    "top_bound",
+    "referenced_names",
+    "string_refs",
+    "foreign_attr_stores",
+    "file_suppressions",
+)
 
 
 def _spec(d: dict | None) -> ParamSpec | None:
@@ -883,20 +921,25 @@ class _Deferred(list):
         return (list, (list(self),))
 
 
-def _name_call(c: dict) -> NameCall:
-    return NameCall(c["callee"], CallSite(**c["call"]))
+def _call_site(row: list) -> CallSite:
+    return CallSite(line=row[0], nargs=row[1], kwnames=row[2], star=row[3], kwstar=row[4], expects_error=row[5])
 
 
-def _member_access(a: dict) -> MemberAccess:
-    return MemberAccess(**{**a, "call": CallSite(**a["call"]) if a["call"] else None})
+def _name_call(row: list) -> NameCall:
+    return NameCall(row[0], _call_site(row[1]), row[2])
+
+
+def _member_access(row: list) -> MemberAccess:
+    return MemberAccess(row[0], row[1], row[2], row[3], _call_site(row[4]) if row[4] else None)
 
 
 def _module_from_dict(d: dict) -> Module:
     d = dict(d)
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(**a))
-    d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(**n))
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
+    d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
+    d["dynamic_import_calls"] = [DynamicImport(**c) for c in d.get("dynamic_import_calls", [])]
     d["classes"] = {
         k: ClassInfo(
             **{
@@ -926,9 +969,24 @@ def _plain(value):
 
     Containers are copied shallowly and nested dataclasses become dicts, so the
     result can be dumped or turned back into a module while the original stays
-    untouched. An unloaded `_Deferred` list already holds plain dicts, so it
+    untouched. An unloaded `_Deferred` list already holds plain rows, so it
     serializes from those instead of materializing every object just to save.
+
+    The deferred fields are stored as positional rows, not one dict per
+    record. A warm run keeps those rows until a check reads them, and on a
+    large tree the dict form was most of the retained memory: hundreds of
+    thousands of small dicts with the same keys, where a row is one list.
     """
+    if isinstance(value, AttrRef):
+        return [value.base, value.attr, value.line]
+    if isinstance(value, NameUse):
+        return [value.name, value.line]
+    if isinstance(value, CallSite):
+        return [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
+    if isinstance(value, NameCall):
+        return [value.callee, _plain(value.call), value.arg_type]
+    if isinstance(value, MemberAccess):
+        return [value.receiver, value.type_expr, value.attr, value.line, _plain(value.call) if value.call else None]
     if isinstance(value, _Deferred):
         if value._make is not None:
             return list(value._raw)
@@ -981,10 +1039,7 @@ def _save_cache(root: Path, entries: dict[str, Module]) -> None:
     """
     p = _cache_path(root)
     with contextlib.suppress(OSError):
-        p.parent.mkdir(exist_ok=True)
-        gitignore = p.parent / ".gitignore"
-        if not gitignore.exists():
-            gitignore.write_text("*\n", encoding="utf-8")
+        p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f"cache.{os.getpid()}.tmp")
         try:
             with tmp.open("w", encoding="utf-8") as fh:
@@ -1124,7 +1179,7 @@ def build_index(
         if entry is not None:
             try:
                 mod = _module_from_dict(entry)
-            except (KeyError, TypeError, ValueError):
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 pass
             else:
                 ready[rel] = mod

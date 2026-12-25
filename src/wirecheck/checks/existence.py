@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import builtins
+import os
+import sys
 from collections.abc import Iterator
 
 from ..model import Finding, Module, Severity
@@ -14,6 +16,7 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "__doc__",
     "__builtins__",
     "__spec__",
+    "__cached__",
     "__loader__",
     "__package__",
     "__path__",
@@ -62,6 +65,7 @@ def _missing_module_hint(ctx: CheckContext, module: str, name: str | None) -> st
 
 def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
     """WC100: changed files that Python cannot parse (nothing else can be checked in them)."""
+    python = f"Python {sys.version_info.major}.{sys.version_info.minor}"
     for path in ctx.changes.changed_files:
         m = ctx.index.module_at(path)
         if m is None or not m.parse_error or ctx.is_test_data(path):
@@ -74,7 +78,7 @@ def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
                 Severity.INFO,
                 m,
                 line,
-                f"file still does not parse ({m.parse_error}, line {line}); it did not parse before the change either",
+                f"{python} cannot parse this file ({m.parse_error}, line {line}); it also failed before the change",
                 "wirecheck cannot check this file until it parses.",
             )
             continue
@@ -83,8 +87,8 @@ def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
             Severity.ERROR,
             m,
             line,
-            f"file does not parse: {m.parse_error} (line {line})",
-            "Fix the syntax error; no other rule can check this file until it parses.",
+            f"{python} cannot parse this file: {m.parse_error} (line {line})",
+            "If the project requires a newer Python, run wirecheck with that version. Otherwise, fix the syntax error.",
         )
 
 
@@ -93,8 +97,19 @@ def _candidate_paths(ctx: CheckContext, dotted: str) -> list[str]:
     out = []
     for sr in ctx.index.source_roots:
         base = rel if sr == "." else f"{sr}/{rel}"
-        out += [f"{base}.py", f"{base}/__init__.py", f"{base}.pyi"]
+        out += [f"{base}.py", f"{base}/__init__.py", f"{base}.pyi", f"{base}.pyx"]
     return out
+
+
+def _same_case(ctx: CheckContext, rel: str) -> bool:
+    """Windows and macOS find `app/users.py` for `app/Users.py`; Python does not import it."""
+    path = ctx.index.root / rel
+    return ctx.index.staged_tree is not None or path.name in os.listdir(path.parent)
+
+
+def _on_disk(ctx: CheckContext, dotted: str) -> bool:
+    """The module has a file, though perhaps one we do not read: Cython, a lone stub, or an excluded file."""
+    return any(ctx.index.has_file(p) and _same_case(ctx, p) for p in _candidate_paths(ctx, dotted))
 
 
 def files_for_module(ctx: CheckContext, dotted: str) -> list[str]:
@@ -112,7 +127,8 @@ def files_for_module(ctx: CheckContext, dotted: str) -> list[str]:
 def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
     """True when some file that may be `dotted` defines `name`, or has `name` as a submodule."""
     idx = ctx.index
-    if files_for_module(ctx, f"{dotted}.{name}"):
+    submodule = f"{dotted}.{name}"
+    if files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
         return True
     for path in files_for_module(ctx, dotted):
         mod = idx.by_path.get(path)
@@ -130,10 +146,9 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
         return True  # e.g. `poetry.core` from the declared `poetry-core`, inside the `poetry` project
     if files_for_module(ctx, dotted):
         return True  # the file exists under a source root we did not detect (monorepos)
-    paths = _candidate_paths(ctx, dotted)
-    if any(ctx.index.has_file(p) for p in paths):
+    if _on_disk(ctx, dotted):
         return True  # on disk but not indexed (excluded, too large, untracked by choice)
-    return ctx.index.is_ignored(paths)  # generated code such as protobuf or schema classes
+    return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
@@ -209,6 +224,30 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     hint or f"Check `{target.path}` for the real name.",
                     f"{imp.module}.{imp.name}",
                 )
+
+        for dynamic in m.dynamic_import_calls:
+            if dynamic.in_try or not ctx.is_new_line(m, dynamic.line):
+                continue
+            module = dynamic.module
+            if not idx.is_project_module(module) or idx.resolve(module) is not None:
+                continue
+            parent_name, _, last = module.rpartition(".")
+            parent = idx.resolve(parent_name) if parent_name else None
+            if parent is not None and idx.module_defines(parent, last) is not False:
+                continue
+            if any(n.startswith(module + ".") for n in idx.modules):
+                continue
+            if unknowable_module(ctx, module):
+                continue
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                m,
+                dynamic.line,
+                f"`{module}` is not a module in this project",
+                did_you_mean(last, _children(ctx, parent_name)) or "Run `wirecheck map` to see the modules.",
+                module,
+            )
 
 
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
@@ -310,6 +349,8 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             if idx.module_defines(target, ref.attr) is not False or ref.attr in idx.foreign_attr_stores:
                 continue  # defined, unknowable, or assigned onto some object at runtime
+            if _on_disk(ctx, f"{target.name}.{ref.attr}"):
+                continue  # a submodule we cannot read, e.g. `app/fast.pyx`
             if ctx.deps.is_external(target.name.split(".")[0]):
                 continue  # the name may refer to a third-party library rather than this module
             reported.add((ref.base, ref.attr))

@@ -49,6 +49,22 @@ HARMLESS_CLASS_DECORATORS = DATACLASS_DECORATORS | {
     "warnings.deprecated",
 }
 
+_LINE_END = r"[^\w\n]*(?:\n|\Z)"
+
+
+def _stand_in(kind: str, noun: str) -> str:
+    """Pattern for words such as "dummy values" where they say that the code fakes something.
+
+    The same words are normal in statistics, SQL and forms ("split the sample data"), so they only count when they
+    are the whole comment, when the code returns or uses them, or when they are there "for now" or "for testing".
+    """
+    return (
+        rf"(?:^\W*(?:just |some |for now,? )?{kind} {noun}(?={_LINE_END})"
+        rf"|\b(?:return(?:s|ing)?|us(?:e|es|ing)|hard-?coded) (?:a |some )?{kind} {noun}\b"
+        rf"|\b{kind} {noun} (?:for (?:now|testing|demo\w*)|until)\b)"
+    )
+
+
 _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("TODO", re.compile(r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])", re.IGNORECASE)),
     ("XXX/HACK", re.compile(r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])")),
@@ -66,16 +82,32 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "placeholder",
         re.compile(
             r"\b(?:this is (?:just |only )?a|as a|temporary|stub|dummy) place-?holder\b"
-            r"|\bplace-?holder (?:implementation|logic|code|function|method|values?|data|response|for now|until)\b"
-            r"|^\W*place-?holder\b(?! text| for the| for user)",
+            r"|\bplace-?holder (?:implementation|logic|code|function|method|data|response|for now|until)\b"
+            # "Placeholder shown in the search box" describes a feature, "Placeholder: ..." or "Placeholder for ..." a gap
+            rf"|^\W*place-?holder(?:{_LINE_END}|\s*[:;,.(\u2013\u2014-]|\s+for\b(?! the| user)|\s+to be\b"
+            r"|\s+(?:that|which) (?:always |just |only )?returns?\b)"
+            r"|" + _stand_in("place-?holder", "values?"),
             re.IGNORECASE,
         ),
     ),
     (
         "mock data",
-        re.compile(r"\b(?:mock|dummy|fake|sample) (?:data|implementation|response|values?|results?)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:mock|fake) (?:data|implementation|response|values?|results?)\b"
+            r"|\b(?:dummy|sample) (?:implementation|response)\b"
+            r"|" + _stand_in("(?:dummy|sample)", "(?:data|values?|results?)"),
+            re.IGNORECASE,
+        ),
     ),
-    ("not implemented", re.compile(r"\bnot (?:yet )?implemented\b", re.IGNORECASE)),
+    (
+        "not implemented",
+        # "501 Not Implemented" is the name of an HTTP status
+        re.compile(
+            r"\bnot yet implemented\b|\bnot implemented yet\b"
+            r"|(?<!501 )(?<!501: )(?<!501 \()\bnot implemented\b(?!\W{1,3}501\b)",
+            re.IGNORECASE,
+        ),
+    ),
     ("implement later", re.compile(r"\bimplement (?:this|me|later|here)\b", re.IGNORECASE)),
     (
         "you would implement",
@@ -104,6 +136,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
 PYTEST_MODULE_SKIP = "module: pytest.skip"
+SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
 
 
 def dotted(node: ast.AST | None) -> str:
@@ -258,25 +291,62 @@ def _walk_own(nodes: list[ast.stmt]):
             stack.append(child)
 
 
+def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
+    """Nodes whose assertions never count: after a top-level return or inside a swallowed try/with."""
+    ignored: set[int] = set()
+    for i, stmt in enumerate(body):
+        if isinstance(stmt, ast.Return):
+            for later in body[i + 1 :]:
+                ignored.update(id(n) for n in ast.walk(later))
+            break
+    for sub in _walk_own(body):
+        swallowed = (isinstance(sub, ast.Try) and _catches_assertion_error(sub)) or (
+            isinstance(sub, (ast.With, ast.AsyncWith)) and _suppresses_assertion_error(sub)
+        )
+        if not swallowed:
+            continue
+        for stmt in sub.body:
+            ignored.update(id(n) for n in ast.walk(stmt))
+    return ignored
+
+
 def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
-    """(number of meaningful assertions, skip / xfail markers) for a test function."""
+    """(number of meaningful assertions, skip / xfail markers) for a test function.
+
+    A skip in the body that only runs inside an `if` is marked as `if: pytest.skip`.
+    """
     skips = []
     for deco in node.decorator_list:
         name = dotted(deco.func if isinstance(deco, ast.Call) else deco)
         if name.rsplit(".", 1)[-1] in SKIP_NAMES:
             skips.append(name)
+    in_if = {
+        id(sub)
+        for branch in _walk_own(node.body)
+        if isinstance(branch, ast.If) and not isinstance(branch.test, ast.Constant)  # `if True:` is no condition
+        for sub in _walk_own(branch.body + branch.orelse)
+    }
+    ignored = _unreachable_assertions(node.body)
     asserts = 0
     for sub in _walk_own(node.body):
+        if id(sub) in ignored:
+            continue
+        prefix = SKIP_IN_IF if id(sub) in in_if else ""
         if isinstance(sub, ast.Assert):
             test = sub.test
             if isinstance(test, ast.Constant) and bool(test.value):
                 continue  # `assert True` proves nothing
             asserts += 1
+        elif isinstance(sub, ast.Raise):
+            exc = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
+            name = dotted(exc)
+            if name in ("unittest.SkipTest", "SkipTest"):
+                skips.append(prefix + name)
         elif isinstance(sub, ast.Call):
             name = dotted(sub.func)
             last = name.rsplit(".", 1)[-1]
             if last in ("skip", "skipTest", "xfail"):
-                skips.append(name or last)
+                skips.append(prefix + (name or last))
             elif last.startswith("assert") or last in ("raises", "warns", "fail", "expect"):
                 asserts += 1
         elif isinstance(sub, ast.withitem):
@@ -595,9 +665,40 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
     return out
 
 
-def _names_attribute_error(node: ast.expr | None) -> bool:
+def _names_exception(node: ast.expr | None, names: set[str]) -> bool:
     elts = node.elts if isinstance(node, ast.Tuple) else [node]
-    return any(dotted(e).rsplit(".", 1)[-1] == "AttributeError" for e in elts if e is not None)
+    return any(dotted(e).rsplit(".", 1)[-1] in names for e in elts if e is not None)
+
+
+def _names_attribute_error(node: ast.expr | None) -> bool:
+    return _names_exception(node, {"AttributeError"})
+
+
+_ASSERTION_ERRORS = {"AssertionError", "Exception", "BaseException"}
+
+
+def _catches_assertion_error(node: ast.Try) -> bool:
+    """A `try` whose handlers swallow a failed assertion (bare `except`, AssertionError, Exception...)."""
+    for h in node.handlers:
+        if h.type is None or _names_exception(h.type, _ASSERTION_ERRORS):
+            return not any(
+                isinstance(n, ast.Raise) or (isinstance(n, ast.Call) and dotted(n.func).rsplit(".", 1)[-1] == "fail")
+                for n in _walk_own(h.body)
+            )
+    return False
+
+
+def _suppresses_assertion_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with contextlib.suppress(AssertionError):` hides a failed assertion."""
+    for item in node.items:
+        call = item.context_expr
+        if (
+            isinstance(call, ast.Call)
+            and dotted(call.func).rsplit(".", 1)[-1] == "suppress"
+            and any(_names_exception(arg, _ASSERTION_ERRORS) for arg in call.args)
+        ):
+            return True
+    return False
 
 
 def catches_attribute_error(node: ast.Try) -> bool:
@@ -624,6 +725,24 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
         elts = first.elts if isinstance(first, ast.Tuple) else [first]
         if any(dotted(e).rsplit(".", 1)[-1] in _CALL_ERRORS for e in elts):
             return True
+    return False
+
+
+_IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+
+
+def expects_import_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(ImportError):`, `assertRaises(...)` or `suppress(...)`: the import may fail on purpose."""
+    for item in node.items:
+        call = item.context_expr
+        if not isinstance(call, ast.Call):
+            continue
+        if not dotted(call.func).rsplit(".", 1)[-1].startswith(("raises", "assertRaises", "suppress")):
+            continue
+        for arg in call.args:
+            elts = arg.elts if isinstance(arg, ast.Tuple) else [arg]
+            if any(dotted(e).rsplit(".", 1)[-1] in _IMPORT_ERRORS for e in elts):
+                return True
     return False
 
 
@@ -797,9 +916,12 @@ def pytest_module_skip(body: list[ast.stmt]) -> bool:
     return False
 
 
+PYTEST_ENV_VARS = {"PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"}  # wirecheck: ignore[WC404]
+
+
 def is_test_special_case(node: ast.AST) -> bool:
     """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules` and friends."""
-    if isinstance(node, ast.Constant) and node.value == "PYTEST_CURRENT_TEST":
+    if isinstance(node, ast.Constant) and node.value in PYTEST_ENV_VARS:
         return True
     if isinstance(node, ast.Compare):
         consts = {

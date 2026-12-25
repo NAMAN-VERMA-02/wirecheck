@@ -15,9 +15,21 @@ import tokenize
 import warnings
 
 from . import pyfacts
-from .model import AttrRef, ImportRef, Marker, MemberAccess, Module, NameCall, NameUse, Symbol
+from .model import (
+    AttrRef,
+    DynamicImport,
+    ImportRef,
+    Marker,
+    MemberAccess,
+    Module,
+    NameCall,
+    NameUse,
+    Symbol,
+)
 
-_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
+# Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
+_IGNORE_FILE_RE = re.compile(r"#\s*wirecheck:\s*ignore-file(?:\s*\[([A-Za-z0-9_,\s]+)\])?\s*")
+_SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?!-file)(?:\[([A-Za-z0-9_,\s]+)\])?")
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
@@ -161,15 +173,22 @@ def _has_docstring(node: ast.AST) -> bool:
     return ast.get_docstring(node, clean=False) is not None  # type: ignore[arg-type]
 
 
-def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
-    """Inline suppressions and give-up markers, from comments only."""
+def _scan_comments(
+    source: str, first_statement_line: int | None = None
+) -> tuple[dict[int, set[str]], list[Marker], set[str]]:
+    """Inline suppressions, give-up markers and whole-file ignores, from comments only."""
     suppressions: dict[int, set[str]] = {}
+    file_suppressions: set[str] = set()
     markers: list[Marker] = []
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type != tokenize.COMMENT:
                 continue
             line = tok.start[0]
+            f = _IGNORE_FILE_RE.fullmatch(tok.string)
+            if f and (first_statement_line is None or line < first_statement_line):
+                rules = {r.strip().upper() for r in f.group(1).split(",")} if f.group(1) else {"*"}
+                file_suppressions.update(r for r in rules if r)
             m = _SUPPRESS_RE.search(tok.string)
             if m:
                 rules = {r.strip().upper() for r in m.group(1).split(",")} if m.group(1) else {"*"}
@@ -184,7 +203,7 @@ def _scan_comments(source: str) -> tuple[dict[int, set[str]], list[Marker]]:
                 markers.append(Marker(line, "give-up", label, text))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
-    return suppressions, markers
+    return suppressions, markers, file_suppressions
 
 
 class _Collector(ast.NodeVisitor):
@@ -201,6 +220,7 @@ class _Collector(ast.NodeVisitor):
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
+        self.own_name = ""  # the module-level function whose body is being read
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -287,10 +307,14 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        if self._at_top:
+            self.own_name = node.name
         self.func_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.func_depth -= 1
+        if self._at_top:
+            self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
         self.guards.pop()
@@ -474,14 +498,17 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        may_fail = pyfacts.expects_import_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.try_depth -= may_fail
 
     visit_AsyncWith = visit_With
 
@@ -518,10 +545,15 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     # -- names ----------------------------------------------------------------
+    def _is_recursion(self, name: str) -> bool:
+        """The function being read names itself, and not a parameter, local or import of the same name."""
+        return name == self.own_name and not any(name in env for env in self.envs[1:])
+
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
             self.mod.name_loads.append(NameUse(node.id, node.lineno))
-            self.mod.referenced_names.add(node.id)
+            if not self._is_recursion(node.id):
+                self.mod.referenced_names.add(node.id)
             if node.id in ("logger", "log", "_logger", "LOGGER", "_log"):
                 self.mod.uses_logging = True
         else:
@@ -593,21 +625,57 @@ class _Collector(ast.NodeVisitor):
                     MemberAccess(_dotted(func.value) or "?", typ, func.attr, node.lineno, site)
                 )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
-            self.mod.name_calls.append(NameCall(callee, site))
+            first = node.args[0] if node.args else None
+            arg_type = ""
+            if isinstance(first, ast.Name) and callee.endswith("replace"):
+                head = callee.split(".")[0]
+                if not any(head in env for env in self.envs[1:]):  # a local name hides the import
+                    arg_type = self._receiver_type(first)
+            self.mod.name_calls.append(NameCall(callee, site, arg_type))
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
         if fname in _DYNAMIC_IMPORT_CALLS:
             self.mod.dynamic_imports = True
+        literal_import = self._import_module_literal(node)
+        if literal_import is not None:
+            self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
         if fname in ("getattr", "hasattr") and len(node.args) >= 2:
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 self.mod.string_refs.add(arg.value)
         self.generic_visit(node)
 
+    def _import_module_literal(self, node: ast.Call) -> str | None:
+        """The string argument of importlib.import_module() when it is a literal."""
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "import_module":
+            if not isinstance(func.value, ast.Name):
+                return None
+            importlib_names = {"importlib"} | {
+                imp.alias for imp in self.mod.imports if imp.module == "importlib" and imp.name is None
+            }
+            if func.value.id not in importlib_names:
+                return None
+        elif isinstance(func, ast.Name):
+            direct = {
+                imp.alias for imp in self.mod.imports if imp.module == "importlib" and imp.name == "import_module"
+            }
+            if func.id not in direct:
+                return None
+        else:
+            return None
+
+        arg = node.args[0] if node.args else None
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        if not arg.value or arg.value.startswith("."):
+            return None
+        return arg.value
+
     def visit_Constant(self, node: ast.Constant) -> None:
-        if node.value == "PYTEST_CURRENT_TEST":
-            self.mod.markers.append(Marker(node.lineno, "test-special-case", "PYTEST_CURRENT_TEST"))
+        if node.value in pyfacts.PYTEST_ENV_VARS:
+            self.mod.markers.append(Marker(node.lineno, "test-special-case", node.value))
         if isinstance(node.value, str) and len(node.value) <= 300:
             self.mod.string_refs.update(_IDENT_RE.findall(node.value))
 
@@ -669,7 +737,11 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     mod.has_module_getattr = "__getattr__" in mod.symbols
     if is_test:
         _apply_shared_skips(mod, tree)
-    mod.suppressions, comment_markers = _scan_comments(source)
+    first_line = None
+    if tree.body:
+        first = tree.body[0]
+        first_line = min([first.lineno, *(d.lineno for d in getattr(first, "decorator_list", []))])
+    mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line)
     mod.markers.extend(comment_markers)
     mod.markers.sort(key=lambda mk: mk.line)
     return mod

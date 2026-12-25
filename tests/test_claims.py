@@ -90,6 +90,24 @@ def test_dotfiles_and_bullet_paths():
     assert ("file", "add", ".pre-commit-config.yaml") in got
 
 
+def test_backticked_non_ascii_paths_are_taken_whole():
+    # issue #137: Hindi vowel signs are not \w, so _PATH matched only the tail of the name.
+    assert kinds("Updated `app/नाम.py`") == [("file", "change", "app/नाम.py")]
+    assert kinds("Updated `app/café.py`") == [("file", "change", "app/café.py")]
+    assert bad("Updated `app/नाम.py`", ev(C.FileDiff("app/नाम.py", added=["x = 1"]))) == []
+    assert kinds("Added `tool run app/नाम.py`") == []
+
+
+def test_backticked_paths_without_combining_marks_keep_the_path_match():
+    # Only a match that starts after a combining mark takes the whole backticked text.
+    assert kinds("Updated `app\\x.py`") == [("file", "change", "x.py")]
+    assert kinds("Updated `src/**/x.py`") == [("file", "change", "x.py")]
+    assert kinds("Updated `--config=ruff.toml`") == [("file", "change", "ruff.toml")]
+    assert kinds("Updated `https://example.com/docs/x.py`") == []
+    assert bad("Updated `app\\x.py`", ev(C.FileDiff("x.py", added=["y = 1"]))) == []
+    assert bad("Updated `--config=ruff.toml`", ev(C.FileDiff("ruff.toml", added=["a = 1"]))) == []
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
@@ -160,9 +178,105 @@ def test_removed_symbol_must_be_in_removed_lines():
     assert bad("Removed `other_thing`", ev(removed)) == ["WC601"]
 
 
+def test_deleted_file_must_be_removed_not_just_edited():
+    edited = C.FileDiff("app/old.py", removed=["one line"])
+    deleted = C.FileDiff("app/old.py", status="removed", removed=["one line"])
+    assert bad("Deleted `app/old.py`", ev(edited)) == ["WC601"]
+    assert bad("Deleted `app/old.py`", ev(deleted)) == []
+    assert bad("Updated `app/old.py`", ev(edited)) == []
+
+
+def test_removing_a_symbol_from_a_changed_file_stays_backed():
+    edited = C.FileDiff("app/old.py", removed=["def legacy_lookup(x):"])
+    assert bad("Removed `legacy_lookup` from `app/old.py`", ev(edited)) == []
+    assert bad("Removed `other_thing` from `app/old.py`", ev(edited)) == ["WC601"]
+
+
+def test_removing_something_inside_a_file_is_not_a_file_claim():
+    edited = C.FileDiff("app/old.py", removed=["import os", "    print('x')"])
+    config = C.FileDiff("config.yaml", removed=["duplicate: 1"])
+    pkg = C.FileDiff("package.json", removed=['    "stale": "1.0"'])
+    assert bad("Removed `app/old.py`'s unused import", ev(edited)) == []
+    assert bad("Removed `app/old.py` debug print", ev(edited)) == []
+    assert bad("Removed duplicate `config.yaml` entries", ev(config)) == []
+    assert bad("Removed stale package.json dependency", ev(pkg)) == []
+    got = kinds("Deleted `a.py` and `b.py`")
+    assert ("file", "remove", "a.py") in got
+    assert ("file", "remove", "b.py") in got
+
+
+def test_removal_reasons_still_claim_the_file():
+    edited = C.FileDiff("app/old.py", removed=["import os"])
+    deleted = C.FileDiff("app/old.py", status="removed", removed=["import os"])
+    for msg in (
+        "Deleted `app/old.py` since it is unused.",
+        "Removed `app/old.py` as requested.",
+        "Removed `app/old.py` entirely.",
+        "Deleted the unused `app/old.py` script.",
+    ):
+        assert bad(msg, ev(edited)) == ["WC601"]
+        assert bad(msg, ev(deleted)) == []
+
+
+def test_old_side_of_a_rename_backs_a_deletion_not_the_new_path():
+    diff = """diff --git a/app/old.py b/app/new.py
+similarity index 95%
+rename from app/old.py
+rename to app/new.py
+--- a/app/old.py
++++ b/app/new.py
+@@ -1 +1 @@
+-x = 1
++x = 2
+"""
+    (renamed,) = C.parse_unified_diff(diff)
+    assert renamed.status == "renamed" and renamed.old_path == "app/old.py"
+    assert bad("Deleted `app/old.py`", ev(renamed)) == []
+    assert bad("Deleted `app/new.py`", ev(renamed)) == ["WC601"]
+
+
 def test_docstring_edits_back_a_docstring_claim():
     src = C.FileDiff("a.py", added=["        Search with the 'auto' type by default."])
     assert bad("Update `Exa.search` docstrings to reflect the new default.", ev(src)) == []
+
+
+def test_docstring_markers_back_a_docstring_claim():
+    claim = "Update `Exa.search` docstrings to reflect the new default."
+    for path, line in (
+        ("a.py", '        """Search by default."""'),
+        ("a.js", "  /** Search by default. */"),
+        ("a.rs", "/// Search by default."),
+    ):
+        verdicts, findings = C.check_report(claim, ev(C.FileDiff(path, added=[line])))
+        assert [v.status for v in verdicts] == ["backed"]
+        assert findings == []
+
+
+def test_comments_and_plain_words_do_not_back_a_docstring_claim():
+    claim = "Update `Exa.search` docstrings to reflect the new default."
+    comment = ev(C.FileDiff("a.py", added=["        # search by default"]))
+    verdicts, findings = C.check_report(claim, comment)
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+    plain = ev(C.FileDiff("a.go", added=["search by default everywhere"]))
+    assert bad(claim, plain) == ["WC601"]
+
+
+def test_lines_inside_a_longer_doc_comment_are_unknown():
+    claim = "Update `Exa.search` docstrings to reflect the new default."
+    for path, line in (
+        ("a.py", "        Search the index by default."),
+        ("a.js", "   * Search the index by default."),
+        ("A.java", " * Returns the user name."),
+        ("a.rb", "  # Search the index by default."),
+    ):
+        verdicts, findings = C.check_report(claim, ev(C.FileDiff(path, added=[line])))
+        assert [v.status for v in verdicts] == ["unknown"] and findings == []
+
+
+def test_code_alone_does_not_back_a_docstring_claim():
+    for path in ("a.py", "a.js"):
+        assert bad("Added docstrings to `load`.", ev(C.FileDiff(path, added=["    total = price * 2"]))) == ["WC601"]
 
 
 def test_truncated_patches_never_flag():
@@ -278,6 +392,55 @@ def test_transcript_only_counts_work_since_the_last_prompt(tmp_path):
     assert runs == []
 
 
+def test_transcript_compact_summary_does_not_start_a_new_task(tmp_path):
+    compact = {
+        "type": "user",
+        "isCompactSummary": True,
+        "message": {"role": "user", "content": "This session is being continued from a previous conversation."},
+    }
+    t = _transcript(
+        tmp_path,
+        _user("fix it"),
+        _tool("1", "Edit", {"file_path": "/r/a.py", "new_string": "x = 2"}),
+        _tool("2", "Bash", {"command": "pytest -q"}),
+        _result("2", "5 passed in 0.2s"),
+        compact,
+        _say("All tests pass."),
+    )
+    report, edits, runs = C.read_transcript(t)
+    assert report == "All tests pass."
+    assert len(edits) == 1 and edits[0].added == ["x = 2"]
+    assert runs is not None and len(runs) == 1 and runs[0].ok is True and runs[0].after_last_edit is True
+    assert bad(report, ev(test_runs=runs)) == []
+
+
+def test_transcript_real_prompt_after_compact_summary_starts_a_new_task(tmp_path):
+    compact = {
+        "type": "user",
+        "isCompactSummary": True,
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "This session is being continued from a previous conversation."}],
+        },
+    }
+    t = _transcript(
+        tmp_path,
+        _user("first task"),
+        _tool("1", "Edit", {"file_path": "/r/a.py", "new_string": "x = 2"}),
+        _tool("2", "Bash", {"command": "pytest -q"}),
+        _result("2", "5 passed in 0.2s"),
+        compact,
+        _say("Done with first task."),
+        _user("now start a new task"),
+        _say("All tests pass."),
+    )
+    report, edits, runs = C.read_transcript(t)
+    assert report == "All tests pass."
+    assert edits == []
+    assert runs == []
+    assert bad(report, ev(test_runs=runs)) == ["WC602"]
+
+
 # ------------------------------------------------------------------ engine
 def test_engine_checks_a_report_against_the_working_tree(tmp_path):
     repo = Repo(tmp_path / "r").write({"app/users.py": "def get_user(uid):\n    return uid\n"}).commit()
@@ -368,12 +531,58 @@ def test_js_totals_decide_over_an_error_in_the_output(tmp_path):
     assert _test_result(tmp_path, "npx vitest run", "      Tests  1 failed | 136 passed (137)") == "contradicted"
 
 
+def test_earlier_failed_summary_in_same_command_is_not_hidden(tmp_path):
+    pytest_fail_then_pass = "===== 2 failed, 3 passed in 1.00s =====\n===== 4 passed in 1.00s =====\n"
+    pytest_error_then_pass = "===== 1 error in 0.40s =====\n===== 4 passed in 1.00s =====\n"
+    pytest_both_pass = "===== 3 passed in 1.00s =====\n===== 4 passed in 1.00s =====\n"
+    assert (
+        _test_result(tmp_path, "pytest tests/unit; pytest tests/integration", pytest_fail_then_pass) == "contradicted"
+    )
+    assert (
+        _test_result(tmp_path, "pytest tests/unit; pytest tests/integration", pytest_error_then_pass) == "contradicted"
+    )
+    assert _test_result(tmp_path, "pytest tests/unit; pytest tests/integration", pytest_both_pass) == "backed"
+
+    jest_fail_then_pass = "Tests:       2 failed, 3 passed, 5 total\nTests:       4 passed, 4 total\n"
+    assert _test_result(tmp_path, "npx jest pkg-a; npx jest pkg-b", jest_fail_then_pass) == "contradicted"
+
+    vitest_fail_then_pass = "      Tests  1 failed | 9 passed (10)\n      Tests  5 passed (5)\n"
+    vitest_both_pass = "      Tests  10 passed (10)\n      Tests  5 passed (5)\n"
+    assert _test_result(tmp_path, "npx vitest run a; npx vitest run b", vitest_fail_then_pass) == "contradicted"
+    assert _test_result(tmp_path, "npx vitest run a; npx vitest run b", vitest_both_pass) == "backed"
+
+
 @pytest.mark.parametrize(
     "command", ["jest", "npx mocha", "vendor/bin/phpunit tests", "tox", "npm run build && npx jest"]
 )
 def test_every_known_runner_gets_past_the_quick_word_check(command):
     assert C._test_command(command)[1]
     assert C._test_command("npm run build") is None
+
+
+@pytest.mark.parametrize(
+    "command, output, status",
+    [
+        ("npm t", "Tests:       12 passed, 12 total", "backed"),
+        ("pnpm t", "Tests:       1 failed, 11 passed, 12 total", "contradicted"),
+        ("cargo t", "test result: ok. 9 passed; 0 failed; 0 ignored", "backed"),
+        ("nose2", "Ran 3 tests in 0.001s\n\nOK", "backed"),
+        ("python -m nose2 -v", "Ran 3 tests in 0.001s\n\nFAILED (failures=1)", "contradicted"),
+        ("behave", "3 scenarios passed, 0 failed, 0 skipped", "unknown"),
+        ("npx ava", "  3 tests passed", "unknown"),
+        ("npx cypress run", "All specs passed!", "unknown"),
+    ],
+)
+def test_short_and_less_common_test_commands_are_recognized(tmp_path, command, output, status):
+    assert _test_result(tmp_path, command, output) == status
+
+
+@pytest.mark.parametrize(
+    "command", ["cargo tree", "npm test-results", "npm trust", "npx cypress open", "javac Main.java"]
+)
+def test_commands_that_only_look_like_a_test_run(command):
+    found = C._test_command(command)
+    assert found is None or not found[1]
 
 
 def test_missing_result_is_not_a_failure(tmp_path):

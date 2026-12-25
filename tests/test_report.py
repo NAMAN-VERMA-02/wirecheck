@@ -1,10 +1,12 @@
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
 from wirecheck import report
+from wirecheck.claims import MESSAGE_PATH
 from wirecheck.model import Finding, Severity
 
 
@@ -165,6 +167,50 @@ def test_gitlab_empty_report(tmp_path):
     assert json.loads(report.render(make(tmp_path, []), "gitlab")) == []
 
 
+def test_junit_report_counts_and_severities(tmp_path):
+    root = ET.fromstring(report.render(make(tmp_path), "junit"))
+    assert root.tag == "testsuites"
+    (suite,) = root.findall("testsuite")
+    assert suite.attrib == {"name": "wirecheck", "tests": "3", "failures": "1", "errors": "0", "skipped": "0"}
+    cases = suite.findall("testcase")
+    assert [case.get("name") for case in cases] == [
+        "WC305 app/core.py:7",
+        "WC402 app/users.py:3",
+        "WC105 app/users.py:12",
+    ]
+    by_name = {case.get("name"): case for case in cases}
+    failure = by_name["WC105 app/users.py:12"].find("failure")
+    assert failure is not None and failure.get("type") == "WC105"
+    assert "find_by_email" in failure.get("message") and "get_by_email" in failure.text
+    for name in ("WC305 app/core.py:7", "WC402 app/users.py:3"):
+        assert by_name[name].find("failure") is None
+        assert by_name[name].find("system-out") is not None
+
+
+def test_junit_escapes_special_characters(tmp_path):
+    finding = Finding("WC105", Severity.ERROR, "app/users.py", 12, 'bad <tag> & "quoted" name')
+    out = report.render(make(tmp_path, [finding]), "junit")
+    assert "<tag>" not in out and "&lt;tag&gt;" in out and "&amp;" in out and "&quot;quoted&quot;" in out
+    failure = ET.fromstring(out).find("testsuite/testcase/failure")
+    assert failure.get("message") == 'bad <tag> & "quoted" name'
+
+
+def test_junit_stays_valid_xml_with_control_characters(tmp_path):
+    finding = Finding("WC105", Severity.ERROR, "app/a\x01.py", 12, "\x1b[31mred\x00 \ud800 café 🎉", hint="a\tb\x08")
+    out = report.render(make(tmp_path, [finding]), "junit")
+    failure = ET.fromstring(out).find("testsuite/testcase/failure")
+    assert failure.get("message") == "\ufffd[31mred\ufffd \ufffd café 🎉"
+    assert failure.text.endswith("Fix: a\tb\ufffd")
+
+
+def test_junit_empty_report_has_one_passing_case(tmp_path):
+    root = ET.fromstring(report.render(make(tmp_path, []), "junit"))
+    (suite,) = root.findall("testsuite")
+    assert suite.attrib["tests"] == "1" and suite.attrib["failures"] == "0"
+    (case,) = suite.findall("testcase")
+    assert case.get("name") == "no findings" and list(case) == []
+
+
 def test_github_annotations_escape(tmp_path):
     f = Finding("WC201", Severity.ERROR, "a,b:c.py", 5, "100% wrong\nsecond line", hint="call f(a, b)")
     out = report.render(make(tmp_path, [f, Finding("WC305", Severity.INFO, "x.py", 1, "m")]), "github")
@@ -173,6 +219,18 @@ def test_github_annotations_escape(tmp_path):
     assert first.endswith("::100%25 wrong%0Asecond line%0AFix: call f(a, b)")
     assert out.splitlines()[1].startswith("::notice file=x.py,line=1,")
     assert report.gh_escape_property("a\r\nb") == "a%0D%0Ab"
+
+
+def test_finding_about_the_message_has_no_file_in_github_annotations(tmp_path):
+    claim = Finding("WC601", Severity.WARNING, MESSAGE_PATH, 2, 'report says "Added tests"', hint="Do the work")
+    code = Finding("WC305", Severity.INFO, "x.py", 1, "m")
+    res = make(tmp_path, [claim, code])
+    first, second, _ = report.render(res, "github").splitlines()
+    assert first == '::warning title=WC601 unbacked-claim::report says "Added tests"%0AFix: Do the work'
+    assert second.startswith("::notice file=x.py,line=1,title=")
+    # GitHub code scanning and GitLab refuse a result without a place.
+    assert all(r["locations"] for r in report.to_sarif_obj(res)["runs"][0]["results"])
+    assert all(e["location"]["path"] for e in json.loads(report.render(res, "gitlab")))
 
 
 def test_markdown_comment(tmp_path):

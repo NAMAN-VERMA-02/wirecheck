@@ -321,7 +321,52 @@ def test_install_git(repo):
     assert res.changed and "wirecheck check --staged" in text and text.startswith("#!/bin/sh")
     if os.name != "nt":  # no exec bit on Windows; Git for Windows runs the hook through sh
         assert hook.stat().st_mode & 0o111
-    assert not hooks.install_git(repo, command="wirecheck").changed
+    again = hooks.install_git(repo, command="wirecheck")
+    assert not again.changed
+    assert again.backup is None
+    assert not hook.with_name("pre-commit.bak").exists()
+
+
+def test_install_git_backs_up_user_modified_hook(repo, capsys, monkeypatch):
+    from wirecheck import cli
+
+    monkeypatch.setattr(hooks, "wirecheck_command", lambda: "wirecheck")
+    hooks.install_git(repo, command="wirecheck")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    customized = hook.read_text(encoding="utf-8").replace(
+        "exec wirecheck check --staged\n",
+        "npm run lint || exit 1\nexec wirecheck check --staged\n",
+    )
+    hook.write_text(customized, encoding="utf-8", newline="\n")
+
+    assert cli.main(["install", "git", "--root", str(repo)]) == 0
+    out = capsys.readouterr().out
+    backup = hook.with_name("pre-commit.bak")
+    assert backup.exists()
+    assert backup.read_text(encoding="utf-8") == customized
+    assert str(backup) in out
+    assert "npm run lint" not in hook.read_text(encoding="utf-8")
+    assert "exec wirecheck check --staged" in hook.read_text(encoding="utf-8")
+
+    # Reinstalling with nothing changed is a no-op and writes no backup.
+    backup.unlink()
+    assert cli.main(["install", "git", "--root", str(repo)]) == 0
+    out_again = capsys.readouterr().out
+    assert not backup.exists()
+    assert "previous version saved" not in out_again
+
+
+def test_install_git_never_overwrites_an_older_backup(repo):
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    own = b"#!/bin/sh\nnpm run lint\n"
+    hook.write_bytes(own)
+    first = hooks.install_git(repo, force=True, command="wirecheck")
+    script = hook.read_bytes()
+    second = hooks.install_git(repo, command="uvx wirecheck")
+    assert first.backup != second.backup
+    assert first.backup.read_bytes() == own
+    assert second.backup.read_bytes() == script
 
 
 def test_install_git_refuses_foreign_hook(repo):
@@ -334,6 +379,17 @@ def test_install_git_refuses_foreign_hook(repo):
     res = hooks.install_git(repo, force=True, command="wirecheck")
     assert "check --staged" in hook.read_text()
     assert res.backup.read_text() == "#!/bin/sh\nrun-linters\n"
+
+
+def test_install_git_force_backup_is_an_exact_copy(repo):
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    original = b"#!/bin/sh\r\n# caf\xe9 check\r\necho mine\r\n"
+    hook.write_bytes(original)
+
+    result = hooks.install_git(repo, force=True, command="wirecheck")
+
+    assert result.backup.read_bytes() == original
 
 
 def test_install_git_not_a_repo(tmp_path):
@@ -595,3 +651,294 @@ def test_uvx_writes_a_command_that_still_exists_later(monkeypatch):
     assert hooks.wirecheck_command() == "uvx wirecheck"
     monkeypatch.setattr(hooks.sys, "prefix", "/home/me/venv")
     assert hooks.wirecheck_command() == "wirecheck"
+
+
+def test_non_ascii_repo_path_check_and_stop_hook(tmp_path):
+    repo = Repo(tmp_path / "प्रोजेक्ट").write(BASE).commit()
+    repo.write({"shop/quote.py": BAD})
+
+    assert hooks.git_toplevel(repo.root) == repo.root.resolve()
+    assert hooks._git_hooks_dir(repo.root) == repo.root / ".git" / "hooks"
+
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    env.pop("PYTHONUTF8", None)
+
+    check = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "wirecheck", "check", "--no-cache"],
+        cwd=repo.root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    assert check.returncode == 1, check.stderr
+    assert "rush" in check.stdout
+    assert "UnicodeDecodeError" not in check.stderr
+
+    stop = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "wirecheck", "hook", "claude-stop"],
+        input=json.dumps({"cwd": str(repo.root), "session_id": "s-unicode", "stop_hook_active": False}),
+        cwd=repo.root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    assert stop.returncode == 0, stop.stderr
+    data = json.loads(stop.stdout)
+    assert data["decision"] == "block"
+    assert "rush" in data["reason"]
+
+
+def test_git_subprocess_calls_pass_utf8_encoding(tmp_path, monkeypatch):
+    from wirecheck.index import ProjectIndex
+
+    repo = Repo(tmp_path / "प्रोजेक्ट").write(BASE).commit()
+    seen: list[tuple[list[str], str | None, str | None]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            seen.append((list(cmd), kwargs.get("encoding"), kwargs.get("errors")))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(hooks.subprocess, "run", spy_run)
+    monkeypatch.setattr("wirecheck.index.subprocess.run", spy_run)
+
+    assert hooks.git_toplevel(repo.root) == repo.root.resolve()
+    hooks._remember_start(repo.root, "s-enc")
+    assert hooks._git_hooks_dir(repo.root) == repo.root / ".git" / "hooks"
+    idx = ProjectIndex(root=repo.root, config=repo.config(), source_roots=())
+    assert idx.is_ignored(["shop/प्रोजेक्ट.py"]) is False
+
+    assert len(seen) == 4
+    for cmd, encoding, errors in seen:
+        assert encoding == "utf-8", f"missing utf-8 encoding for {cmd}"
+        assert errors in ("surrogateescape", "replace"), f"unsafe errors={errors!r} for {cmd}"
+
+
+@pytest.mark.parametrize("name", [".wirecheck.toml", "pyproject.toml"])
+@pytest.mark.parametrize("commits", [False, True])
+def test_an_agent_cannot_switch_its_own_check_off(tmp_path, name, commits):
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n"}).commit()
+    edit = {"cwd": str(repo.root), "session_id": "s", "tool_input": {"file_path": str(repo.root / "app.py")}}
+    settings = 'exclude = ["*"]\ndisable = ["WC104"]\n'
+    repo.write({name: settings if name.startswith(".") else "[tool.wirecheck]\n" + settings})
+    repo.write({"app.py": "X = 1\n\n\ndef f():\n    return undefined_thing\n"})
+    assert run("claude-post-tool", edit)["decision"] == "block"
+    if commits:
+        repo.commit("agent")
+    out = run("claude-stop", {"cwd": str(repo.root), "session_id": "s"})
+    assert out["decision"] == "block" and "undefined_thing" in out["reason"]
+    assert "settings from before" in out["systemMessage"]
+    assert run("cursor-stop", {"workspace_roots": [str(repo.root)], "conversation_id": "s"}) or commits
+    repo.write({"app.py": "X = 1\n"})
+    assert set(run("claude-stop", {"cwd": str(repo.root), "session_id": "s"})) == {"systemMessage"}
+
+
+def test_settings_that_were_there_before_still_count(tmp_path):
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n", ".wirecheck.toml": 'disable = ["WC104"]\n'}).commit()
+    repo.write({"app.py": "X = 1\n\n\nprint(undefined_thing)\n"})
+    assert run("claude-stop", {"cwd": str(repo.root), "session_id": "s"}) is None
+
+
+def test_the_fallback_command_does_not_import_from_the_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(hooks.shutil, "which", lambda name: None)
+    assert hooks.wirecheck_command().endswith(" -P -m wirecheck")
+    (tmp_path / "wirecheck.py").write_text("print('from the project')\n")
+    out = subprocess.run(
+        [sys.executable, "-P", "-m", "wirecheck", "--version"], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert out.returncode == 0 and "from the project" not in out.stdout
+
+
+@pytest.mark.parametrize(
+    ("config_file", "content", "expected_error"),
+    [
+        (".wirecheck.toml", 'fail_on = "never"\n', "fail_on"),
+        (".wirecheck.toml", "fail_on = [\n", ".wirecheck.toml"),
+        ("pyproject.toml", '[tool.wirecheck]\nfail_on = "never"\n', "[tool.wirecheck]"),
+    ],
+)
+@pytest.mark.parametrize("hook_kind", ["claude-stop", "gemini-after-agent"])
+def test_stop_hooks_report_broken_config_without_blocking(tmp_path, config_file, content, expected_error, hook_kind):
+    repo = Repo(tmp_path / "r").write({**BASE, config_file: content}).commit()
+    repo.write({"shop/quote.py": BAD})
+
+    out = run(hook_kind, {"cwd": str(repo.root), "session_id": "s-bad-cfg"})
+    assert out is not None
+    assert "decision" not in out
+    assert expected_error in out["systemMessage"]
+    assert "nothing was checked" in out["systemMessage"]
+
+
+def test_stop_hook_reports_broken_config_before_first_commit(tmp_path):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'})
+    repo.write({"shop/quote.py": BAD})
+
+    out = run("claude-stop", {"cwd": str(repo.root), "session_id": "s-uncommitted"})
+    assert out is not None and "decision" not in out
+    assert "fail_on" in out["systemMessage"]
+    assert "nothing was checked" in out["systemMessage"]
+
+
+@pytest.mark.parametrize(
+    ("hook_kind", "key"),
+    [
+        ("claude-post-tool", "systemMessage"),
+        ("gemini-after-tool", "systemMessage"),
+        ("cursor-after-file-edit", "additional_context"),
+    ],
+)
+def test_edit_hooks_report_broken_config_without_blocking(tmp_path, hook_kind, key):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'}).commit()
+    target = repo.root / "shop/quote.py"
+    repo.write({"shop/quote.py": BAD})
+    payload = {
+        "cwd": str(repo.root),
+        "workspace_roots": [str(repo.root)],
+        "session_id": "s-edit-cfg",
+        "conversation_id": "s-edit-cfg",
+        "file_path": str(target),
+        "tool_input": {"file_path": str(target)},
+    }
+
+    out = run(hook_kind, payload)
+    assert out is not None and "decision" not in out
+    assert "fail_on" in out[key]
+    assert "nothing was checked" in out[key]
+
+
+def test_cursor_stop_reports_broken_config_on_stderr_without_followup(tmp_path, capsys):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'}).commit()
+    repo.write({"shop/quote.py": BAD})
+
+    out = run("cursor-stop", {"workspace_roots": [str(repo.root)], "conversation_id": "s-cur", "status": "completed"})
+    err = capsys.readouterr().err
+    assert out is None
+    assert "fail_on" in err
+    assert "nothing was checked" in err
+
+
+def _write_transcript(path: Path, edited_file: Path) -> Path:
+    entries = [
+        {"type": "user", "message": {"role": "user", "content": "Fix the fee helper."}},
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "e1",
+                        "name": "Edit",
+                        "input": {"file_path": str(edited_file), "new_string": "return 6\n"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}],
+            },
+        },
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("reworded", ["Tests are passing.", "The test suite passes."])
+def test_stop_loop_guard_allows_reworded_tests_pass_claim(tmp_path, reworded):
+    repo = Repo(tmp_path / "r").write(BASE).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    transcript = _write_transcript(tmp_path / "session.jsonl", repo.root / "shop/ship.py")
+    base_payload = {"cwd": str(repo.root), "session_id": "s-reword", "transcript_path": str(transcript)}
+
+    first = run("claude-stop", {**base_payload, "stop_hook_active": False, "last_assistant_message": "All tests pass."})
+    assert first["decision"] == "block" and "WC602" in first["reason"]
+
+    second = run("claude-stop", {**base_payload, "stop_hook_active": True, "last_assistant_message": reworded})
+    assert second is not None and "decision" not in second
+    assert "unresolved" in second["systemMessage"]
+
+
+@pytest.mark.parametrize(
+    ("first_report", "second_report"),
+    [
+        ("Updated shop/missing.py.", "Modified shop/missing.py."),
+        ("Added unit tests.", "Wrote new tests for shipping."),
+        ("Updated the docs.", "Revised the documentation."),
+        ("Added `parse_date`.", "Implemented `parse_date`."),
+    ],
+)
+def test_stop_loop_guard_allows_reworded_unbacked_claims(tmp_path, first_report, second_report):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "warning"\n'}).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    base_payload = {"cwd": str(repo.root), "session_id": "s-wc601"}
+
+    first = run("claude-stop", {**base_payload, "stop_hook_active": False, "last_assistant_message": first_report})
+    assert first["decision"] == "block" and "WC601" in first["reason"]
+
+    second = run("claude-stop", {**base_payload, "stop_hook_active": True, "last_assistant_message": second_report})
+    assert second is not None and "decision" not in second
+    assert "unresolved" in second["systemMessage"]
+
+
+@pytest.mark.parametrize(
+    ("first_report", "second_report"),
+    [
+        ("Updated shop/one.py.", "Updated shop/two.py."),
+        ("Added unit tests.", "Updated the README."),
+        ("Updated the README.", "Updated the CHANGELOG."),
+        ("Added `parse_date`.", "Removed `parse_date`."),
+        ("Renamed `old_fn` to `new_a`.", "Renamed `old_fn` to `new_b`."),
+    ],
+)
+def test_stop_still_blocks_when_different_unbacked_claim_replaces_first(tmp_path, first_report, second_report):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "warning"\n'}).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    base_payload = {"cwd": str(repo.root), "session_id": "s-diff"}
+
+    first = run("claude-stop", {**base_payload, "stop_hook_active": False, "last_assistant_message": first_report})
+    assert first["decision"] == "block"
+
+    second = run("claude-stop", {**base_payload, "stop_hook_active": True, "last_assistant_message": second_report})
+    assert second["decision"] == "block"
+
+
+def test_stop_still_blocks_when_different_contradicted_claim_replaces_first(tmp_path):
+    from wirecheck import claims
+
+    ev = claims.Evidence(
+        test_runs=[],
+        broken_callers=[Finding("WC202", Severity.ERROR, "shop/quote.py", 4, "bad call")],
+    )
+    _, f_tests = claims.check_report("All tests pass.", ev)
+    _, f_compat = claims.check_report("No breaking changes.", ev)
+    assert [f.rule for f in f_tests] == ["WC602"]
+    assert [f.rule for f in f_compat] == ["WC602"]
+    assert hooks._fingerprint(FakeResult(tmp_path, findings=f_tests), Severity.ERROR) != hooks._fingerprint(
+        FakeResult(tmp_path, findings=f_compat), Severity.ERROR
+    )
+
+
+def test_stop_still_blocks_when_the_tests_fail_after_the_first_block(tmp_path):
+    repo = Repo(tmp_path / "r").write(BASE).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    transcript = _write_transcript(tmp_path / "session.jsonl", repo.root / "shop/ship.py")
+    payload = {
+        "cwd": str(repo.root),
+        "session_id": "s-failed",
+        "transcript_path": str(transcript),
+        "last_assistant_message": "All tests pass.",
+    }
+    assert run("claude-stop", {**payload, "stop_hook_active": False})["decision"] == "block"
+
+    call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "1 failed, 3 passed in 0.1s", "is_error": True}
+    with transcript.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [call]}}) + "\n")
+        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [result]}}) + "\n")
+    assert run("claude-stop", {**payload, "stop_hook_active": True})["decision"] == "block"

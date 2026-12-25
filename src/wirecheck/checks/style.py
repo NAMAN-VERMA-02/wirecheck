@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
-from ..conventions import OTHER, naming_style
+from ..conventions import OTHER, naming_style, test_name_candidates
 from ..model import Finding, Module, Severity, Symbol
 from . import CheckContext, finding
 
@@ -115,6 +115,12 @@ def import_style_drift(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+def _tests_import(ctx: CheckContext, m: Module) -> bool:
+    """Some test file imports the module, whatever the file is called; fixtures alone are not a test."""
+    importers = (ctx.index.modules[name] for name in ctx.index.importers_of(m.name))
+    return any(t.is_test and PurePosixPath(t.path).name != "conftest.py" for t in importers)
+
+
 def missing_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC505: a new module without its paired test where the project pairs them."""
     conv = ctx.trusted("tests.per_module")
@@ -127,7 +133,7 @@ def missing_tests(ctx: CheckContext) -> Iterator[Finding]:
         stem = PurePosixPath(m.path).stem
         if stem.startswith("_") or not any(not s.is_private for s in m.top_level()):
             continue
-        if {f"test_{stem}.py", f"{stem}_test.py"} & test_names:
+        if test_name_candidates(m.path) & test_names or _tests_import(ctx, m):
             continue
         yield finding(
             "WC505",
