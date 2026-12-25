@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import os
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -296,7 +298,35 @@ def _apply(cfg: Config, data: dict) -> None:
         cfg.known_packages = {str(p) for p in data["known_packages"]}
 
 
-def load_config(root: Path, *, staged: bool = False) -> Config:
+def cache_dir(root: Path) -> Path:
+    """Where the caches of this project live: outside it, so that a pull request cannot bring its own."""
+    base = Path(
+        os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    )
+    if not base.is_absolute():  # no home folder: this path cannot be created, so there is no cache
+        base = Path(os.devnull).absolute()
+    return base / "wirecheck" / hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:20]
+
+
+def config_before(root: Path, base: str | None) -> tuple[Config, bool]:
+    """The settings from before the change, and whether the change has other ones.
+
+    Used where the author of the change must not be able to switch the check off with it.
+    """
+    from .gitdiff import resolve_base
+
+    rev = resolve_base(root, base)
+    if rev is None:  # nothing is committed yet
+        return load_config(root), False
+    cfg = load_config(root, rev=rev)
+    try:
+        return cfg, load_config(root) != cfg
+    except SystemExit:  # the new settings are not even valid
+        return cfg, True
+
+
+def load_config(root: Path, *, staged: bool = False, rev: str | None = None) -> Config:
+    """The settings in the working tree, in the index (`staged`) or in the commit `rev`."""
     cfg = Config(root=root)
     dedicated = root / ".wirecheck.toml"
     pyproject = root / "pyproject.toml"
@@ -306,12 +336,20 @@ def load_config(root: Path, *, staged: bool = False) -> Config:
 
         tree = StagedTree.load(root, dedicated.name, pyproject.name)
         texts = tree.read([dedicated.name, pyproject.name])
+    elif rev is not None:
+        from .gitdiff import decode_text, read_blobs
+
+        blobs = {
+            name: read_blobs(root, [f"{rev}:{name}"])[f"{rev}:{name}"] for name in (dedicated.name, pyproject.name)
+        }
+        texts = {name: decode_text(raw) for name, raw in blobs.items() if raw is not None}
+    from_git = staged or rev is not None
 
     def exists(path: Path) -> bool:
-        return path.name in texts if staged else path.is_file()
+        return path.name in texts if from_git else path.is_file()
 
     def read(path: Path) -> str:
-        return texts[path.name] if staged else path.read_text(encoding="utf-8-sig")
+        return texts[path.name] if from_git else path.read_text(encoding="utf-8-sig")
 
     if exists(dedicated):
         try:

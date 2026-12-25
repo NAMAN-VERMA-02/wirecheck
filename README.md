@@ -337,6 +337,10 @@ known_packages = ["mycompany_lib"]      # import names to always accept, for WC1
 not replace them, so the usual folders such as `.venv` and `tests` stay
 covered when you add your own.
 
+The agent hooks and the GitHub Action use the settings from **before** the change, so a change cannot switch its own
+check off. They say so when the settings differ. New settings count there once they are committed or merged. A plain
+`wirecheck check` uses them at once; `--settings-from-base` gives it the strict behaviour too.
+
 Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`).
 
 </details>
@@ -345,6 +349,8 @@ Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`).
 
 * Python only for now. TypeScript is next: [the design](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/TYPESCRIPT.md).
 * It does not decide whether the logic is right. Tests do that.
+* It is no wall against an agent that wants to cheat. An agent with a shell can also edit its own hook settings. The
+  hooks are there for honest mistakes, the check on the pull request is harder to get around.
 * It does not replace a type checker. Types are followed only in simple cases.
 * The hooks notice an agent's commits only when it edited a file with its edit tool first. After a pull, merge or
   rebase they check only what is not committed yet, so that other people's work never blocks the agent.

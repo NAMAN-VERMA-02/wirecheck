@@ -28,6 +28,15 @@
   change pass there (#190).
 - Printing a name such as `नाम` to a pipe or a file no longer ends in an error (#168).
 
+**Safer against the change it checks**
+- The GitHub Action no longer runs a `pip` module that lies in the checked project.
+- New hooks that call `python -m wirecheck` use `-P`, so they do not import from the project. A hook you already have
+  keeps its command: if it holds `-m wirecheck`, put `-P` before the `-m`.
+- The caches moved out of the project into your user cache folder, so a pull request cannot bring a cache that hides
+  findings. `.wirecheck/cache.json` and `.wirecheck/history.json` can be deleted.
+- The agent hooks and the Action use wirecheck's settings from before the change. `check --settings-from-base` does the
+  same by hand.
+
 **Other**
 - `check --format junit` writes a JUnit report (#158). It stays valid XML when a finding contains control characters.
 - `wirecheck install git` keeps an exact copy of a hook that it replaces (#189), also when you changed our own hook,

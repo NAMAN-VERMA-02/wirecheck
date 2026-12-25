@@ -6,6 +6,7 @@ from textwrap import dedent
 import pytest
 
 from helpers_repo import Repo, findings_for
+from wirecheck.index import _cache_path
 
 BASE = {
     "app/__init__.py": "",
@@ -430,7 +431,7 @@ def test_wc403_reparses_stale_module_skip_cache(repo):
         }
     )
     repo.check(use_cache=True)
-    cache = repo.root / ".wirecheck" / "cache.json"
+    cache = _cache_path(repo.root)
     saved = json.loads(cache.read_text(encoding="utf-8"))
     saved["schema"] = 11  # old parser facts did not include module-level skip calls
     for module in saved["files"].values():

@@ -68,6 +68,8 @@ runs:
 
     - name: Install wirecheck
       shell: bash
+      # `python -m` looks in the current folder first, and the checkout may hold a `pip` of its own.
+      working-directory: ${{ runner.temp }}
       run: python -m pip install --disable-pip-version-check --quiet "${GITHUB_ACTION_PATH}"
 
     - name: Run wirecheck
@@ -88,8 +90,8 @@ runs:
           echo "::error title=wirecheck::base revision $WC_BASE is not in the checkout; use actions/checkout with fetch-depth: 0"
           exit 2
         fi
-        BASE_ARGS=()
-        if [ -n "$WC_BASE" ]; then BASE_ARGS=(--base "$WC_BASE"); fi
+        BASE_ARGS=(--settings-from-base)
+        if [ -n "$WC_BASE" ]; then BASE_ARGS+=(--base "$WC_BASE"); fi
         SARIF="${RUNNER_TEMP:-.}/wirecheck.sarif"
 
         wirecheck check "${BASE_ARGS[@]}" --format sarif --output "$SARIF" --fail-on never --no-color
