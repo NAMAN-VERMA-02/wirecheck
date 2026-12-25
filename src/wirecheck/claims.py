@@ -241,6 +241,8 @@ def _content_text(content) -> str:
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
     """Read the last task in one pass. Incomplete logs cannot prove that no tests ran."""
+    from .trust import _written
+
     report = ""
     changes: list[tuple[int, str, dict]] = []
     calls: dict[str, tuple[int, str, bool, bool]] = {}
@@ -304,7 +306,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                         changes.append((i, tid, inp))
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
-                        if _SHELL_EDIT.search(command):
+                        if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
                         if cmd := _test_command(command):
                             calls[tid] = (i, *cmd)
