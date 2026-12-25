@@ -445,7 +445,8 @@ class ProjectIndex:
                 ["git", "-C", str(self.root), "check-ignore", "--no-index", "--stdin"],
                 input="\n".join(rel_paths),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="surrogateescape",
                 timeout=20,
             )
         except (OSError, subprocess.TimeoutExpired):
