@@ -240,6 +240,45 @@ def test_docstring_edits_back_a_docstring_claim():
     assert bad("Update `Exa.search` docstrings to reflect the new default.", ev(src)) == []
 
 
+def test_docstring_markers_back_a_docstring_claim():
+    claim = "Update `Exa.search` docstrings to reflect the new default."
+    for path, line in (
+        ("a.py", '        """Search by default."""'),
+        ("a.js", "  /** Search by default. */"),
+        ("a.rs", "/// Search by default."),
+    ):
+        verdicts, findings = C.check_report(claim, ev(C.FileDiff(path, added=[line])))
+        assert [v.status for v in verdicts] == ["backed"]
+        assert findings == []
+
+
+def test_comments_and_plain_words_do_not_back_a_docstring_claim():
+    claim = "Update `Exa.search` docstrings to reflect the new default."
+    comment = ev(C.FileDiff("a.py", added=["        # search by default"]))
+    verdicts, findings = C.check_report(claim, comment)
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+    plain = ev(C.FileDiff("a.go", added=["search by default everywhere"]))
+    assert bad(claim, plain) == ["WC601"]
+
+
+def test_lines_inside_a_longer_doc_comment_are_unknown():
+    claim = "Update `Exa.search` docstrings to reflect the new default."
+    for path, line in (
+        ("a.py", "        Search the index by default."),
+        ("a.js", "   * Search the index by default."),
+        ("A.java", " * Returns the user name."),
+        ("a.rb", "  # Search the index by default."),
+    ):
+        verdicts, findings = C.check_report(claim, ev(C.FileDiff(path, added=[line])))
+        assert [v.status for v in verdicts] == ["unknown"] and findings == []
+
+
+def test_code_alone_does_not_back_a_docstring_claim():
+    for path in ("a.py", "a.js"):
+        assert bad("Added docstrings to `load`.", ev(C.FileDiff(path, added=["    total = price * 2"]))) == ["WC601"]
+
+
 def test_truncated_patches_never_flag():
     assert bad("Added unit tests.", ev(SRC, truncated=True)) == []
 

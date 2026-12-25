@@ -380,6 +380,129 @@ def _hatch_env_dependencies(envs: object) -> set[str]:
     return names
 
 
+def _is_conda_manifest(path: str) -> bool:
+    name = PurePosixPath(path).name
+    return name.endswith((".yml", ".yaml")) and name.startswith(("environment", "conda"))
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Drop an unquoted `# ...` comment from a single YAML line."""
+    quote = ""
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].strip()
+    return line.strip()
+
+
+def _conda_spec(item: str) -> str | None:
+    """Turn one conda or pip dependency entry into a requirement string."""
+    entry = item.strip()
+    if len(entry) >= 2 and entry[0] == entry[-1] and entry[0] in ("'", '"'):
+        entry = entry[1:-1].strip()
+    # Conda may qualify a package with its channel, as in
+    # ``conda-forge::polars=1.0``; only the package name matters.
+    entry = entry.split("::", 1)[-1].strip()
+    if not entry or ":" in entry:
+        return None
+    return entry.split("=", 1)[0]
+
+
+def _flow_items(text: str) -> list[str]:
+    """Split a YAML flow sequence body (without outer brackets) on unquoted commas."""
+    items: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    for ch in text:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        items.append("".join(buf).strip())
+    return [item for item in items if item]
+
+
+def _conda_dependencies(text: str) -> set[str]:
+    """Read package names from a conda environment YAML file without a YAML parser."""
+    specs: list[str] = []
+    in_deps = False
+    flow_depth = 0
+    flow_buf: list[str] = []
+
+    def consume_flow(chunk: str) -> None:
+        nonlocal flow_depth
+        quote = ""
+        for i, ch in enumerate(chunk):
+            if quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == "[":
+                flow_depth += 1
+            elif ch == "]":
+                flow_depth -= 1
+                if flow_depth == 0:
+                    flow_buf.append(chunk[:i])
+                    for item in _flow_items(" ".join(flow_buf)):
+                        spec = _conda_spec(item)
+                        if spec:
+                            specs.append(spec)
+                    flow_buf.clear()
+                    return
+        flow_buf.append(chunk)
+
+    for raw in text.splitlines():
+        stripped = _strip_yaml_comment(raw)
+        if not stripped:
+            continue
+        if flow_depth > 0:
+            consume_flow(stripped)
+            continue
+        if not raw[:1].isspace() and not stripped.startswith("-"):  # list items need no indentation
+            if stripped.startswith("dependencies:"):
+                rest = stripped[len("dependencies:") :].strip()
+                if rest.startswith("["):
+                    in_deps = False
+                    flow_depth = 1
+                    consume_flow(rest[1:])
+                else:
+                    in_deps = not rest
+            else:
+                in_deps = False
+            continue
+        if not in_deps:
+            continue
+        item = (
+            stripped[1:].strip()
+            if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace())
+            else stripped
+        )
+        if item.startswith("pip:"):
+            rest = item[len("pip:") :].strip()
+            if rest.startswith("["):
+                flow_depth = 1
+                consume_flow(rest[1:])
+            continue
+        spec = _conda_spec(item)
+        if spec:
+            specs.append(spec)
+    return _names_from_requirements(specs)
+
+
 _MANIFEST_PATTERNS = (
     "pyproject.toml",
     "hatch.toml",
@@ -388,8 +511,10 @@ _MANIFEST_PATTERNS = (
     "Pipfile",
     "tox.ini",
     "noxfile.py",
-    "environment.yml",
-    "environment.yaml",
+    "environment*.yml",
+    "environment*.yaml",
+    "conda*.yml",
+    "conda*.yaml",
     "*requirements*.txt",
     "*requirements*.in",
     "requirements*.lock",
@@ -551,25 +676,9 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
                 names |= {normalise(k) for k in data.get(key, {})}
         except (tomllib.TOMLDecodeError, OSError):
             pass
-    for env in ("environment.yml", "environment.yaml"):
-        if env in files:
-            in_channels = False
-            specs = []
-            for raw in files[env].splitlines():
-                stripped = raw.split(" #")[0].strip()
-                if stripped == "channels:":
-                    in_channels = True
-                    continue
-                if stripped and not raw[:1].isspace() and stripped.endswith(":"):
-                    in_channels = False
-                if in_channels or not stripped:
-                    continue
-                # Conda may qualify a package with its channel, as in
-                # ``conda-forge::polars=1.0``; only the package name matters.
-                line = stripped.lstrip("-").strip().split("::", 1)[-1].strip()
-                if ":" not in line:
-                    specs.append(line.split("=")[0])
-            names |= _names_from_requirements(specs)
+    for path, text in files.items():
+        if _is_conda_manifest(path):
+            names |= _conda_dependencies(text)
     # Home Assistant integrations declare libraries in custom_components/*/manifest.json.
     for path, text in files.items():
         if not path.endswith("manifest.json"):

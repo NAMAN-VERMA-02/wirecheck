@@ -190,7 +190,15 @@ def manifest_dirs(files: list[str], names: set[str] = _DEP_MANIFEST_NAMES) -> li
     found: set[str] = set()
     for f in files:
         base = f.rsplit("/", 1)[-1]
-        if base in names or (base.startswith("requirements") and base.endswith((".txt", ".in", ".lock"))):
+        if (
+            base in names
+            or (base.startswith("requirements") and base.endswith((".txt", ".in", ".lock")))
+            or (
+                names is _DEP_MANIFEST_NAMES
+                and base.startswith(("environment", "conda"))
+                and base.endswith((".yml", ".yaml"))
+            )
+        ):
             found.add(_parent(f))
     return sorted(found, key=lambda d: (d.count("/"), d))[:_MAX_MANIFEST_DIRS]
 
