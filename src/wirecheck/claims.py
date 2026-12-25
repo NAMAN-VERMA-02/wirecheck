@@ -606,7 +606,11 @@ _TEST_PATH = re.compile(
 )
 _TEST_DEF = re.compile(
     r"^\s*(async\s+)?def\s+test\w*|^\s*class\s+Test\w*|\b(it|test|describe)(\.each)?\s*\(\s*['\"`]|"
-    r"#\[(tokio::)?test\]|^\s*func\s+Test\w+|@(Test|ParameterizedTest)\b|^\s*fn\s+test_\w+"
+    r"#\[(tokio::)?test\]|^\s*func\s+Test\w+|@(Test|ParameterizedTest)\b|^\s*fn\s+test_\w+|"
+    r"^\s*(?:it|test)\s+['\"].*['\"]\s+do\b|^\s*@test\s+['\"].*['\"]\s*\{|"
+    r"^\s*(?:func|public\s+function)\s+test\w+\s*\(|^\s*\[(?:Fact|Test)\]|"
+    r"^\s*TEST(?:_F)?\s*\(\s*\w+\s*,\s*\w+\s*\)|"
+    r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
 # Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
