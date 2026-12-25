@@ -647,7 +647,7 @@ def test_wc403_silent_for_added_assertions_and_renames(repo):
     assert not findings_for(repo.check(), "WC403")
 
 
-@pytest.mark.parametrize("new_name", ["_test_negative", "check_negative", "testing_negative"])
+@pytest.mark.parametrize("new_name", ["_test_negative", "check_negative"])
 def test_wc403_function_renamed_to_non_test_name_is_reported(repo, new_name):
     text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", f"def {new_name}")
     repo.write({"tests/test_pay.py": text})
@@ -656,8 +656,9 @@ def test_wc403_function_renamed_to_non_test_name_is_reported(repo, new_name):
     assert f.severity.value == "error"
 
 
-def test_wc403_function_renamed_to_another_test_name_stays_silent(repo):
-    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", "def test_below_zero")
+@pytest.mark.parametrize("new_name", ["test_below_zero", "testing_negative", "testNegative"])  # pytest runs all three
+def test_wc403_function_renamed_to_another_test_name_stays_silent(repo, new_name):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", f"def {new_name}")
     repo.write({"tests/test_pay.py": text})
     assert not findings_for(repo.check(), "WC403")
 
@@ -675,7 +676,34 @@ def test_wc403_file_renamed_to_non_test_name_is_reported(repo, new_path, staged)
     assert f.severity.value == "error"
 
 
-@pytest.mark.parametrize("new_path", ["tests/test_billing.py", "tests/billing_test.py"])
+def test_wc403_test_turned_into_a_helper_of_other_tests_stays_silent(repo):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", "def check_negative")
+    repo.write({"tests/test_pay.py": text + "\n\ndef test_all():\n    assert check_negative() is None\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_fixture_with_a_test_name_may_be_renamed(repo):
+    text = "import pytest\n\n\n@pytest.fixture\ndef test_client():\n    return object()\n"
+    repo.write({"tests/test_client.py": text}).commit()
+    repo.write({"tests/test_client.py": text.replace("test_client", "client")})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_project_with_its_own_test_names_stays_silent(repo):
+    repo.write({"pytest.ini": "[pytest]\npython_files = check_*.py\npython_functions = check_*\n"}).commit()
+    repo.git("mv", "tests/test_pay.py", "tests/check_pay.py")
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_tests_moved_to_a_base_that_a_test_file_imports_stay_silent(repo):
+    text = (repo.root / "tests/test_pay.py").read_text(encoding="utf-8")
+    repo.delete("tests/test_pay.py").write(
+        {"tests/pay_base.py": text, "tests/test_card.py": "from tests.pay_base import *  # noqa: F403\n"}
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("new_path", ["tests/test_billing.py", "tests/billing_test.py", "tests/tests.py"])
 def test_wc403_file_renamed_to_another_test_name_stays_silent(repo, new_path):
     repo.git("mv", "tests/test_pay.py", new_path)
     assert not findings_for(repo.check(), "WC403")
