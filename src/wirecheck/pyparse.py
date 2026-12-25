@@ -297,6 +297,7 @@ class _Collector(ast.NodeVisitor):
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
                 stub=pyfacts.stub_kind(node),
+                property_value=pyfacts.property_value(node) if self.class_stack else "",
             )
             if self.mod.is_test and node.name.startswith("test"):
                 sym = self.mod.symbols[qual]
