@@ -854,3 +854,23 @@ def test_stop_still_blocks_when_different_contradicted_claim_replaces_first(tmp_
     assert hooks._fingerprint(FakeResult(tmp_path, findings=f_tests), Severity.ERROR) != hooks._fingerprint(
         FakeResult(tmp_path, findings=f_compat), Severity.ERROR
     )
+
+
+def test_stop_still_blocks_when_the_tests_fail_after_the_first_block(tmp_path):
+    repo = Repo(tmp_path / "r").write(BASE).commit()
+    repo.write({"shop/ship.py": "def fee(*, express=False):\n    return 6\n"})
+    transcript = _write_transcript(tmp_path / "session.jsonl", repo.root / "shop/ship.py")
+    payload = {
+        "cwd": str(repo.root),
+        "session_id": "s-failed",
+        "transcript_path": str(transcript),
+        "last_assistant_message": "All tests pass.",
+    }
+    assert run("claude-stop", {**payload, "stop_hook_active": False})["decision"] == "block"
+
+    call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "1 failed, 3 passed in 0.1s", "is_error": True}
+    with transcript.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [call]}}) + "\n")
+        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [result]}}) + "\n")
+    assert run("claude-stop", {**payload, "stop_hook_active": True})["decision"] == "block"

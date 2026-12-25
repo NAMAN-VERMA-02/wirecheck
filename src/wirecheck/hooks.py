@@ -97,9 +97,10 @@ _CLAIM_RULES = frozenset({"WC601", "WC602"})
 
 def _finding_key(f: Any) -> str:
     # Claim findings quote the report sentence in `message`, so rewording the same false claim
-    # must still hash to the same fingerprint for the Stop hook's loop guard.
+    # must still hash to the same fingerprint for the Stop hook's loop guard. The evidence after the quote
+    # counts: "no test ran" and then "the tests failed" are two problems, even for the same claim.
     if f.rule in _CLAIM_RULES and f.symbol:
-        return f"{f.rule}|{f.path}|{f.symbol}"
+        return f"{f.rule}|{f.path}|{f.symbol}|{f.message.rpartition('), but ')[2]}"
     return f"{f.rule}|{f.path}|{f.symbol}|{f.message}"
 
 
