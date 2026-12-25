@@ -353,12 +353,12 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat
+    kind: str  # tests | docs | file | symbol | version | tests_pass | compat
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
-    target: str = ""  # file path, symbol name, or doc kind
-    target2: str = ""  # rename: new name
+    target: str = ""  # file path, symbol name, version number, or doc kind
+    target2: str = ""  # rename: new name; version: package name
     count: int | None = None
 
 
@@ -432,6 +432,50 @@ _COMPAT = re.compile(
     re.IGNORECASE,
 )
 _NEW_CODE = re.compile(r"\b[Aa] new\s+(?:[\w-]+\s+){0,2}?`([^`\n]{1,80})`")
+_VER_NUM = r"v?(\d+\.\d+(?:\.\d+)?(?:[.-][A-Za-z0-9]+)*)"
+_VER_VERB = r"(bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|set(?:s|ting)?)"
+_VERSION_CLAIM = re.compile(
+    rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?{_VER_VERB}\s+"
+    r"(?:the\s+)?(?:(?:package|project|app|cli|release)\s+)?version\s+"
+    rf"(?:from\s+`?v?\d+\.\d+(?:\.\d+)?(?:[.-][A-Za-z0-9]+)*`?\s+)?"
+    rf"to\s+`?{_VER_NUM}`?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_PKG_VERSION_CLAIM = re.compile(
+    rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?{_VER_VERB}\s+"
+    r"(?:the\s+)?(dependency|package)?\s*`?([@A-Za-z][A-Za-z0-9_./-]*)`?"
+    r"(?:\s+(dependency|package|version))?\s+"
+    rf"(?:from\s+`?v?\d+\.\d+(?:\.\d+)?(?:[.-][A-Za-z0-9]+)*`?\s+)?"
+    rf"to\s+`?{_VER_NUM}`?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_NOT_PKG_TARGETS = {
+    "the",
+    "a",
+    "an",
+    "it",
+    "this",
+    "that",
+    "version",
+    "timeout",
+    "limit",
+    "threshold",
+    "score",
+    "delay",
+    "interval",
+    "ratio",
+    "rate",
+    "size",
+    "width",
+    "height",
+    "weight",
+    "coverage",
+    "default",
+    "minimum",
+    "maximum",
+    "min",
+    "max",
+}
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+(?=[A-Z`*])")
 
 
@@ -519,6 +563,20 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             continue
         if _TESTS_PASS.search(st):
             add(Claim("tests_pass", no, st))
+        if vm := _VERSION_CLAIM.match(st):
+            add(Claim("version", no, st, verb="change", target=vm.group(2)))
+        elif pm := _PKG_VERSION_CLAIM.match(st):
+            verb_word, pre_kw, pkg, post_kw, ver = pm.groups()
+            is_file_path = bool(_PATH.fullmatch(pkg)) and pkg.lower() not in _NOT_PATHS
+            if is_file_path:
+                if post_kw and post_kw.lower() == "version":
+                    add(Claim("version", no, st, verb="change", target=ver))
+            else:
+                is_bump = verb_word.lower().startswith("bump")
+                has_kw = bool(pre_kw or post_kw)
+                has_patch = ver.count(".") >= 2
+                if pkg.lower() not in _NOT_PKG_TARGETS and (is_bump or has_kw or has_patch):
+                    add(Claim("version", no, st, verb="change", target=ver, target2=pkg))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:
             digits = next((g for g in m.groups() if g and g.isdigit()), None)
@@ -642,6 +700,14 @@ def _word_in(name: str, text: str) -> bool:
     return re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text) is not None
 
 
+def _version_in(ver: str, text: str) -> bool:
+    return re.search(rf"(?<![0-9.]){re.escape(ver)}(?![0-9]|\.[0-9])", text) is not None
+
+
+def _pkg_in_line(pkg: str, line: str) -> bool:
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(pkg)}(?![A-Za-z0-9_-])", line, re.IGNORECASE) is not None
+
+
 def _closest(name: str, text: str) -> str | None:
     """The identifier in `text` most like `name`, when one is close (a misnamed report)."""
     words = set(re.findall(r"[A-Za-z_$][\w$]{2,}", text))
@@ -745,6 +811,18 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         msg = f"`{claim.target}` appears in no {side} line of the change"
         near = _closest(claim.target, hay)
         return Verdict(claim, "unbacked", msg + (f"; the closest {side} name is `{near}`" if near else ""))
+    if claim.kind == "version":
+        pkg, ver = claim.target2, claim.target
+        for file in files:
+            for line in file.added:
+                if _version_in(ver, line) and (not pkg or _pkg_in_line(pkg, line)):
+                    desc = f"`{pkg}` and `{ver}` appear" if pkg else f"`{ver}` appears"
+                    return Verdict(claim, "backed", f"{desc} in an added line of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        if pkg:
+            return Verdict(claim, "unbacked", f"no added line mentions both `{pkg}` and `{ver}`")
+        return Verdict(claim, "unbacked", f"`{ver}` appears in no added line of the change")
     if claim.kind == "tests_pass":
         if ev.test_runs is None:
             return Verdict(claim, "unknown", "no transcript or incomplete test history")
@@ -778,6 +856,7 @@ _LABEL = {
     "docs": "documentation was updated",
     "file": "a file was changed",
     "symbol": "a symbol was changed",
+    "version": "a version was updated",
     "tests_pass": "tests pass",
     "compat": "nothing breaks",
 }
@@ -801,6 +880,8 @@ def _claim_subject(claim: Claim) -> str:
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
         return f"symbol:{claim.verb}:{claim.target}"
+    if claim.kind == "version":
+        return f"version:{claim.target2.lower()}:{claim.target}" if claim.target2 else f"version:{claim.target}"
     return claim.kind
 
 

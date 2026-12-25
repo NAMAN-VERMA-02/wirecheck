@@ -141,6 +141,59 @@ def test_a_dotted_symbol_name_is_still_a_symbol():
     assert kinds("Added `cart.total`") == [("symbol", "add", "total")]
 
 
+@pytest.mark.parametrize(
+    "message, ver, pkg",
+    [
+        ("Bumped the version to 1.2.0", "1.2.0", ""),
+        ("Bumped the version to 1.2.0.", "1.2.0", ""),
+        ("Updated version from 1.1.0 to 1.2.0", "1.2.0", ""),
+        ("Set the version to `v2.0.0`", "2.0.0", ""),
+        ("Bumped requests to 2.32", "2.32", "requests"),
+        ("Bumped `requests` to `2.32`.", "2.32", "requests"),
+        ("Updated `pytest` version to 9.2.0", "9.2.0", "pytest"),
+        ("Set dependency httpx to 0.28", "0.28", "httpx"),
+    ],
+)
+def test_version_and_package_bump_claims_are_extracted(message, ver, pkg):
+    claims = C.extract_claims(message)
+    assert [(c.kind, c.target, c.target2) for c in claims] == [("version", ver, pkg)]
+
+
+def test_file_qualified_version_bump_does_not_treat_filename_as_package():
+    claims = [c for c in C.extract_claims("Updated pyproject.toml version to 1.2.0.") if c.kind == "version"]
+    assert [(c.target, c.target2) for c in claims] == [("1.2.0", "")]
+
+
+def test_numeric_setting_changes_are_not_version_claims():
+    assert kinds("Set timeout to 1.5") == []
+    assert kinds("Updated threshold to 0.8") == []
+    assert kinds("Will bump the version to 1.2.0 later") == []
+
+
+def test_version_claim_requires_exact_version_and_package_name_on_same_line():
+    exact = C.FileDiff("pyproject.toml", added=['version = "1.2.0"'])
+    similar_prefix = C.FileDiff("pyproject.toml", added=['version = "11.2.0"'])
+    similar_suffix = C.FileDiff("pyproject.toml", added=['version = "1.2.0.1"'])
+    removed = C.FileDiff("pyproject.toml", removed=['version = "1.2.0"'])
+
+    assert bad("Bumped the version to 1.2.0.", ev(exact)) == []
+    assert bad("Bumped the version to 1.2.0", ev(similar_prefix)) == ["WC601"]
+    assert bad("Bumped the version to 1.2.0", ev(similar_suffix)) == ["WC601"]
+    assert bad("Bumped the version to 1.2.0", ev(removed)) == ["WC601"]
+
+    req_good = C.FileDiff("pyproject.toml", added=['    "requests>=2.32",'])
+    req_other_pkg = C.FileDiff("pyproject.toml", added=['    "httpx>=2.32",'])
+    req_split_lines = C.FileDiff("pyproject.toml", added=["requests", "version = 2.32"])
+    req_bad_ver = C.FileDiff("pyproject.toml", added=['    "requests>=12.32",'])
+    req_bad_patch = C.FileDiff("pyproject.toml", added=['    "requests>=2.32.1",'])
+
+    assert bad("Bumped requests to 2.32", ev(req_good)) == []
+    assert bad("Bumped requests to 2.32", ev(req_other_pkg)) == ["WC601"]
+    assert bad("Bumped requests to 2.32", ev(req_split_lines)) == ["WC601"]
+    assert bad("Bumped requests to 2.32", ev(req_bad_ver)) == ["WC601"]
+    assert bad("Bumped requests to 2.32", ev(req_bad_patch)) == ["WC601"]
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
