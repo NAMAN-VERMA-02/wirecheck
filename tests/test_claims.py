@@ -386,6 +386,27 @@ def test_js_totals_decide_over_an_error_in_the_output(tmp_path):
     assert _test_result(tmp_path, "npx vitest run", "      Tests  1 failed | 136 passed (137)") == "contradicted"
 
 
+def test_earlier_failed_summary_in_same_command_is_not_hidden(tmp_path):
+    pytest_fail_then_pass = "===== 2 failed, 3 passed in 1.00s =====\n===== 4 passed in 1.00s =====\n"
+    pytest_error_then_pass = "===== 1 error in 0.40s =====\n===== 4 passed in 1.00s =====\n"
+    pytest_both_pass = "===== 3 passed in 1.00s =====\n===== 4 passed in 1.00s =====\n"
+    assert (
+        _test_result(tmp_path, "pytest tests/unit; pytest tests/integration", pytest_fail_then_pass) == "contradicted"
+    )
+    assert (
+        _test_result(tmp_path, "pytest tests/unit; pytest tests/integration", pytest_error_then_pass) == "contradicted"
+    )
+    assert _test_result(tmp_path, "pytest tests/unit; pytest tests/integration", pytest_both_pass) == "backed"
+
+    jest_fail_then_pass = "Tests:       2 failed, 3 passed, 5 total\nTests:       4 passed, 4 total\n"
+    assert _test_result(tmp_path, "npx jest pkg-a; npx jest pkg-b", jest_fail_then_pass) == "contradicted"
+
+    vitest_fail_then_pass = "      Tests  1 failed | 9 passed (10)\n      Tests  5 passed (5)\n"
+    vitest_both_pass = "      Tests  10 passed (10)\n      Tests  5 passed (5)\n"
+    assert _test_result(tmp_path, "npx vitest run a; npx vitest run b", vitest_fail_then_pass) == "contradicted"
+    assert _test_result(tmp_path, "npx vitest run a; npx vitest run b", vitest_both_pass) == "backed"
+
+
 @pytest.mark.parametrize(
     "command", ["jest", "npx mocha", "vendor/bin/phpunit tests", "tox", "npm run build && npx jest"]
 )

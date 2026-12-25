@@ -211,11 +211,11 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
 def _test_outcome(text: str, is_error: bool, known: bool) -> bool | None:
     """Whether a run passed; None when its output does not settle it."""
     if summaries := _PYTEST_SUMMARY.findall(text):
-        if re.search(r"\b[1-9]\d* (?:failed|errors?)\b", summaries[-1]):
+        if any(re.search(r"\b[1-9]\d* (?:failed|errors?)\b", s) for s in summaries):
             return False
-        return True if re.search(r"\b[1-9]\d* passed\b", summaries[-1]) else None
+        return True if any(re.search(r"\b[1-9]\d* passed\b", s) for s in summaries) else None
     if totals := _JS_TOTALS.findall(text):  # Jest and Vitest: their own count decides, not an "ERROR" in a log line
-        return not re.search(r"\b[1-9]\d* failed\b", totals[-1])
+        return not any(re.search(r"\b[1-9]\d* failed\b", t) for t in totals)
     if not known:  # its failure may have nothing to do with tests
         return None
     if _TEST_FAILED.search(text):
