@@ -584,7 +584,10 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 continue
             if re.search(r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[:pos], re.IGNORECASE):
                 continue  # "Added support for pyproject.toml" is about a file format, not a file in the diff
-            if verb == "remove" and re.match(r"`?(?:'s\b|\s+(?!and\b|or\b|file\b|module\b)\w)", obj[pm.end() :]):
+            if verb == "remove" and re.match(
+                r"`?(?:'s\b|\s+(?!(?:and|or|as|since|entirely|completely|file|module|script)\b)\w)",
+                obj[pm.end() :],
+            ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
         if verb in ("add", "remove"):

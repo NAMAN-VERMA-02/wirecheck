@@ -205,6 +205,19 @@ def test_removing_something_inside_a_file_is_not_a_file_claim():
     assert ("file", "remove", "b.py") in got
 
 
+def test_removal_reasons_still_claim_the_file():
+    edited = C.FileDiff("app/old.py", removed=["import os"])
+    deleted = C.FileDiff("app/old.py", status="removed", removed=["import os"])
+    for msg in (
+        "Deleted `app/old.py` since it is unused.",
+        "Removed `app/old.py` as requested.",
+        "Removed `app/old.py` entirely.",
+        "Deleted the unused `app/old.py` script.",
+    ):
+        assert bad(msg, ev(edited)) == ["WC601"]
+        assert bad(msg, ev(deleted)) == []
+
+
 def test_old_side_of_a_rename_backs_a_deletion_not_the_new_path():
     diff = """diff --git a/app/old.py b/app/new.py
 similarity index 95%
