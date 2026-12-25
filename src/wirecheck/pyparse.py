@@ -27,7 +27,8 @@ from .model import (
     Symbol,
 )
 
-_IGNORE_FILE_RE = re.compile(r"#\s*wirecheck:\s*ignore-file(?:\[([A-Za-z0-9_,\s]+)\])?")
+# Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
+_IGNORE_FILE_RE = re.compile(r"#\s*wirecheck:\s*ignore-file(?:\s*\[([A-Za-z0-9_,\s]+)\])?\s*")
 _SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?!-file)(?:\[([A-Za-z0-9_,\s]+)\])?")
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
@@ -184,7 +185,7 @@ def _scan_comments(
             if tok.type != tokenize.COMMENT:
                 continue
             line = tok.start[0]
-            f = _IGNORE_FILE_RE.search(tok.string)
+            f = _IGNORE_FILE_RE.fullmatch(tok.string)
             if f and (first_statement_line is None or line < first_statement_line):
                 rules = {r.strip().upper() for r in f.group(1).split(",")} if f.group(1) else {"*"}
                 file_suppressions.update(r for r in rules if r)
