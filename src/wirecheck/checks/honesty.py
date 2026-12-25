@@ -31,6 +31,11 @@ _ABSTRACT_BASES = {
 }
 _NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
 _TAG_LABELS = {"TODO", "XXX/HACK"}
+_DEBUGGER_BASES = {"Bdb", "bdb.Bdb", "Pdb", "pdb.Pdb"}
+_DEBUGGER_NAME_RE = re.compile(
+    r"(?:^|[-_])(?:debugg?er|debugpy|pydevd|pdbpp|ipdb|pudb|rpdb|wdb|pdb)(?:$|[-_])", re.IGNORECASE
+)
+_PYPROJECT_NAME_RE = re.compile(r'^\s*name\s*=\s*["\']([^"\']+)["\']', re.M)
 
 
 def _owner_class(m: Module, sym: Symbol) -> str:
@@ -162,8 +167,31 @@ def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     return out
 
 
+def _is_debugger_project(ctx: CheckContext) -> bool:
+    """Whether the project itself is a debugger (where breakpoint calls are expected)."""
+    for mod in ctx.index.modules.values():
+        if mod.is_test:
+            continue
+        top = mod.name.split(".")[0]
+        if _DEBUGGER_NAME_RE.search(top):
+            return True
+        for imp in mod.imports:
+            if imp.module == "bdb" or imp.module.startswith("bdb."):
+                return True
+        for cls in mod.classes.values():
+            for base in cls.bases:
+                if base.split("[")[0] in _DEBUGGER_BASES:
+                    return True
+    try:
+        pyproject = (ctx.config.root / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    m = _PYPROJECT_NAME_RE.search(pyproject)
+    return bool(m and _DEBUGGER_NAME_RE.search(m.group(1)))
+
+
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC402: new comments or docstrings that admit the work is unfinished or faked."""
+    """WC402: new comments, docstrings, or debugger breakpoints left in production code."""
     changed = [m for m in ctx.changed_modules() if not m.is_test]
     before = Counter(
         text
@@ -173,6 +201,7 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     )
     kept = Counter(text for m in changed for line, text in _give_up_lines(m) if not ctx.is_new_line(m, line))
     moved = before - kept
+    debugger_project = _is_debugger_project(ctx)
     for m in changed:
         stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
         for line, text in _give_up_lines(m):
@@ -196,6 +225,26 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
                 f"new code says it is unfinished: {quoted}",
                 f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
+            )
+        if debugger_project or PurePosixPath(m.path).name == "conftest.py":
+            continue
+        seen_dbg: set[tuple[int, str]] = set()
+        for mk in m.markers:
+            if mk.kind != "debugger" or not ctx.is_new_line(m, mk.line):
+                continue
+            if mk.text == "breakpoint()" and "breakpoint" in m.symbols:
+                continue
+            key = (mk.line, mk.text)
+            if key in seen_dbg:
+                continue
+            seen_dbg.add(key)
+            yield finding(
+                "WC402",
+                Severity.WARNING,
+                m,
+                mk.line,
+                f"debugger breakpoint `{mk.text}` left in production code",
+                "Remove the debugger call before shipping, or guard it under `if DEBUG:`.",
             )
 
 

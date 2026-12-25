@@ -162,7 +162,7 @@ class MemberAccess:
 @dataclass
 class Marker:
     line: int
-    kind: str  # "give-up" | "test-special-case"
+    kind: str  # "give-up" | "debugger" | "test-special-case"
     text: str
     excerpt: str = ""  # the source text the marker was found in, trimmed
 

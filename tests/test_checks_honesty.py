@@ -383,6 +383,117 @@ def test_wc402_duplicate_and_really_new_todo_are_reported(repo):
     assert "add retries" in f.message
 
 
+@pytest.mark.parametrize(
+    "call, expected",
+    [
+        ("breakpoint()", "breakpoint()"),
+        ("import pdb; pdb.set_trace()", "pdb.set_trace()"),
+        ("import ipdb; ipdb.set_trace()", "ipdb.set_trace()"),
+        ("import pudb; pudb.set_trace()", "pudb.set_trace()"),
+        ("from pdb import set_trace; set_trace()", "pdb.set_trace()"),
+        ("from ipdb import set_trace as st; st()", "ipdb.set_trace()"),
+        ("import pudb as dbg; dbg.set_trace()", "pudb.set_trace()"),
+        ('__import__("pdb").set_trace()', "pdb.set_trace()"),
+    ],
+)
+def test_wc402_debugger_breakpoints_reported_on_new_lines(repo, call, expected):
+    repo.write(_pay(f"def pay(order):\n    {call}\n    return order\n"))
+    (f,) = findings_for(repo.check(), "WC402")
+    assert expected in f.message and f.severity.value == "warning"
+
+
+def test_wc402_debugger_breakpoints_silent_in_tests_and_unchanged_lines(repo):
+    repo.write(
+        _pay(
+            """
+            def existing(order):
+                breakpoint()
+                return order
+            """
+        )
+    ).commit("existing breakpoint")
+    repo.write(
+        {
+            "app/pay.py": (repo.root / "app/pay.py").read_text(encoding="utf-8") + "\n\ndef ok():\n    return 1\n",
+            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"])
+            + "\n\ndef test_debug():\n    breakpoint()\n    import pdb; pdb.set_trace()\n    assert True\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_breakpoints_silent_under_debug_guard_only(repo):
+    repo.write(
+        _pay(
+            """
+            import os
+
+            DEBUG = False
+
+
+            def pay(order, settings):
+                if DEBUG:
+                    breakpoint()
+                if settings.DEBUG:
+                    import pdb; pdb.set_trace()
+                if os.environ.get("DEBUG"):
+                    import ipdb; ipdb.set_trace()
+                if DEBUG and order:
+                    import pudb; pudb.set_trace()
+                return order
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+    repo.write(
+        _pay(
+            """
+            DEBUG = False
+
+
+            def pay(order):
+                if not DEBUG:
+                    breakpoint()
+                else:
+                    import pdb; pdb.set_trace()
+                return order
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 2
+
+
+def test_wc402_debugger_project_stays_silent(tmp_path):
+    bdb_repo = (
+        Repo(tmp_path / "bdb_proj")
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/tracer.py": "import bdb\n\nclass Tracer(bdb.Bdb):\n    pass\n",
+                "app/cli.py": "def run():\n    return 1\n",
+            }
+        )
+        .commit()
+    )
+    bdb_repo.write({"app/cli.py": "def run():\n    breakpoint()\n    return 1\n"})
+    assert not findings_for(bdb_repo.check(), "WC402")
+
+    pkg_repo = (
+        Repo(tmp_path / "pkg_proj")
+        .write(
+            {
+                "debugger/__init__.py": "",
+                "debugger/core.py": "def attach():\n    return 1\n",
+            }
+        )
+        .commit()
+    )
+    pkg_repo.write({"debugger/core.py": "def attach():\n    import pdb; pdb.set_trace()\n    return 1\n"})
+    assert not findings_for(pkg_repo.check(), "WC402")
+
+
 # WC403 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("exc", ["unittest.SkipTest('later')", "SkipTest('later')", "unittest.SkipTest", "SkipTest"])
 def test_wc403_raised_skip_added(repo, exc):

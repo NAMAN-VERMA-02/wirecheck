@@ -995,6 +995,39 @@ def pytest_module_skip(body: list[ast.stmt]) -> bool:
 
 PYTEST_ENV_VARS = {"PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"}  # wirecheck: ignore[WC404]
 
+_DEBUG_FLAG_NAMES = {"debug", "__debug__", "debug_mode", "is_debug"}
+
+
+def is_debug_guard(node: ast.expr) -> bool:
+    """Whether an `if` condition gates a block behind a debug flag (e.g. `if DEBUG:`)."""
+    if isinstance(node, ast.Name):
+        return node.id.lower() in _DEBUG_FLAG_NAMES
+    if isinstance(node, ast.Attribute):
+        return node.attr.lower() in _DEBUG_FLAG_NAMES
+    if isinstance(node, ast.Subscript):
+        key = node.slice
+        return isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value.lower() in _DEBUG_FLAG_NAMES
+    if isinstance(node, ast.Call):
+        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            name = dotted(node.func).rsplit(".", 1)[-1]
+            if name in ("get", "getenv") and node.args[0].value.lower() in _DEBUG_FLAG_NAMES:
+                return True
+        return False
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            return any(is_debug_guard(v) for v in node.values)
+        return all(is_debug_guard(v) for v in node.values)
+    if isinstance(node, ast.Compare):
+        if any(isinstance(op, (ast.NotEq, ast.IsNot, ast.NotIn)) for op in node.ops):
+            return False
+        if is_debug_guard(node.left):
+            return True
+        return any(
+            isinstance(c, ast.Constant) and isinstance(c.value, str) and c.value.lower() == "debug"
+            for c in node.comparators
+        )
+    return False
+
 
 def is_test_special_case(node: ast.AST) -> bool:
     """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules` and friends."""

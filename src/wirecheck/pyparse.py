@@ -48,6 +48,7 @@ _DYNAMIC_IMPORT_CALLS = {
     "spec_from_file_location",
 }
 _LOGGING_MODULES = {"logging", "structlog", "loguru"}
+_DEBUGGER_MODULES = {"pdb", "ipdb", "pudb"}
 
 
 def resolve_relative(module: str, is_package: bool, level: int, target: str | None) -> str:
@@ -246,6 +247,7 @@ class _Collector(ast.NodeVisitor):
         self.func_depth = 0
         self.try_depth = 0
         self.type_checking_depth = 0
+        self.debug_depth = 0
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
         # Accesses that may fail on purpose: probed with hasattr()/getattr(x, "a", d) in the
@@ -654,15 +656,20 @@ class _Collector(ast.NodeVisitor):
             and test.left.id == "__name__"
             and any(isinstance(c, ast.Constant) and c.value == "__main__" for c in test.comparators)
         )
+        is_debug = pyfacts.is_debug_guard(test)
         if is_main and not self.func_depth:
             self.mod.is_entry = True
         self.visit(test)
         if is_tc:
             self.type_checking_depth += 1
+        if is_debug:
+            self.debug_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         if is_tc:
             self.type_checking_depth -= 1
+        if is_debug:
+            self.debug_depth -= 1
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -784,6 +791,10 @@ class _Collector(ast.NodeVisitor):
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
+        if self.debug_depth == 0:
+            dbg_call = self._debugger_call(node)
+            if dbg_call is not None:
+                self.mod.markers.append(Marker(node.lineno, "debugger", dbg_call))
         if fname in _DYNAMIC_IMPORT_CALLS:
             self.mod.dynamic_imports = True
         literal_import = self._import_module_literal(node)
@@ -821,6 +832,38 @@ class _Collector(ast.NodeVisitor):
         if not arg.value or arg.value.startswith("."):
             return None
         return arg.value
+
+    def _debugger_call(self, node: ast.Call) -> str | None:
+        """Name of a debugger breakpoint call (`breakpoint()`, `pdb.set_trace()`, etc.), or None."""
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id == "breakpoint" and not self.scope.sees("breakpoint"):
+                return "breakpoint()"
+            for imp in self.mod.imports:
+                if imp.module in _DEBUGGER_MODULES and imp.name == "set_trace" and imp.alias == func.id:
+                    return f"{imp.module}.set_trace()"
+            return None
+        if isinstance(func, ast.Attribute):
+            if func.attr == "breakpoint" and isinstance(func.value, ast.Name) and func.value.id == "builtins":
+                return "builtins.breakpoint()"
+            if func.attr != "set_trace":
+                return None
+            if isinstance(func.value, ast.Name):
+                if func.value.id in _DEBUGGER_MODULES:
+                    return f"{func.value.id}.set_trace()"
+                for imp in self.mod.imports:
+                    if imp.module in _DEBUGGER_MODULES and imp.name is None and imp.alias == func.value.id:
+                        return f"{imp.module}.set_trace()"
+            elif (
+                isinstance(func.value, ast.Call)
+                and isinstance(func.value.func, ast.Name)
+                and func.value.func.id == "__import__"
+                and func.value.args
+                and isinstance(func.value.args[0], ast.Constant)
+                and func.value.args[0].value in _DEBUGGER_MODULES
+            ):
+                return f"{func.value.args[0].value}.set_trace()"
+        return None
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if node.value in pyfacts.PYTEST_ENV_VARS:
