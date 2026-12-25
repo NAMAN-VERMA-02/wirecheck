@@ -192,6 +192,20 @@ def test_match_and_type_params_bind_names():
 def test_dunder_all_is_read():
     m = parse('__all__ = ["a", "b"]\n__all__ += ["c"]\n')
     assert m.dunder_all == ["a", "b", "c"]
+    assert m.dunder_all_lines == {"a": 1, "b": 1, "c": 2} and not m.dunder_all_partial
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "__all__ = ['a']\n__all__ += other.__all__\n",
+        "__all__ = ['a', *other.__all__]\n",
+        "__all__ = names()\n",
+        "__all__ = ['a']\n__all__.remove('a')\n",
+    ],
+)
+def test_dunder_all_with_a_part_that_cannot_be_read(source):
+    assert parse(source).dunder_all_partial
 
 
 # A7 ---------------------------------------------------------------------------

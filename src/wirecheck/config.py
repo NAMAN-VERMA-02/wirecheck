@@ -158,7 +158,8 @@ RULE_DOCS = {
     "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
     "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
     "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`.",
-    "WC203": "The change removes or renames a symbol or module that other code still imports or calls. "
+    "WC203": "The change removes or renames a symbol or module that other code still imports or calls, or a name "
+    "that the `__all__` of its module still lists. "
     "Example: renaming `get_user` to `fetch_user` while api.py still imports `get_user`.",
     "WC301": "A new top-level function or class is never used anywhere in the project (or only by tests). "
     "Example: a new `send_invoice()` that no code path calls.",

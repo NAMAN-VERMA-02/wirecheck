@@ -247,8 +247,37 @@ def _call_targets_filtered(ctx: CheckContext, m: Module, names: set[str]) -> Ite
                     yield acc.call, target
 
 
+# Code that uses these can define a name without spelling it out: `globals()[name] = ...`, `sys.modules[__name__]`.
+_BINDS_BY_STRING = {"globals", "locals", "vars", "exec", "eval", "modules"}
+
+
+def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
+    """Names a change takes out of a module whose `__all__` still lists them: `import *` fails."""
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or m.dunder_all_partial or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for name, line in m.dunder_all_lines.items():
+            old = base.symbols.get(name)
+            if (old is None and name not in base.top_bound) or ctx.index.module_binds(m, name) is not False:
+                continue
+            new_name = ctx.renamed_to(m.path, old) if old else ""
+            what = f"renamed to `{new_name}`" if new_name else "removes"
+            fix = f"List `{new_name}` instead" if new_name else f"Take `{name}` out of `__all__`, or put `{name}` back"
+            yield finding(
+                "WC203",
+                Severity.ERROR,
+                m,
+                line,
+                f"`__all__` lists `{name}`, which this change {what}",
+                f"{fix}. `from {m.name} import *` fails until then.",
+                f"{m.name}.{name}",
+            )
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols and modules that other code still uses."""
+    yield from _removed_from_module_but_in_all(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
