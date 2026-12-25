@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from wirecheck.config import cache_dir
 from wirecheck.history import (
-    CACHE_DIR,
     CACHE_FILE,
     CoChangeRule,
     History,
@@ -165,7 +165,7 @@ def test_custom_include_and_max_commits(repo):
         repo.touch("a.py", "notes.txt")
     hist = mine_history(repo.path, include=lambda p: p.endswith((".py", ".txt")))
     assert {r.consequent for r in hist.partners("a.py")} == {"notes.txt"}
-    assert not (repo.path / CACHE_DIR / CACHE_FILE).exists()  # custom predicates are not cached
+    assert not (cache_dir(repo.path) / CACHE_FILE).exists()  # custom predicates are not cached
     assert mine_history(repo.path, max_commits=2, use_cache=False).commits_used == 2
     assert mine_history(repo.path, max_commits=0, use_cache=False).commits_used == 0
 
@@ -174,7 +174,7 @@ def test_cache_roundtrip_and_invalidation(repo):
     for _ in range(3):
         repo.touch("a.py", "b.py")
     first = mine_history(repo.path)
-    cache = repo.path / CACHE_DIR / CACHE_FILE
+    cache = cache_dir(repo.path) / CACHE_FILE
     assert cache.exists() and not first.from_cache
     data = json.loads(cache.read_text())
     assert data["key"]["head"] == first.head
@@ -196,7 +196,7 @@ def test_corrupt_cache_is_rebuilt(repo, garbage):
     for _ in range(3):
         repo.touch("a.py", "b.py")
     mine_history(repo.path)
-    cache = repo.path / CACHE_DIR / CACHE_FILE
+    cache = cache_dir(repo.path) / CACHE_FILE
     cache.write_text(garbage)
     hist = mine_history(repo.path)
     assert not hist.from_cache and hist.partners("a.py")
@@ -207,7 +207,7 @@ def test_cache_with_matching_key_but_bad_body_is_rebuilt(repo):
     for _ in range(3):
         repo.touch("a.py", "b.py")
     mine_history(repo.path)
-    cache = repo.path / CACHE_DIR / CACHE_FILE
+    cache = cache_dir(repo.path) / CACHE_FILE
     data = json.loads(cache.read_text())
     data["history"]["rules"] = {"a.py": [["b.py", "x"]]}
     cache.write_text(json.dumps(data))

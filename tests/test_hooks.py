@@ -715,3 +715,38 @@ def test_git_subprocess_calls_pass_utf8_encoding(tmp_path, monkeypatch):
     for cmd, encoding, errors in seen:
         assert encoding == "utf-8", f"missing utf-8 encoding for {cmd}"
         assert errors in ("surrogateescape", "replace"), f"unsafe errors={errors!r} for {cmd}"
+
+
+@pytest.mark.parametrize("name", [".wirecheck.toml", "pyproject.toml"])
+@pytest.mark.parametrize("commits", [False, True])
+def test_an_agent_cannot_switch_its_own_check_off(tmp_path, name, commits):
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n"}).commit()
+    edit = {"cwd": str(repo.root), "session_id": "s", "tool_input": {"file_path": str(repo.root / "app.py")}}
+    settings = 'exclude = ["*"]\ndisable = ["WC104"]\n'
+    repo.write({name: settings if name.startswith(".") else "[tool.wirecheck]\n" + settings})
+    repo.write({"app.py": "X = 1\n\n\ndef f():\n    return undefined_thing\n"})
+    assert run("claude-post-tool", edit)["decision"] == "block"
+    if commits:
+        repo.commit("agent")
+    out = run("claude-stop", {"cwd": str(repo.root), "session_id": "s"})
+    assert out["decision"] == "block" and "undefined_thing" in out["reason"]
+    assert "settings from before" in out["systemMessage"]
+    assert run("cursor-stop", {"workspace_roots": [str(repo.root)], "conversation_id": "s"}) or commits
+    repo.write({"app.py": "X = 1\n"})
+    assert set(run("claude-stop", {"cwd": str(repo.root), "session_id": "s"})) == {"systemMessage"}
+
+
+def test_settings_that_were_there_before_still_count(tmp_path):
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n", ".wirecheck.toml": 'disable = ["WC104"]\n'}).commit()
+    repo.write({"app.py": "X = 1\n\n\nprint(undefined_thing)\n"})
+    assert run("claude-stop", {"cwd": str(repo.root), "session_id": "s"}) is None
+
+
+def test_the_fallback_command_does_not_import_from_the_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(hooks.shutil, "which", lambda name: None)
+    assert hooks.wirecheck_command().endswith(" -P -m wirecheck")
+    (tmp_path / "wirecheck.py").write_text("print('from the project')\n")
+    out = subprocess.run(
+        [sys.executable, "-P", "-m", "wirecheck", "--version"], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert out.returncode == 0 and "from the project" not in out.stdout

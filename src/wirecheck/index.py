@@ -21,7 +21,7 @@ from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
 from . import __version__
-from .config import Config
+from .config import Config, cache_dir
 from .gitdiff import StagedTree, decode_source
 from .model import (
     AttrRef,
@@ -836,7 +836,7 @@ def _signature_trusted(sym: Symbol) -> bool:
 
 # --------------------------------------------------------------------- caching
 def _cache_path(root: Path) -> Path:
-    return root / ".wirecheck" / "cache.json"
+    return cache_dir(root) / "parse.json"
 
 
 _SET_FIELDS = ("bound_names", "top_bound", "referenced_names", "string_refs", "foreign_attr_stores")
@@ -1024,10 +1024,7 @@ def _save_cache(root: Path, entries: dict[str, Module]) -> None:
     """
     p = _cache_path(root)
     with contextlib.suppress(OSError):
-        p.parent.mkdir(exist_ok=True)
-        gitignore = p.parent / ".gitignore"
-        if not gitignore.exists():
-            gitignore.write_text("*\n", encoding="utf-8")
+        p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f"cache.{os.getpid()}.tmp")
         try:
             with tmp.open("w", encoding="utf-8") as fh:
@@ -1167,7 +1164,7 @@ def build_index(
         if entry is not None:
             try:
                 mod = _module_from_dict(entry)
-            except (KeyError, TypeError, ValueError):
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 pass
             else:
                 ready[rel] = mod
