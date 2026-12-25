@@ -230,6 +230,7 @@ class Module:
     print_calls: list[int] = field(default_factory=list)
     bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
+    file_suppressions: set[str] = field(default_factory=set)  # whole-file rule ids ("*" = all)
     lines: int = 0
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     name_calls: list[NameCall] = field(default_factory=list)

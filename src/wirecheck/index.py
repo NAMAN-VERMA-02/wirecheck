@@ -44,7 +44,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 20
+_CACHE_SCHEMA = 21
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -839,7 +839,14 @@ def _cache_path(root: Path) -> Path:
     return cache_dir(root) / "parse.json"
 
 
-_SET_FIELDS = ("bound_names", "top_bound", "referenced_names", "string_refs", "foreign_attr_stores")
+_SET_FIELDS = (
+    "bound_names",
+    "top_bound",
+    "referenced_names",
+    "string_refs",
+    "foreign_attr_stores",
+    "file_suppressions",
+)
 
 
 def _spec(d: dict | None) -> ParamSpec | None:

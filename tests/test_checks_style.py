@@ -200,6 +200,27 @@ def test_inline_suppression(repo):
     assert not findings_for(repo.check(), "WC502")
 
 
+@pytest.mark.parametrize("header", ["# wirecheck: ignore-file", "# wirecheck: ignore-file[WC502]"])
+def test_file_suppression(repo, header):
+    repo.write(
+        {
+            "app/newmod.py": header + "\n" + NEW_MODULE,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert not findings_for(repo.check(), "WC502")
+
+
+def test_file_suppression_after_first_statement_has_no_effect(repo):
+    repo.write(
+        {
+            "app/newmod.py": NEW_MODULE.replace("import logging", "import logging\n# wirecheck: ignore-file"),
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert findings_for(repo.check(), "WC502")
+
+
 @pytest.mark.parametrize(
     ("call", "reported"),
     [
