@@ -336,6 +336,17 @@ def test_install_git_refuses_foreign_hook(repo):
     assert res.backup.read_text() == "#!/bin/sh\nrun-linters\n"
 
 
+def test_install_git_force_backup_is_an_exact_copy(repo):
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    original = b"#!/bin/sh\r\n# caf\xe9 check\r\necho mine\r\n"
+    hook.write_bytes(original)
+
+    result = hooks.install_git(repo, force=True, command="wirecheck")
+
+    assert result.backup.read_bytes() == original
+
+
 def test_install_git_not_a_repo(tmp_path):
     with pytest.raises(ValueError):
         hooks.install_git(tmp_path, command="wirecheck")
