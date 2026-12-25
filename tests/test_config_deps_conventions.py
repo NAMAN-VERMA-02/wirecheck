@@ -615,6 +615,101 @@ def test_conda_dependencies_key_with_comment_is_declared(tmp_path):
     assert "conda-forge" not in names
 
 
+def test_tox_ini_dependencies_factors_and_includes_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "tox.ini": """
+                [base]
+                deps =
+                    attrs>=23
+
+                [testenv]
+                deps =
+                    {[base]deps}
+                    pytest>=8
+                    py312: requests>=2
+                    py311,py312: httpx>=0.27
+                    !py310: polars
+                    -r deps/extra.txt
+                    -r{toxinidir}/deps/more
+                    -c constraints.txt
+                    .
+
+                [testenv:lint]
+                deps =
+                    ruff>=0.6
+                """,
+            "deps/extra.txt": "click>=8\n",
+            "deps/more": "pyyaml>=6\n",
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"attrs", "pytest", "requests", "httpx", "polars", "click", "pyyaml", "ruff"} <= names
+    assert "constraints-txt" not in names
+    assert "py312" not in names
+
+
+def test_noxfile_install_dependencies_and_includes_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "noxfile.py": """
+                import nox
+
+                EXTRA = ["polars>=1", "duckdb"]
+
+                @nox.session
+                def tests(session):
+                    session.install(".")
+                    session.install("-e", ".[dev]")
+                    session.install("-e", "packages/localpkg")
+                    session.install("-c", "constraints.txt", "requests>=2")
+                    session.install("httpx", *EXTRA)
+                    session.install("-r", "deps/dev.txt")
+                    session.install("--requirement=deps/pinned")
+                    session.install("--upgrade", "click>=8")
+                """,
+            "deps/dev.txt": "pytest>=8\n",
+            "deps/pinned": "pyyaml>=6\n",
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"requests", "httpx", "polars", "duckdb", "pytest", "pyyaml", "click"} <= names
+    assert "constraints-txt" not in names
+    assert "localpkg" not in names
+    assert "upgrade" not in names
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_tox_and_nox_declared_imports_pass_check(tmp_path, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "tox.ini": "[testenv]\ndeps =\n    py312: first_fake_pkg>=1\n    -r deps/tox.txt\n",
+                "deps/tox.txt": "second_fake_pkg\n",
+                "noxfile.py": 'def tests(session):\n    session.install(".", "-e", ".", "third_fake_pkg")\n',
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/a.py": (
+                "import first_fake_pkg\nimport second_fake_pkg\nimport third_fake_pkg\nimport fourth_missing_pkg\n"
+            )
+        }
+    )
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("tox.ini", "deps/tox.txt", "noxfile.py")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "fourth_missing_pkg"
+
+
 @pytest.mark.parametrize(
     "module, dist",
     [

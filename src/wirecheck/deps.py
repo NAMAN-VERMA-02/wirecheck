@@ -170,10 +170,165 @@ def _setuptools_requirement_files(pyproject: str) -> list[str]:
     return out
 
 
+_TOX_FACTOR_RE = re.compile(r"^[A-Za-z0-9_.,!-]+\s*:(?!//)\s*(.+)$")
+_TOX_SUBST_RE = re.compile(r"^\{\[([^\]]+)\]([^}]+)\}$")
+_PIP_VALUE_FLAGS = frozenset(
+    {
+        "-e",
+        "--editable",
+        "-c",
+        "--constraint",
+        "-f",
+        "--find-links",
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-t",
+        "--target",
+    }
+)
+
+
+def _tox_items(text: str) -> tuple[list[str], list[str]]:
+    """Return `(requirement_specs, included_req_files)` from `deps` in `tox.ini`."""
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read_string(text)
+    except configparser.Error:
+        return [], []
+
+    def raw_lines(section: str, option: str, seen: set[tuple[str, str]]) -> list[str]:
+        key = (section, option)
+        if key in seen or not config.has_option(section, option):
+            return []
+        seen = seen | {key}
+        out: list[str] = []
+        for raw in config.get(section, option).splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            sub = _TOX_SUBST_RE.match(line)
+            if sub:
+                out.extend(raw_lines(sub.group(1).strip(), sub.group(2).strip(), seen))
+                continue
+            out.append(line)
+        return out
+
+    lines: list[str] = []
+    for section in config.sections():
+        if section == "testenv" or section.startswith("testenv:"):
+            lines.extend(raw_lines(section, "deps", set()))
+
+    specs: list[str] = []
+    includes: list[str] = []
+    for line in lines:
+        m_fac = _TOX_FACTOR_RE.match(line)
+        if m_fac:
+            line = m_fac.group(1).strip()
+        m_inc = _REQ_INCLUDE_RE.match(line)
+        if m_inc:
+            target = m_inc.group(1).strip()
+            if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"'):
+                target = target[1:-1].strip()
+            for prefix in ("{toxinidir}/", "{toxinidir}\\", "{tox_root}/", "{tox_root}\\"):
+                if target.startswith(prefix):
+                    target = target[len(prefix) :]
+                    break
+            if target and not target.startswith(("http://", "https://", "file:", "git+", "{")):
+                includes.append(target)
+            continue
+        specs.append(line)
+    return specs, includes
+
+
+def _nox_install_items(text: str) -> tuple[list[str], list[str]]:
+    """Return `(requirement_specs, included_req_files)` from `session.install(...)` calls in `noxfile.py`."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return [], []
+    assigned: dict[str, list[ast.expr]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assigned.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            assigned.setdefault(node.target.id, []).append(node.value)
+
+    def expand(expr: ast.expr, seen: set[str]) -> list[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return [expr.value]
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            out: list[str] = []
+            for elt in expr.elts:
+                out.extend(expand(elt, seen))
+            return out
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return expand(expr.left, seen) + expand(expr.right, seen)
+        if isinstance(expr, ast.Starred):
+            return expand(expr.value, seen)
+        if isinstance(expr, ast.Name) and expr.id not in seen:
+            seen = seen | {expr.id}
+            out = []
+            for val in assigned.get(expr.id, ()):
+                out.extend(expand(val, seen))
+            return out
+        return []
+
+    specs: list[str] = []
+    includes: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "install"):
+            continue
+        args: list[str] = []
+        for arg in node.args:
+            args.extend(expand(arg, set()))
+        skip_next = False
+        expect_req_file = False
+        for raw in args:
+            s = raw.strip()
+            if not s:
+                continue
+            if expect_req_file:
+                expect_req_file = False
+                if not s.startswith(("http://", "https://", "file:", "git+")):
+                    includes.append(s)
+                continue
+            if skip_next:
+                skip_next = False
+                m = re.search(r"#egg=([A-Za-z0-9._-]+)", s)
+                if m:
+                    specs.append(m.group(1))
+                continue
+            if s in ("-r", "--requirement"):
+                expect_req_file = True
+                continue
+            if s.startswith(("-r", "--requirement=")):
+                target = s[2:].strip() if s.startswith("-r") else s.split("=", 1)[1].strip()
+                if target and not target.startswith(("http://", "https://", "file:", "git+")):
+                    includes.append(target)
+                continue
+            if s in _PIP_VALUE_FLAGS:
+                skip_next = True
+                continue
+            if s.startswith("-") or s.startswith((".", "/", "\\")):
+                continue
+            if ("/" in s or "\\" in s) and "@" not in s and "#egg=" not in s:
+                continue
+            specs.append(s)
+    return specs, includes
+
+
 def _included_files(path: str, text: str) -> list[str]:
     """Requirements files that a manifest points to, relative to its directory."""
-    if PurePosixPath(path).name == "pyproject.toml":
+    name = PurePosixPath(path).name
+    if name == "pyproject.toml":
         return _setuptools_requirement_files(text)
+    if name == "tox.ini":
+        return _tox_items(text)[1]
+    if name == "noxfile.py":
+        return _nox_install_items(text)[1]
     return _requirement_includes(text)
 
 
@@ -231,6 +386,8 @@ _MANIFEST_PATTERNS = (
     "setup.cfg",
     "setup.py",
     "Pipfile",
+    "tox.ini",
+    "noxfile.py",
     "environment.yml",
     "environment.yaml",
     "*requirements*.txt",
@@ -254,7 +411,7 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
                 rel = path.relative_to(root).as_posix()
                 text = decode_text(path.read_bytes())
                 texts[rel] = text
-                if rel.endswith((".txt", ".in", ".lock")) or rel == "pyproject.toml":
+                if rel.endswith((".txt", ".in", ".lock")) or rel in ("pyproject.toml", "tox.ini", "noxfile.py"):
                     resolved = path.resolve()
                     if resolved not in seen:
                         seen.add(resolved)
@@ -322,13 +479,13 @@ def declared_distributions(root: Path) -> set[str]:
 def _parse_manifests(files: dict[str, str]) -> set[str]:
     names: set[str] = set()
     hatch_envs: object = None
-    dynamic: tuple[str, ...] = ()  # requirements files whatever their extension
+    dynamic_files: list[str] = []  # requirements files whatever their extension
     if "pyproject.toml" in files:
         try:
             data = tomllib.loads(files["pyproject.toml"])
         except (tomllib.TOMLDecodeError, OSError):
             data = {}
-        dynamic = tuple(posixpath.normpath(f) for f in _setuptools_requirement_files(files["pyproject.toml"]))
+        dynamic_files.extend(_setuptools_requirement_files(files["pyproject.toml"]))
         project = data.get("project", {})
         names |= _walk_dep_tables(project.get("dependencies", []))
         for group in project.get("optional-dependencies", {}).values():
@@ -358,6 +515,15 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
         except (tomllib.TOMLDecodeError, OSError):
             hatch_envs = None  # cannot trust potentially superseded embedded declarations
     names |= _hatch_env_dependencies(hatch_envs)
+    if "tox.ini" in files:
+        tox_specs, tox_includes = _tox_items(files["tox.ini"])
+        names |= _names_from_requirements(tox_specs)
+        dynamic_files.extend(tox_includes)
+    if "noxfile.py" in files:
+        nox_specs, nox_includes = _nox_install_items(files["noxfile.py"])
+        names |= _names_from_requirements(nox_specs)
+        dynamic_files.extend(nox_includes)
+    dynamic = tuple(posixpath.normpath(f) for f in dynamic_files)
     for path, text in files.items():
         # The path may start at the repository root, above this manifest's directory.
         if path.endswith((".txt", ".in", ".lock")) or f"/{path}".endswith(tuple(f"/{f}" for f in dynamic)):
@@ -437,7 +603,20 @@ class DependencyOracle:
         selected: dict[str, tuple[str, str]] = {}
         for rel in self.staged_tree.blobs:
             if not rel.endswith(
-                (".toml", ".cfg", ".txt", ".in", ".lock", ".json", ".yml", ".yaml", "setup.py", "Pipfile")
+                (
+                    ".toml",
+                    ".cfg",
+                    ".txt",
+                    ".in",
+                    ".lock",
+                    ".json",
+                    ".yml",
+                    ".yaml",
+                    "setup.py",
+                    "Pipfile",
+                    "tox.ini",
+                    "noxfile.py",
+                )
             ):
                 continue
             path = PurePosixPath(rel)
@@ -454,7 +633,7 @@ class DependencyOracle:
         for rel, text in loaded.items():
             parent, name = selected[rel]
             groups.setdefault(parent, {})[name] = text
-            if name.endswith((".txt", ".in", ".lock")) or name == "pyproject.toml":
+            if name.endswith((".txt", ".in", ".lock")) or name in ("pyproject.toml", "tox.ini", "noxfile.py"):
                 visited.add((parent, rel))
                 pending.append((parent, rel, text))
         while pending:

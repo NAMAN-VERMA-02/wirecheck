@@ -154,7 +154,14 @@ def list_files(root: Path, cfg: Config) -> list[str]:
 
 
 _MANIFEST_NAMES = {"pyproject.toml", "setup.py", "setup.cfg"}
-_DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {"Pipfile", "environment.yml", "environment.yaml", "hatch.toml"}
+_DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {
+    "Pipfile",
+    "environment.yml",
+    "environment.yaml",
+    "hatch.toml",
+    "tox.ini",
+    "noxfile.py",
+}
 _MAX_MANIFEST_DIRS = 200
 _IMPORT_RE = re.compile(r"^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import\b|import[ \t]+([A-Za-z_][\w.]*))", re.M)
 
