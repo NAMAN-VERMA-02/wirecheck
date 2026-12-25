@@ -301,14 +301,12 @@ def stub_kind(node: FunctionNode) -> str:
         return "ellipsis"
     if isinstance(stmt, ast.Raise) and stmt.exc is not None:
         exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
-        # `raise NotImplemented` is the same placeholder with a mistake in it (it raises a TypeError)
-        if dotted(exc) in (
-            "NotImplementedError",
-            "builtins.NotImplementedError",
-            "NotImplemented",
-            "builtins.NotImplemented",
-        ):
+        name = dotted(exc)
+        if name in ("NotImplementedError", "builtins.NotImplementedError"):
             return "not-implemented"
+        # `raise NotImplemented` is the same placeholder with a mistake in it (it raises a TypeError)
+        if name in ("NotImplemented", "builtins.NotImplemented"):
+            return "not-implemented-constant"
     if isinstance(stmt, ast.Return) and _is_stub_text(_str_literal(stmt.value), bare_tag=False):
         return "return-stub"
     if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and _is_stub_text(_print_stub_text(stmt.value)):

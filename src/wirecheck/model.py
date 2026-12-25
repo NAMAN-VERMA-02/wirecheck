@@ -87,7 +87,7 @@ class Symbol:
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
     params: ParamSpec | None = None
-    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" when the body is a placeholder
+    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
 
