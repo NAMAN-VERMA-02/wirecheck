@@ -92,11 +92,26 @@ _STUB_BODIES = {
 _SEVERE_STUBS = {"not-implemented", "not-implemented-constant", "return-stub", "print-stub", "assert-stub"}
 
 
+def _is_migration_placeholder(m: Module, sym: Symbol) -> bool:
+    """Empty Alembic `upgrade`/`downgrade` or Django `RunPython` callbacks in migrations."""
+    if sym.kind != "function" or "." in sym.qualname or sym.stub in _SEVERE_STUBS:
+        return False
+    if sym.name in ("upgrade", "downgrade") and "down_revision" in m.top_bound:
+        return True
+    return (
+        "migrations" in PurePosixPath(m.path).parts
+        and sym.name in m.referenced_names
+        and any(nc.callee.rsplit(".", 1)[-1] == "RunPython" for nc in m.name_calls)
+    )
+
+
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
     if sym.kind not in ("function", "method") or not sym.stub or sym.is_dunder:
         return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
+        return True
+    if _is_migration_placeholder(m, sym):
         return True
     # e.g. a hook specification whose body is meant to be empty
     return any(

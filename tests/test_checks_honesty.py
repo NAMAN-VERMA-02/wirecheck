@@ -251,6 +251,51 @@ def test_wc401_silent_in_tests(repo):
     assert not findings_for(repo.check(), "WC401")
 
 
+def test_wc401_silent_for_empty_alembic_and_django_migrations(repo):
+    repo.write(
+        {
+            "db/rev_0001_merge.py": dedent(
+                """
+                revision = "0002"
+                down_revision = ("0001a", "0001b")
+
+
+                def upgrade():
+                    pass
+
+
+                def downgrade():
+                    pass
+                """
+            ),
+            "app/migrations/0002_backfill.py": dedent(
+                """
+                from django.db import migrations
+
+
+                def forwards(apps, schema_editor):
+                    apps.get_model("app", "Order").objects.all()
+
+
+                def backwards(apps, schema_editor):
+                    pass
+
+
+                class Migration(migrations.Migration):
+                    operations = [migrations.RunPython(forwards, backwards)]
+                """
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+def test_wc401_reports_empty_upgrade_in_normal_file(repo):
+    repo.write(_pay("def upgrade():\n    pass\n"))
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "upgrade" and f.severity.value == "warning"
+
+
 # WC402 ------------------------------------------------------------------------------
 def test_wc402_give_up_phrases(repo):
     repo.write(
