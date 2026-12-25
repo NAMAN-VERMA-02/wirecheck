@@ -268,6 +268,25 @@ def test_wc104_silent_for_builtins_locals_and_star_import(repo):
     assert not findings_for(repo.check(), "WC104")
 
 
+def test_wc104_silent_for_module_level_dunder_names(repo):
+    repo.write(
+        {
+            "app/meta.py": """
+                INFO = (
+                    __name__,
+                    __file__,
+                    __doc__,
+                    __spec__,
+                    __loader__,
+                    __package__,
+                    __cached__,
+                )
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
 def test_wc104_silent_for_windows_only_builtin(repo):
     repo.write(
         {

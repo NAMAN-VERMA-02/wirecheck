@@ -44,7 +44,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 21
+_CACHE_SCHEMA = 22
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -926,7 +926,7 @@ def _call_site(row: list) -> CallSite:
 
 
 def _name_call(row: list) -> NameCall:
-    return NameCall(row[0], _call_site(row[1]))
+    return NameCall(row[0], _call_site(row[1]), row[2])
 
 
 def _member_access(row: list) -> MemberAccess:
@@ -983,7 +983,7 @@ def _plain(value):
     if isinstance(value, CallSite):
         return [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
     if isinstance(value, NameCall):
-        return [value.callee, _plain(value.call)]
+        return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):
         return [value.receiver, value.type_expr, value.attr, value.line, _plain(value.call) if value.call else None]
     if isinstance(value, _Deferred):

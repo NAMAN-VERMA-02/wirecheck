@@ -16,6 +16,7 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "__doc__",
     "__builtins__",
     "__spec__",
+    "__cached__",
     "__loader__",
     "__package__",
     "__path__",
