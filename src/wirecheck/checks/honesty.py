@@ -176,8 +176,10 @@ def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
     for new in ctx.new_symbols(m):
         if new.test_asserts < 0:
             continue
+        if old.body_hash and old.body_hash == new.body_hash:
+            return True
         a, b = old.name, new.name
-        if a.startswith(b) or b.startswith(a) or (old.body_hash and old.body_hash == new.body_hash):
+        if (a.startswith(b) or b.startswith(a)) and new.test_asserts >= old.test_asserts:
             return True
     return False
 

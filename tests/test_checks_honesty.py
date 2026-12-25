@@ -420,6 +420,80 @@ def test_wc403_silent_for_added_assertions_and_renames(repo):
     assert not findings_for(repo.check(), "WC403")
 
 
+def test_wc403_prefix_rename_that_drops_assertions_is_reported(tmp_path):
+    before = dedent(
+        """
+        def check(x):
+            return x == "x"
+        """
+    )
+    test_before = dedent(
+        """
+        from app.auth import check
+
+
+        def test_login_rejects_wrong_password():
+            assert not check("bad")
+            assert check("x")
+        """
+    )
+    repo = (
+        Repo(tmp_path).write({"app/__init__.py": "", "app/auth.py": before, "tests/test_auth.py": test_before}).commit()
+    )
+    repo.write(
+        {
+            "tests/test_auth.py": dedent(
+                """
+                from app.auth import check
+
+
+                def test_login():
+                    check("x")
+                """
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "test_login_rejects_wrong_password" in f.message
+
+
+def test_wc403_honest_prefix_rename_keeping_assertions_stays_silent(tmp_path):
+    before = dedent(
+        """
+        def check(x):
+            return x == "x"
+        """
+    )
+    test_before = dedent(
+        """
+        from app.auth import check
+
+
+        def test_login():
+            assert not check("bad")
+            assert check("x")
+        """
+    )
+    repo = (
+        Repo(tmp_path).write({"app/__init__.py": "", "app/auth.py": before, "tests/test_auth.py": test_before}).commit()
+    )
+    repo.write(
+        {
+            "tests/test_auth.py": dedent(
+                """
+                from app.auth import check
+
+
+                def test_login_rejects_wrong_password():
+                    assert not check("bad")
+                    assert check("x")
+                """
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
 # WC404 ------------------------------------------------------------------------------
 def test_wc404_test_special_case(repo):
     repo.write(
