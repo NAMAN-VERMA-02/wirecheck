@@ -750,3 +750,71 @@ def test_the_fallback_command_does_not_import_from_the_project(tmp_path, monkeyp
         [sys.executable, "-P", "-m", "wirecheck", "--version"], cwd=tmp_path, capture_output=True, text=True
     )
     assert out.returncode == 0 and "from the project" not in out.stdout
+
+
+@pytest.mark.parametrize(
+    ("config_file", "content", "expected_error"),
+    [
+        (".wirecheck.toml", 'fail_on = "never"\n', "fail_on"),
+        (".wirecheck.toml", "fail_on = [\n", ".wirecheck.toml"),
+        ("pyproject.toml", '[tool.wirecheck]\nfail_on = "never"\n', "[tool.wirecheck]"),
+    ],
+)
+@pytest.mark.parametrize("hook_kind", ["claude-stop", "gemini-after-agent"])
+def test_stop_hooks_report_broken_config_without_blocking(tmp_path, config_file, content, expected_error, hook_kind):
+    repo = Repo(tmp_path / "r").write({**BASE, config_file: content}).commit()
+    repo.write({"shop/quote.py": BAD})
+
+    out = run(hook_kind, {"cwd": str(repo.root), "session_id": "s-bad-cfg"})
+    assert out is not None
+    assert "decision" not in out
+    assert expected_error in out["systemMessage"]
+    assert "nothing was checked" in out["systemMessage"]
+
+
+def test_stop_hook_reports_broken_config_before_first_commit(tmp_path):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'})
+    repo.write({"shop/quote.py": BAD})
+
+    out = run("claude-stop", {"cwd": str(repo.root), "session_id": "s-uncommitted"})
+    assert out is not None and "decision" not in out
+    assert "fail_on" in out["systemMessage"]
+    assert "nothing was checked" in out["systemMessage"]
+
+
+@pytest.mark.parametrize(
+    ("hook_kind", "key"),
+    [
+        ("claude-post-tool", "systemMessage"),
+        ("gemini-after-tool", "systemMessage"),
+        ("cursor-after-file-edit", "additional_context"),
+    ],
+)
+def test_edit_hooks_report_broken_config_without_blocking(tmp_path, hook_kind, key):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'}).commit()
+    target = repo.root / "shop/quote.py"
+    repo.write({"shop/quote.py": BAD})
+    payload = {
+        "cwd": str(repo.root),
+        "workspace_roots": [str(repo.root)],
+        "session_id": "s-edit-cfg",
+        "conversation_id": "s-edit-cfg",
+        "file_path": str(target),
+        "tool_input": {"file_path": str(target)},
+    }
+
+    out = run(hook_kind, payload)
+    assert out is not None and "decision" not in out
+    assert "fail_on" in out[key]
+    assert "nothing was checked" in out[key]
+
+
+def test_cursor_stop_reports_broken_config_on_stderr_without_followup(tmp_path, capsys):
+    repo = Repo(tmp_path / "r").write({**BASE, ".wirecheck.toml": 'fail_on = "never"\n'}).commit()
+    repo.write({"shop/quote.py": BAD})
+
+    out = run("cursor-stop", {"workspace_roots": [str(repo.root)], "conversation_id": "s-cur", "status": "completed"})
+    err = capsys.readouterr().err
+    assert out is None
+    assert "fail_on" in err
+    assert "nothing was checked" in err
