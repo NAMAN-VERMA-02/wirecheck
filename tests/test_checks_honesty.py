@@ -46,6 +46,11 @@ def _pay(extra: str) -> dict:
         ("raise NotImplementedError", "error"),
         ("raise NotImplemented", "error"),
         ("raise NotImplemented('soon')", "error"),
+        ('return "not implemented"', "error"),
+        ('return "not yet implemented"', "error"),
+        ('print("not implemented yet")', "error"),
+        ('assert False, "TODO"', "error"),
+        ('assert False, "not implemented"', "error"),
         ("# TODO: call the gateway\n    pass", "error"),
         ("pass", "warning"),
         ("...", "warning"),
@@ -56,6 +61,47 @@ def test_wc401_placeholder_bodies(repo, body, severity):
     repo.write(_pay(f"def refund(order):\n    {body}\n"))
     (f,) = findings_for(repo.check(), "WC401")
     assert "refund" in f.message and f.severity.value == severity
+
+
+def test_wc401_silent_for_normal_messages_and_http_501(repo):
+    repo.write(
+        _pay(
+            """
+            def missing_item(order):
+                return "not found"
+
+
+            def http_501_text(request):
+                return "501 Not Implemented"
+
+
+            def http_501_tuple(request):
+                return (501, "Not Implemented")
+
+
+            def http_501_dict(request):
+                return {"status": 501, "error": "Not Implemented"}
+
+
+            def print_normal(order):
+                print("refunded")
+
+
+            def log_and_return(order):
+                print(order)
+                return "not implemented"
+
+
+            def assert_condition(order):
+                assert order, "TODO"
+
+
+            def assert_unreachable(order):
+                assert False, "unreachable"
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
 
 
 def test_wc401_silent_for_return_not_implemented(repo):

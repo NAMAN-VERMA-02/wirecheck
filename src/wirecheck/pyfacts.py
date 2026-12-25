@@ -254,6 +254,39 @@ def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
     return body
 
 
+_STUB_TEXT_RE = re.compile(
+    r"\bnot (?:yet )?implemented\b|\bto be implemented\b|\bimplement (?:this|me|later|here)\b", re.IGNORECASE
+)
+# "todo.txt", "My TODO list" and a status "TODO" are normal values, "TODO: call the gateway" is not.
+_STUB_TAG_RE = re.compile(r"^\W*(?:TODO|FIXME)\s*[:(-]\s*\w")
+_BARE_TAG_RE = re.compile(r"^\W*(?:TODO|FIXME)\W*$")
+_HTTP_501_RE = re.compile(r"\b501\b")
+
+
+def _str_literal(node: ast.expr | None) -> str:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def _is_stub_text(text: str, bare_tag: bool = True) -> bool:
+    if _STUB_TAG_RE.search(text) or bare_tag and _BARE_TAG_RE.search(text):
+        return True
+    # "501 Not Implemented" in any phrasing is an intentional HTTP status, not a stub.
+    return bool(_STUB_TEXT_RE.search(text)) and not _HTTP_501_RE.search(text)
+
+
+def _print_stub_text(call: ast.Call) -> str:
+    if dotted(call.func) not in ("print", "builtins.print") or not call.args:
+        return ""
+    if any(isinstance(n, ast.Call) for kw in call.keywords for n in ast.walk(kw.value)):
+        return ""
+    parts: list[str] = []
+    for arg in call.args:
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return ""
+        parts.append(arg.value)
+    return " ".join(parts)
+
+
 def stub_kind(node: FunctionNode) -> str:
     """Non-empty when the function body is a placeholder."""
     body = _strip_docstring(node.body)
@@ -276,6 +309,17 @@ def stub_kind(node: FunctionNode) -> str:
             "builtins.NotImplemented",
         ):
             return "not-implemented"
+    if isinstance(stmt, ast.Return) and _is_stub_text(_str_literal(stmt.value), bare_tag=False):
+        return "return-stub"
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and _is_stub_text(_print_stub_text(stmt.value)):
+        return "print-stub"
+    if (
+        isinstance(stmt, ast.Assert)
+        and isinstance(stmt.test, ast.Constant)
+        and not stmt.test.value
+        and _is_stub_text(_str_literal(stmt.msg))
+    ):
+        return "assert-stub"
     return ""
 
 
