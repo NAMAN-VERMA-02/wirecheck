@@ -616,6 +616,78 @@ def test_conda_dependencies_key_with_comment_is_declared(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "filename",
+    ["environment-dev.yml", "environment-cpu.yaml", "environment_test.yml", "conda.yml", "conda-env.yaml"],
+)
+def test_conda_extra_filenames_are_declared(tmp_path, filename):
+    write(
+        tmp_path,
+        {
+            filename: """
+                name: dev
+                channels:
+                  - conda-forge
+                dependencies:
+                  - polars=1.0
+                  - pip:
+                    - httpx>=0.27
+                """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "httpx"} <= names
+    assert "conda-forge" not in names
+
+
+def test_conda_short_form_dependencies_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "environment-dev.yml": """
+                name: demo
+                channels: [conda-forge, defaults]
+                dependencies: [python, "requests[socks]>=2.0,<3.0", conda-forge::polars=1.0]  # inline
+                """,
+            "environment-extra.yaml": """
+                dependencies: [
+                  httpx>=0.27,
+                  'pyyaml',
+                ]
+                """,
+            "conda.yml": """
+                dependencies:
+                  - pip: [click>=8, "attrs"]
+                """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"python", "requests", "polars", "httpx", "pyyaml", "click", "attrs"} <= names
+    assert "conda-forge" not in names
+    assert "defaults" not in names
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_conda_variant_filename_and_short_form_pass_check(tmp_path, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "services/ml/environment-dev.yml": "dependencies: [python, first_fake_pkg, second_fake_pkg=1.0]\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\nimport third_fake_pkg\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("services/ml/environment-dev.yml")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "third_fake_pkg"
+
+
+@pytest.mark.parametrize(
     "module, dist",
     [
         ("bson", "pymongo"),
