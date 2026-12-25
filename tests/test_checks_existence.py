@@ -64,6 +64,43 @@ def test_wc101_import_of_missing_module(repo):
     assert "app.userz" in f.message and "users" in f.hint
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app.fast import go\n\ngo()\n",
+        "from .fast import go\n\ngo()\n",
+        "from app import fast\n\nfast.go()\n",
+        "import app.fast\n\napp.fast.go()\n",
+    ],
+)
+def test_wc101_silent_for_cython_modules(repo, code):
+    repo.write({"app/fast.pyx": "def go():\n    return 1\n"}).commit("cython")
+    repo.write({"app/api.py": code})
+    assert not {"WC101", "WC103"} & set(repo.rules())
+
+
+def test_wc101_silent_for_a_staged_cython_module(repo):
+    repo.write({"app/fast.pyx": "def go():\n    return 1\n", "app/api.py": "from app import fast\n\nfast.go()\n"})
+    repo.git("add", "-A")
+    repo.delete("app/fast.pyx")
+    assert not findings_for(repo.check(staged=True), "WC101")
+
+
+@pytest.mark.parametrize("code", ["from app.slow import go\n\ngo()\n", "from app import slow\n\nslow.go()\n"])
+def test_wc101_missing_module_next_to_a_cython_one(repo, code):
+    repo.write({"app/fast.pyx": "def go():\n    return 1\n"}).commit("cython")
+    repo.write({"app/api.py": code})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "slow" in f.message
+
+
+def test_wc101_module_name_in_the_wrong_case(repo):
+    # Windows and macOS open app/users.py for app/Users.py, but Python does not import it
+    repo.write({"app/api.py": "from app import Users\n\nUsers.find(1)\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "Users" in f.message
+
+
 def test_wc101_silent_for_real_names_try_imports_and_old_lines(repo):
     repo.write(
         {

@@ -336,6 +336,17 @@ def test_install_git_refuses_foreign_hook(repo):
     assert res.backup.read_text() == "#!/bin/sh\nrun-linters\n"
 
 
+def test_install_git_force_backup_is_an_exact_copy(repo):
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    original = b"#!/bin/sh\r\n# caf\xe9 check\r\necho mine\r\n"
+    hook.write_bytes(original)
+
+    result = hooks.install_git(repo, force=True, command="wirecheck")
+
+    assert result.backup.read_bytes() == original
+
+
 def test_install_git_not_a_repo(tmp_path):
     with pytest.raises(ValueError):
         hooks.install_git(tmp_path, command="wirecheck")
@@ -595,3 +606,67 @@ def test_uvx_writes_a_command_that_still_exists_later(monkeypatch):
     assert hooks.wirecheck_command() == "uvx wirecheck"
     monkeypatch.setattr(hooks.sys, "prefix", "/home/me/venv")
     assert hooks.wirecheck_command() == "wirecheck"
+
+
+def test_non_ascii_repo_path_check_and_stop_hook(tmp_path):
+    repo = Repo(tmp_path / "प्रोजेक्ट").write(BASE).commit()
+    repo.write({"shop/quote.py": BAD})
+
+    assert hooks.git_toplevel(repo.root) == repo.root.resolve()
+    assert hooks._git_hooks_dir(repo.root) == repo.root / ".git" / "hooks"
+
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    env.pop("PYTHONUTF8", None)
+
+    check = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "wirecheck", "check", "--no-cache"],
+        cwd=repo.root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    assert check.returncode == 1, check.stderr
+    assert "rush" in check.stdout
+    assert "UnicodeDecodeError" not in check.stderr
+
+    stop = subprocess.run(
+        [sys.executable, "-X", "utf8=0", "-m", "wirecheck", "hook", "claude-stop"],
+        input=json.dumps({"cwd": str(repo.root), "session_id": "s-unicode", "stop_hook_active": False}),
+        cwd=repo.root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    assert stop.returncode == 0, stop.stderr
+    data = json.loads(stop.stdout)
+    assert data["decision"] == "block"
+    assert "rush" in data["reason"]
+
+
+def test_git_subprocess_calls_pass_utf8_encoding(tmp_path, monkeypatch):
+    from wirecheck.index import ProjectIndex
+
+    repo = Repo(tmp_path / "प्रोजेक्ट").write(BASE).commit()
+    seen: list[tuple[list[str], str | None, str | None]] = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "git":
+            seen.append((list(cmd), kwargs.get("encoding"), kwargs.get("errors")))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(hooks.subprocess, "run", spy_run)
+    monkeypatch.setattr("wirecheck.index.subprocess.run", spy_run)
+
+    assert hooks.git_toplevel(repo.root) == repo.root.resolve()
+    hooks._remember_start(repo.root, "s-enc")
+    assert hooks._git_hooks_dir(repo.root) == repo.root / ".git" / "hooks"
+    idx = ProjectIndex(root=repo.root, config=repo.config(), source_roots=())
+    assert idx.is_ignored(["shop/प्रोजेक्ट.py"]) is False
+
+    assert len(seen) == 4
+    for cmd, encoding, errors in seen:
+        assert encoding == "utf-8", f"missing utf-8 encoding for {cmd}"
+        assert errors in ("surrogateescape", "replace"), f"unsafe errors={errors!r} for {cmd}"

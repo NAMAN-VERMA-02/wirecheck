@@ -44,7 +44,7 @@ _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 18
+_CACHE_SCHEMA = 19
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -445,7 +445,8 @@ class ProjectIndex:
                 ["git", "-C", str(self.root), "check-ignore", "--no-index", "--stdin"],
                 input="\n".join(rel_paths),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="surrogateescape",
                 timeout=20,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -484,11 +485,25 @@ class ProjectIndex:
 
     def importers_of(self, target: str) -> set[str]:
         """Modules that import `target` (as a module, from it, or one of its submodules)."""
+        module = self.modules.get(target)
+        sibling_dir = None
+        if module is not None and "." in target and not module.is_package:
+            parent = _parent(module.path)
+            if not self.has_file(f"{parent}/__init__.py"):
+                sibling_dir = parent
+        bare_target = target.rsplit(".", 1)[-1]
         out: set[str] = set()
         for m in self.modules.values():
+            # Running a script adds its own directory to the import path.
+            same_script_dir = sibling_dir is not None and _parent(m.path) == sibling_dir
             for imp in m.imports:
                 full = f"{imp.module}.{imp.name}" if imp.name and imp.name != "*" else ""
-                if imp.module == target or imp.module.startswith(target + ".") or full == target:
+                if (
+                    imp.module == target
+                    or imp.module.startswith(target + ".")
+                    or full == target
+                    or (same_script_dir and imp.module == bare_target)
+                ):
                     out.add(m.name)
         out.discard(target)
         return out

@@ -41,6 +41,7 @@ class FileDiff:
     status: str = "modified"  # added | removed | modified | renamed
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+    old_path: str = ""  # renamed: the path before the rename
 
 
 @dataclass
@@ -97,8 +98,9 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
             cur.status = "added"
         elif line.startswith("deleted file mode"):
             cur.status = "removed"
-        elif line.startswith("rename from"):
+        elif line.startswith("rename from "):
             cur.status = "renamed"
+            cur.old_path = line[len("rename from ") :]
         elif line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
             continue
         elif line.startswith("+"):
@@ -213,11 +215,11 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
 def _test_outcome(text: str, is_error: bool, known: bool) -> bool | None:
     """Whether a run passed; None when its output does not settle it."""
     if summaries := _PYTEST_SUMMARY.findall(text):
-        if re.search(r"\b[1-9]\d* (?:failed|errors?)\b", summaries[-1]):
+        if any(re.search(r"\b[1-9]\d* (?:failed|errors?)\b", s) for s in summaries):
             return False
-        return True if re.search(r"\b[1-9]\d* passed\b", summaries[-1]) else None
+        return True if any(re.search(r"\b[1-9]\d* passed\b", s) for s in summaries) else None
     if totals := _JS_TOTALS.findall(text):  # Jest and Vitest: their own count decides, not an "ERROR" in a log line
-        return not re.search(r"\b[1-9]\d* failed\b", totals[-1])
+        return not any(re.search(r"\b[1-9]\d* failed\b", t) for t in totals)
     if not known:  # its failure may have nothing to do with tests
         return None
     if _TEST_FAILED.search(text):
@@ -264,6 +266,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                 role == "user"
                 and msg.get("role", "user") == "user"
                 and not entry.get("isMeta")
+                and not entry.get("isCompactSummary")
                 and (
                     isinstance(content, str)
                     or (
@@ -582,6 +585,11 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 continue
             if re.search(r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[:pos], re.IGNORECASE):
                 continue  # "Added support for pyproject.toml" is about a file format, not a file in the diff
+            if verb == "remove" and re.match(
+                r"`?(?:'s\b|\s+(?!(?:and|or|as|since|entirely|completely|file|module|script)\b)\w)",
+                obj[pm.end() :],
+            ):
+                continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
         if verb in ("add", "remove"):
             for tok in _code_objects(rest):
@@ -688,9 +696,16 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "unbacked", f"the change touches {what}")
     if claim.kind == "file":
         hit = [f for f in files if _path_matches(claim.target, f.path)]
-        if hit:
-            if claim.verb == "remove" and not any(f.status == "removed" or f.removed for f in hit):
-                return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but nothing is removed from it")
+        if claim.verb == "remove":
+            renamed_from = [
+                f for f in files if f.status == "renamed" and f.old_path and _path_matches(claim.target, f.old_path)
+            ]
+            gone = [f for f in hit if f.status == "removed"] + renamed_from
+            if gone:
+                return Verdict(claim, "backed", gone[0].old_path or gone[0].path)
+            if hit:
+                return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but not removed")
+        elif hit:
             return Verdict(claim, "backed", hit[0].path)
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
