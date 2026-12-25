@@ -751,6 +751,8 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        if pyfacts.is_test_special_case(node):
+            self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True

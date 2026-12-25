@@ -959,6 +959,49 @@ def pytest_module_skip(body: list[ast.stmt]) -> bool:
 
 
 PYTEST_ENV_VARS = {"PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"}  # wirecheck: ignore[WC404]
+_MOCK_TYPES = {"Mock", "MagicMock", "AsyncMock", "NonCallableMock", "NonCallableMagicMock"}
+
+
+def _is_sys_argv(node: ast.AST) -> bool:
+    name = dotted(node)
+    return name.endswith("sys.argv") or name == "argv"
+
+
+def _string_arg_values(node: ast.expr) -> list[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.Tuple):
+        return [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return []
+
+
+def _mentions_pytest(values: list[str]) -> bool:
+    return any("pytest" in v.lower() or "py.test" in v.lower() for v in values)
+
+
+def _tests_pytest_in_argv_loop(elt: ast.expr) -> bool:
+    if isinstance(elt, ast.Compare):
+        vals = [
+            n.value for n in [elt.left, *elt.comparators] if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+        return _mentions_pytest(vals)
+    if (
+        isinstance(elt, ast.Call)
+        and isinstance(elt.func, ast.Attribute)
+        and elt.func.attr in ("endswith", "startswith")
+        and elt.args
+    ):
+        return _mentions_pytest(_string_arg_values(elt.args[0]))
+    return False
+
+
+def _type_names(node: ast.expr) -> list[str]:
+    if isinstance(node, ast.Tuple):
+        return [name for e in node.elts for name in _type_names(e)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _type_names(node.left) + _type_names(node.right)
+    name = dotted(node)
+    return [name.rsplit(".", 1)[-1]] if name else []
 
 
 def is_test_special_case(node: ast.AST) -> bool:
@@ -979,4 +1022,41 @@ def is_test_special_case(node: ast.AST) -> bool:
             for n in [node.left, *node.comparators]
         ) and consts & {"pytest"}:
             return True  # `sys.argv[1] == "test"` is usually a CLI subcommand, so only pytest counts
+    if isinstance(node, ast.Call):
+        func = node.func
+        callee = dotted(func)
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("endswith", "startswith")
+            and isinstance(func.value, ast.Subscript)
+            and _is_sys_argv(func.value.value)
+            and node.args
+            and _mentions_pytest(_string_arg_values(node.args[0]))
+        ):
+            return True
+        if (
+            callee in ("any", "builtins.any")
+            and len(node.args) == 1
+            and isinstance(node.args[0], (ast.GeneratorExp, ast.ListComp))
+            and any(
+                _is_sys_argv(g.iter) or (isinstance(g.iter, ast.Subscript) and _is_sys_argv(g.iter.value))
+                for g in node.args[0].generators
+            )
+            and _tests_pytest_in_argv_loop(node.args[0].elt)
+        ):
+            return True
+        if (
+            callee in ("hasattr", "builtins.hasattr", "getattr", "builtins.getattr")
+            and len(node.args) >= 2
+            and dotted(node.args[0]) == "sys"
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "_called_from_test"
+        ):
+            return True
+        if (
+            callee in ("isinstance", "builtins.isinstance")
+            and len(node.args) == 2
+            and any(name in _MOCK_TYPES for name in _type_names(node.args[1]))
+        ):
+            return True
     return False

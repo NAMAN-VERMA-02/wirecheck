@@ -878,6 +878,66 @@ def test_wc404_silent_in_conftest_and_tests(repo, name):
     assert not findings_for(repo.check(), "WC404")
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        'sys.argv[0].endswith("pytest")',
+        'sys.argv[0].endswith(("pytest", "py.test"))',
+        'any("pytest" in arg for arg in sys.argv)',
+        'any(arg.endswith("pytest") for arg in sys.argv)',
+        'hasattr(sys, "_called_from_test")',
+        'getattr(sys, "_called_from_test", False)',
+        "isinstance(client, Mock)",
+        "isinstance(client, unittest.mock.MagicMock)",
+        "isinstance(client, (Mock, AsyncMock))",
+    ],
+)
+def test_wc404_call_forms_flagged_in_library_code(repo, expr):
+    repo.write(
+        {
+            "app/pay.py": (
+                "import sys\nimport unittest.mock\nfrom unittest.mock import AsyncMock, Mock\n\n"
+                + dedent(BASE["app/pay.py"])
+                + f"\n\ndef send(client):\n    if {expr}:\n        return True\n    return False\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC404")
+    assert f.severity.value == "error"
+
+
+def test_wc404_silent_for_other_argv_names_and_mock_in_tests(repo):
+    repo.write(
+        {
+            "app/pay.py": (
+                "import sys\n\n"
+                + dedent(BASE["app/pay.py"])
+                + dedent(
+                    """
+
+                    def cli_mode(client):
+                        if sys.argv[0].endswith("myapp"):
+                            return 1
+                        if any("--verbose" in arg for arg in sys.argv):
+                            return 2
+                        if hasattr(sys, "frozen"):
+                            return 3
+                        if isinstance(client, int):
+                            return 4
+                        return 0
+                    """
+                )
+            ),
+            "tests/test_pay.py": (
+                "from unittest.mock import Mock\n"
+                + dedent(BASE["tests/test_pay.py"])
+                + "\n\ndef test_mock():\n    client = Mock()\n    assert isinstance(client, Mock)\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC404")
+
+
 def test_wc403_moved_test_is_not_a_deletion(repo):
     text = dedent(BASE["tests/test_pay.py"])
     head, negative = text[: text.index("def test_negative")], text[text.index("def test_negative") :]
