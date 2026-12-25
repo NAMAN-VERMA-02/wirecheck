@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import types
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -342,6 +343,34 @@ def test_install_commands(project, capsys):
     assert cli.main(["install", "git", "--root", str(project)]) == 2
     assert "--force" in capsys.readouterr().err
     assert cli.main(["install", "git", "--root", str(project), "--force"]) == 0
+
+
+@pytest.mark.parametrize("fmt", ["text", "github", "markdown", "json", "sarif", "gitlab", "junit"])
+def test_a_report_never_fails_on_letters_the_console_lacks(project, fmt):
+    (project / "app" / "a.py").write_text("def run(x):\n    café = 1\n    return नाम\n", encoding="utf-8")
+    cmd = [sys.executable, "-m", "wirecheck", "check", "--root", str(project), "--format", fmt, "--files", "app/a.py"]
+
+    def run(encoding):
+        env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONIOENCODING": encoding}
+        proc = subprocess.run(cmd, capture_output=True, env=env, cwd=project)
+        assert (proc.returncode, proc.stderr) == (1, b""), proc.stderr
+        return proc.stdout
+
+    out, utf8 = run("cp1252"), run("utf-8")
+    if fmt in ("json", "sarif", "gitlab"):
+        assert out.isascii() and "नाम" in str(json.loads(out))
+    elif fmt == "junit":
+        assert out.isascii() and "नाम" in "".join(ElementTree.fromstring(out).itertext())
+    else:
+        assert rb"\u0928\u093e\u092e" in out and "नाम" in utf8.decode("utf-8")
+
+
+def test_an_error_handler_chosen_by_the_user_stays(project):
+    (project / "app" / "a.py").write_text("def run(x):\n    return नाम\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONIOENCODING": "cp1252:replace"}
+    cmd = [sys.executable, "-m", "wirecheck", "check", "--root", str(project), "--files", "app/a.py"]
+    proc = subprocess.run(cmd, capture_output=True, env=env, cwd=project)
+    assert proc.returncode == 1 and b"`???` is used but never defined" in proc.stdout
 
 
 def test_module_entry_point(project):

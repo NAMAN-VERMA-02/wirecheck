@@ -111,15 +111,17 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
 # --------------------------------------------------------------- transcript
 _TEST_CMD = re.compile(
     r"(?:pytest|py\.test|(?:py|python[\d.]*)\s+-m\s+(?:pytest|unittest)|tox|nox|"
-    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|jest|vitest|mocha|go\s+test|cargo\s+(?:test|nextest run)|"
+    r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test|(?:npm|pnpm)\s+(?:t|tst)|jest|vitest|mocha|go\s+test|"
+    r"cargo\s+(?:test|t|nextest run)|(?:(?:py|python[\d.]*)\s+-m\s+)?nose2|"
     r"make\s+(?:test|check)|gradle\w*\s+test|mvn\w*\s+test|rspec|phpunit|ctest|"
     r"(?:python[\d.]*\s+-m\s+)?coverage\s+run\s+-m\s+(?:pytest|unittest)|"
     r"(?:dotnet|deno|swift|bazel|mix|flutter|dart|hatch)\s+test|node\s+--test)(?=\s|$)"
 )
 # Not a runner we know, but the words say it may run tests: `./scripts/test.sh`, `just ci`.
-_MAYBE_TESTS = re.compile(r"test|spec|check|verify|\bci\b|\btox\b|\bnox\b", re.I)
+# Behave, AVA and Cypress are test runners whose output we do not read.
+_MAYBE_TESTS = re.compile(r"test|spec|check|verify|\bci\b|\btox\b|\bnox\b|\bbehave\b|\bava\b|\bcypress\s+run\b", re.I)
 # No command without one of these words can match either pattern above. Splitting a long command is slow.
-_TEST_WORD = re.compile(_MAYBE_TESTS.pattern + "|jest|mocha|phpunit", re.I)
+_TEST_WORD = re.compile(_MAYBE_TESTS.pattern + r"|jest|mocha|phpunit|nose2|\b(?:npm|pnpm|cargo)\s+t", re.I)
 # Programs that never run a test suite, whatever their arguments mention.
 _NEVER_TESTS = re.compile(
     r"(?:ls|dir|cat|bat|head|tail|less|e?grep|rg|ag|find|fd|cd|pushd|popd|pwd|echo|printf|sed|awk|wc|sort|uniq|diff|"

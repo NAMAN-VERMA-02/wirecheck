@@ -484,14 +484,17 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        may_fail = pyfacts.expects_import_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.try_depth -= may_fail
 
     visit_AsyncWith = visit_With
 

@@ -137,6 +137,18 @@ def test_wc101_silent_for_importlib_dynamic_relative_try_and_external_names(repo
     assert not findings_for(repo.check(), "WC101")
 
 
+@pytest.mark.parametrize("guard", ["pytest.raises(ImportError)", "suppress(ModuleNotFoundError)"])
+def test_wc101_silent_when_the_import_is_expected_to_fail(repo, guard):
+    head = "import importlib\nfrom contextlib import suppress\n\nimport pytest\n\n"
+    repo.write(
+        {
+            "tests/test_gone.py": f"{head}with {guard}:\n    importlib.import_module('app.gone')\nwith {guard}:\n    import app.gone\n",
+            "tests/test_other.py": f"{head}with pytest.raises(ValueError):\n    importlib.import_module('app.gone')\n",
+        }
+    )
+    assert {f.path for f in findings_for(repo.check(), "WC101")} == {"tests/test_other.py"}
+
+
 # WC102 ------------------------------------------------------------------------------
 def test_wc102_hallucinated_package(repo):
     repo.write({"app/api.py": "import fastjsonxyz_not_real\n"})

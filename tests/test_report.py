@@ -195,6 +195,14 @@ def test_junit_escapes_special_characters(tmp_path):
     assert failure.get("message") == 'bad <tag> & "quoted" name'
 
 
+def test_junit_stays_valid_xml_with_control_characters(tmp_path):
+    finding = Finding("WC105", Severity.ERROR, "app/a\x01.py", 12, "\x1b[31mred\x00 \ud800 café 🎉", hint="a\tb\x08")
+    out = report.render(make(tmp_path, [finding]), "junit")
+    failure = ET.fromstring(out).find("testsuite/testcase/failure")
+    assert failure.get("message") == "\ufffd[31mred\ufffd \ufffd café 🎉"
+    assert failure.text.endswith("Fix: a\tb\ufffd")
+
+
 def test_junit_empty_report_has_one_passing_case(tmp_path):
     root = ET.fromstring(report.render(make(tmp_path, []), "junit"))
     (suite,) = root.findall("testsuite")

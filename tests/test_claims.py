@@ -394,6 +394,31 @@ def test_every_known_runner_gets_past_the_quick_word_check(command):
     assert C._test_command("npm run build") is None
 
 
+@pytest.mark.parametrize(
+    "command, output, status",
+    [
+        ("npm t", "Tests:       12 passed, 12 total", "backed"),
+        ("pnpm t", "Tests:       1 failed, 11 passed, 12 total", "contradicted"),
+        ("cargo t", "test result: ok. 9 passed; 0 failed; 0 ignored", "backed"),
+        ("nose2", "Ran 3 tests in 0.001s\n\nOK", "backed"),
+        ("python -m nose2 -v", "Ran 3 tests in 0.001s\n\nFAILED (failures=1)", "contradicted"),
+        ("behave", "3 scenarios passed, 0 failed, 0 skipped", "unknown"),
+        ("npx ava", "  3 tests passed", "unknown"),
+        ("npx cypress run", "All specs passed!", "unknown"),
+    ],
+)
+def test_short_and_less_common_test_commands_are_recognized(tmp_path, command, output, status):
+    assert _test_result(tmp_path, command, output) == status
+
+
+@pytest.mark.parametrize(
+    "command", ["cargo tree", "npm test-results", "npm trust", "npx cypress open", "javac Main.java"]
+)
+def test_commands_that_only_look_like_a_test_run(command):
+    found = C._test_command(command)
+    assert found is None or not found[1]
+
+
 def test_missing_result_is_not_a_failure(tmp_path):
     t = _transcript(tmp_path, _user("check"), _tool("t", "Bash", {"command": "pytest"}), _say("All tests pass."))
     report, _, runs = C.read_transcript(t)

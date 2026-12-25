@@ -679,6 +679,24 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
     return False
 
 
+_IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+
+
+def expects_import_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(ImportError):`, `assertRaises(...)` or `suppress(...)`: the import may fail on purpose."""
+    for item in node.items:
+        call = item.context_expr
+        if not isinstance(call, ast.Call):
+            continue
+        if not dotted(call.func).rsplit(".", 1)[-1].startswith(("raises", "assertRaises", "suppress")):
+            continue
+        for arg in call.args:
+            elts = arg.elts if isinstance(arg, ast.Tuple) else [arg]
+            if any(dotted(e).rsplit(".", 1)[-1] in _IMPORT_ERRORS for e in elts):
+                return True
+    return False
+
+
 def suppresses_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
     """`with contextlib.suppress(AttributeError):` and friends."""
     for item in node.items:

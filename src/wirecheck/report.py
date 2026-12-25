@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Iterable
@@ -292,6 +293,10 @@ def render_gitlab(result: Any) -> str:
 
 
 # -------------------------------------------------------------------- junit
+# XML 1.0 has no way to write these characters, not even escaped.
+_NOT_XML_RE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
 def render_junit(result: Any) -> str:
     """Render the findings as JUnit XML for CI systems that show test results."""
     root = getattr(result, "root", None)
@@ -330,7 +335,9 @@ def render_junit(result: Any) -> str:
             out = ET.SubElement(case, "system-out")
             out.text = f"{_severity(f).value}: {detail}"
     ET.indent(suites, space="  ")
-    return ET.tostring(suites, encoding="unicode", xml_declaration=True) + "\n"
+    text = _NOT_XML_RE.sub("\ufffd", ET.tostring(suites, encoding="unicode", xml_declaration=True))
+    # Pure ASCII with character references, like the JSON formats: valid whatever encoding the output gets.
+    return text.encode("ascii", "xmlcharrefreplace").decode("ascii") + "\n"
 
 
 # ------------------------------------------------------------------- github
