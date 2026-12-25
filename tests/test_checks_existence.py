@@ -450,6 +450,22 @@ def test_syntax_error_names_the_running_python(tmp_path):
     assert f"Python {sys.version_info.major}.{sys.version_info.minor} cannot parse this file" in f.message
 
 
+def test_wc101_ignores_gitignored_module(tmp_path):
+    repo = Repo(tmp_path).write({".gitignore": "app/generated.py\n", "app/__init__.py": ""}).commit()
+    repo.write(
+        {
+            "app/use.py": """
+                import app.generated
+                from app.generated import Schema
+                import app.missing
+                from app.missing import Missing
+            """
+        }
+    )
+    wc101 = findings_for(repo.check(), "WC101")
+    assert [f.symbol for f in wc101] == ["app.missing", "app.missing"]
+
+
 def test_syntax_error_already_present_at_base_is_information(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/old.py": "print 'py2'\n"}).commit()
     repo.write({"app/old.py": "print 'py2'\nx = 1\n"})

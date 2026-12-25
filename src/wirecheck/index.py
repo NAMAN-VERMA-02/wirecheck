@@ -457,8 +457,8 @@ class ProjectIndex:
             return False
         try:
             proc = subprocess.run(
-                ["git", "-C", str(self.root), "check-ignore", "--no-index", "--stdin"],
-                input="\n".join(rel_paths),
+                ["git", "-C", str(self.root), "check-ignore", "--no-index", "-z", "--stdin"],
+                input="\0".join(rel_paths),
                 capture_output=True,
                 encoding="utf-8",
                 errors="surrogateescape",
