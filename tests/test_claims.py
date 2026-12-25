@@ -133,6 +133,10 @@ def test_a_file_name_without_a_folder_is_not_a_symbol():
     assert kinds("Added `Cart.vue`") == [("file", "add", "Cart.vue")]
 
 
+def test_an_example_host_is_not_a_file():
+    assert kinds("Removed shop.example from the list") == []
+
+
 def test_a_dotted_symbol_name_is_still_a_symbol():
     assert kinds("Added `cart.total`") == [("symbol", "add", "total")]
 
