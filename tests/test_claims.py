@@ -174,6 +174,19 @@ def test_removing_a_symbol_from_a_changed_file_stays_backed():
     assert bad("Removed `other_thing` from `app/old.py`", ev(edited)) == ["WC601"]
 
 
+def test_removing_something_inside_a_file_is_not_a_file_claim():
+    edited = C.FileDiff("app/old.py", removed=["import os", "    print('x')"])
+    config = C.FileDiff("config.yaml", removed=["duplicate: 1"])
+    pkg = C.FileDiff("package.json", removed=['    "stale": "1.0"'])
+    assert bad("Removed `app/old.py`'s unused import", ev(edited)) == []
+    assert bad("Removed `app/old.py` debug print", ev(edited)) == []
+    assert bad("Removed duplicate `config.yaml` entries", ev(config)) == []
+    assert bad("Removed stale package.json dependency", ev(pkg)) == []
+    got = kinds("Deleted `a.py` and `b.py`")
+    assert ("file", "remove", "a.py") in got
+    assert ("file", "remove", "b.py") in got
+
+
 def test_old_side_of_a_rename_backs_a_deletion_not_the_new_path():
     diff = """diff --git a/app/old.py b/app/new.py
 similarity index 95%
