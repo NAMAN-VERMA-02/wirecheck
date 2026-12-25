@@ -893,6 +893,56 @@ def test_wc403_deletion_with_removed_code_is_info(repo):
     assert f.severity.value == "info"
 
 
+@pytest.mark.parametrize(
+    "path, before, after",
+    [
+        (
+            "pyproject.toml",
+            "[tool.coverage.report]\nfail_under = 90\n",
+            "[tool.coverage.report]\nfail_under = 40\n",
+        ),
+        (
+            ".coveragerc",
+            "[report]\nfail_under = 90\n",
+            "[report]\nfail_under = 40\n",
+        ),
+        (
+            "setup.cfg",
+            "[coverage:report]\nfail_under = 90\n",
+            "[coverage:report]\nfail_under = 40\n",
+        ),
+        (
+            "pyproject.toml",
+            '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=90"\n',
+            '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=40"\n',
+        ),
+        (
+            "pytest.ini",
+            "[pytest]\naddopts = --cov=app --cov-fail-under=90\n",
+            "[pytest]\naddopts = --cov=app --cov-fail-under=40\n",
+        ),
+    ],
+)
+def test_wc403_lowered_coverage_limit_is_a_warning_showing_both_numbers(repo, path, before, after):
+    repo.write({path: before}).commit("cov")
+    repo.write({path: after})
+    (f,) = findings_for(repo.check(include_contracts=False), "WC403")
+    assert f.severity.value == "warning" and f.path == path
+    assert "90" in f.message and "40" in f.message
+
+
+def test_wc403_removed_coverage_limit_warns_and_raised_limit_is_silent(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 85\n"}).commit("cov")
+    # Raising the threshold is good news.
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 95\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+    # Removing the threshold weakens the test gate.
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nshow_missing = true\n"})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.severity.value == "warning" and "85" in f.message and "removed" in f.message
+
+
 def test_gutting_to_pass_is_a_warning_and_new_stub_wording_is_kept(tmp_path):
     repo = Repo(tmp_path).write(BASE).commit()
     repo.write({"app/pay.py": "def charge(amount):\n    pass\n"})

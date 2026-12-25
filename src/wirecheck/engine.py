@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import claims, gitdiff
 from .checks import CheckContext, build_base_modules, run_checks
+from .checks.honesty import COVERAGE_CONFIG_FILES
 from .config import Config, load_config
 from .conventions import Conventions, find_hubs, mine
 from .deps import DependencyOracle
@@ -256,8 +257,9 @@ def run_check(
         raise ValueError("--files cannot be combined with --staged, --base or path filters")
     cfg = config or load_config(root, staged=staged)
     changes, has_git = _collect(root, cfg, base, staged, paths, files)
+    has_cov_cfg = any(PurePosixPath(p).name in COVERAGE_CONFIG_FILES for p in changes.touched)
     # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
-    if not include_contracts and not changes.added_lines and not changes.deleted_files:
+    if not include_contracts and not changes.added_lines and not changes.deleted_files and not has_cov_cfg:
         result = CheckResult(root, changes.base, [], [], 0.0)
         if report is not None or transcript is not None:
             result.claim_verdicts = _check_claims(
@@ -282,7 +284,7 @@ def run_check(
         touched=changes.touched if has_git else None,
     )
     contracts.hubs = ctx.hubs
-    findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    findings = run_checks(ctx, rules) if changed or changes.deleted_files or has_cov_cfg else []
     verdicts = None
     if report is not None or transcript is not None:
         verdicts = _check_claims(root, cfg, changes, has_git, findings, report, transcript, rules, report_path)

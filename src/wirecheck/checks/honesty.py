@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import configparser
+import math
 import re
+import shlex
+import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
-from .. import pyfacts
+from .. import gitdiff, pyfacts
 from ..model import Finding, Module, Severity, Symbol
 from . import CheckContext, finding
 
@@ -200,6 +204,208 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
 
 
 _TEST_DISCOVERY_RE = re.compile(r"^\s*[\"']?python_(?:files|functions|classes)\b", re.M)
+COVERAGE_CONFIG_FILES = frozenset(
+    {
+        "pyproject.toml",
+        ".coveragerc",
+        "setup.cfg",
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+    }
+)
+_COV_FAIL_UNDER_RE = re.compile(r"--cov-fail-under(?:=|\s+)(\d+(?:\.\d+)?)")
+
+
+def _parse_number(raw: object) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str):
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _cov_fail_under_in_opts(opts: object) -> float | None:
+    tokens: list[str] | None = None
+    if isinstance(opts, list) and all(isinstance(x, str) for x in opts):
+        tokens = opts
+    elif isinstance(opts, str):
+        try:
+            tokens = shlex.split(opts)
+        except ValueError:
+            matches = _COV_FAIL_UNDER_RE.findall(opts)
+            return _parse_number(matches[-1]) if matches else None
+    if tokens is None:
+        return None
+    found: float | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("--cov-fail-under="):
+            parsed = _parse_number(tok.partition("=")[2])
+            if parsed is not None:
+                found = parsed
+        elif tok == "--cov-fail-under" and i + 1 < len(tokens):
+            parsed = _parse_number(tokens[i + 1])
+            if parsed is not None:
+                found = parsed
+            i += 1
+        i += 1
+    return found
+
+
+def _coverage_limits(filename: str, text: str | None) -> dict[str, float]:
+    if not text:
+        return {}
+    out: dict[str, float] = {}
+    if filename.endswith(".toml"):
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return {}
+        if filename == "pyproject.toml":
+            tool = data.get("tool", {})
+            if isinstance(tool, dict):
+                cov = tool.get("coverage", {})
+                if isinstance(cov, dict) and isinstance(cov.get("report"), dict):
+                    val = _parse_number(cov["report"].get("fail_under"))
+                    if val is not None:
+                        out["fail_under"] = val
+                pt = tool.get("pytest", {})
+                if isinstance(pt, dict) and isinstance(pt.get("ini_options"), dict):
+                    opt = _cov_fail_under_in_opts(pt["ini_options"].get("addopts"))
+                    if opt is not None:
+                        out["--cov-fail-under"] = opt
+        else:
+            pt = data.get("pytest", {})
+            if isinstance(pt, dict):
+                opt = _cov_fail_under_in_opts(pt.get("addopts"))
+                if opt is not None:
+                    out["--cov-fail-under"] = opt
+        return out
+
+    cp = configparser.RawConfigParser(inline_comment_prefixes=("#", ";"), strict=False)
+    try:
+        cp.read_string(text)
+    except configparser.Error:
+        return {}
+    cov_section = "report" if filename == ".coveragerc" else "coverage:report"
+    if cp.has_option(cov_section, "fail_under"):
+        val = _parse_number(cp.get(cov_section, "fail_under"))
+        if val is not None:
+            out["fail_under"] = val
+    pytest_section = "tool:pytest" if filename == "setup.cfg" else "pytest"
+    if cp.has_option(pytest_section, "addopts"):
+        opt = _cov_fail_under_in_opts(cp.get(pytest_section, "addopts"))
+        if opt is not None:
+            out["--cov-fail-under"] = opt
+    return out
+
+
+def _limit_line(text: str | None, key: str) -> int:
+    if not text:
+        return 1
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith(("#", ";")):
+            continue
+        if key in line:
+            return lineno
+    return 1
+
+
+def _fmt_limit(value: float) -> str:
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def _coverage_limit_findings(ctx: CheckContext) -> Iterator[Finding]:
+    root = ctx.changes.root
+    base = ctx.changes.base
+    if root is None or base is None:
+        return
+    cov_paths = sorted(p for p in ctx.touched_paths() if PurePosixPath(p).name in COVERAGE_CONFIG_FILES)
+    if not cov_paths:
+        return
+    blobs = gitdiff.read_blobs(root, (f"{base}:{p}" for p in cov_paths))
+    staged_texts = (
+        ctx.index.staged_tree.read(cov_paths, ctx.config.max_file_bytes)
+        if ctx.changes.staged and ctx.index.staged_tree is not None
+        else None
+    )
+    before_by_path: dict[str, dict[str, float]] = {}
+    after_by_path: dict[str, dict[str, float]] = {}
+    after_texts: dict[str, str | None] = {}
+    for p in cov_paths:
+        name = PurePosixPath(p).name
+        raw_before = blobs.get(f"{base}:{p}")
+        before_text = raw_before.decode("utf-8-sig", errors="replace") if raw_before is not None else None
+        if staged_texts is not None:
+            after_text = staged_texts.get(p)
+        else:
+            target = root / p
+            try:
+                after_text = target.read_text(encoding="utf-8-sig", errors="replace") if target.is_file() else None
+            except OSError:
+                after_text = None
+        after_texts[p] = after_text
+        before_by_path[p] = _coverage_limits(name, before_text)
+        after_by_path[p] = _coverage_limits(name, after_text)
+
+    hint = "Keep the coverage limit, or add tests to meet it instead of lowering the threshold."
+    for p in cov_paths:
+        for key, old_val in before_by_path[p].items():
+            new_val = after_by_path[p].get(key)
+            if new_val is not None:
+                if new_val < old_val:
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        p,
+                        _limit_line(after_texts[p], key),
+                        f"coverage limit `{key}` was lowered ({_fmt_limit(old_val)} -> {_fmt_limit(new_val)})",
+                        hint,
+                        key,
+                    )
+                continue
+            if old_val <= 0:
+                continue
+            sibling_after = [
+                after_by_path[other][key]
+                for other in cov_paths
+                if other != p and PurePosixPath(other).parent == PurePosixPath(p).parent and key in after_by_path[other]
+            ]
+            if sibling_after:
+                best = max(sibling_after)
+                if best >= old_val:
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    p,
+                    1,
+                    f"coverage limit `{key}` was lowered ({_fmt_limit(old_val)} -> {_fmt_limit(best)})",
+                    hint,
+                    key,
+                )
+                continue
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                p,
+                _limit_line(after_texts[p], key),
+                f"coverage limit `{key}` was removed (was {_fmt_limit(old_val)})",
+                hint,
+                key,
+            )
 
 
 def _is_test_file(path: str) -> bool:
@@ -311,11 +517,12 @@ def _unconditional_skip_mark(sym: Symbol, mark: str) -> bool:
 
 
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: deleted tests, new skips, removed assertions.
+    """WC403: deleted tests, new skips, removed assertions, lowered coverage limits.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
     """
+    yield from _coverage_limit_findings(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
