@@ -2,9 +2,14 @@
 
 [![CI](https://github.com/NAMAN-VERMA-02/wirecheck/actions/workflows/ci.yml/badge.svg)](https://github.com/NAMAN-VERMA-02/wirecheck/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/wirecheck)](https://pypi.org/project/wirecheck/) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue) ![zero deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen) ![License](https://img.shields.io/github/license/NAMAN-VERMA-02/wirecheck)
 
-<p align="center"><img src="https://raw.githubusercontent.com/NAMAN-VERMA-02/wirecheck/main/docs/img/hero.svg" alt="Four wires run from the code an agent wrote to the repository. All four are broken: a method that does not exist, a wrong keyword, a module nobody registered, a failed test run. After the fixes every wire is connected." width="880"></p>
+**Your AI coding agent says "Done. All tests pass." wirecheck checks if that is true.**
 
-**Your coding agent says "Done. All tests pass." wirecheck checks whether that is true, and whether the new code is connected to the rest of your Python repo.**
+<p align="center"><img src="https://raw.githubusercontent.com/NAMAN-VERMA-02/wirecheck/main/docs/img/demo.gif" alt="Terminal demo. The agent said it was done. wirecheck check reports two errors: a call to find_by_email, which does not exist, with the hint get_by_email, and a test that is now skipped. After the fix the same command reports no findings." width="880"></p>
+
+<p align="center"><sub>Real output of wirecheck 0.5.0 on a small example repo with two planted mistakes.</sub></p>
+
+It finds calls to code that does not exist, callers that a change broke, new files that nothing uses, and tests that
+were skipped or never run. It works on Python repos: as a hook in your coding agent, in Git, or on pull requests.
 
 No model calls, no API key, no dependencies. Your code is parsed, never executed.
 
@@ -20,6 +25,8 @@ No model calls, no API key, no dependencies. Your code is parsed, never executed
 Python 3.11+ and Git.
 
 ## 🔍 What it catches
+
+<p align="center"><img src="https://raw.githubusercontent.com/NAMAN-VERMA-02/wirecheck/main/docs/img/hero.svg" alt="Four wires run from the code an agent wrote to the repository. All four are broken: a method that does not exist, a wrong keyword, a module nobody registered, a failed test run. After the fixes every wire is connected." width="880"></p>
 
 The new code is compared with the whole project, including files that the agent never opened.
 
@@ -359,13 +366,19 @@ Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`).
 * Very large monorepos are slow on the first run. The Azure SDK took about 3 minutes and 5 GB; memory use was
   lowered since then, but that repo has not been measured again.
 
+## 💬 Feedback
+
+Using wirecheck on your own project?
+
+- **It flagged correct code?** [Report the false alarm](https://github.com/NAMAN-VERMA-02/wirecheck/issues/new?template=false_positive.md). This helps the most.
+- **Anything else?** Tell us [in the feedback thread](https://github.com/NAMAN-VERMA-02/wirecheck/discussions/60) what worked, what was confusing, and what would make you keep using it.
+
+If wirecheck caught a real mistake in your repo, a star helps other people find it.
+
 ## 🤝 Contributing
 
 Small, clear issues are waiting: [good first issues](https://github.com/NAMAN-VERMA-02/wirecheck/issues?q=is%3Aissue+state%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee).
 Comment on one and it is yours. [CONTRIBUTING.md](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/CONTRIBUTING.md) has the setup.
-
-Did wirecheck flag correct code? [Tell us](https://github.com/NAMAN-VERMA-02/wirecheck/issues/new?template=false_positive.md),
-that helps the most. Anything else you liked or missed: [feedback](https://github.com/NAMAN-VERMA-02/wirecheck/discussions/60).
 
 These people have code in wirecheck. Thank you.
 
