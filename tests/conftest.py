@@ -14,6 +14,14 @@ def isolate_git_discovery(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def user_cache(tmp_path_factory, monkeypatch):
+    """Caches live in the user's folder; keep the real one out of the tests."""
+    folder = str(tmp_path_factory.mktemp("cache"))
+    monkeypatch.setenv("LOCALAPPDATA", folder)
+    monkeypatch.setenv("XDG_CACHE_HOME", folder)
+
+
+@pytest.fixture(autouse=True)
 def claude_home(tmp_path_factory, monkeypatch):
     """An empty Claude Code folder, so that no test reads the real logs or settings."""
     home = tmp_path_factory.mktemp("claude")

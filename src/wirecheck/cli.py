@@ -49,6 +49,18 @@ def _load_config(root: Path, *, staged: bool = False):
         raise UsageError(str(exc).removeprefix("wirecheck: ")) from exc
 
 
+def _settings_from_base(root: Path, base: str | None):
+    from .config import config_before
+
+    try:
+        cfg, changed = config_before(root, base)
+    except SystemExit as exc:
+        raise UsageError(str(exc).removeprefix("wirecheck: ")) from exc
+    if changed:
+        print("wirecheck: this change edits wirecheck's own settings; the ones from before are used", file=sys.stderr)
+    return cfg
+
+
 def _use_color(args: argparse.Namespace, stream) -> bool:
     if args.color is not None:
         return args.color
@@ -132,7 +144,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     if args.transcript and not Path(args.transcript).is_file():
         raise UsageError(f"--transcript: no such file: {args.transcript}")
     try:
-        cfg = _load_config(root, staged=args.staged)
+        cfg = (
+            _settings_from_base(root, args.base) if args.settings_from_base else _load_config(root, staged=args.staged)
+        )
         fail_on = args.fail_on or str(cfg.fail_on)
         select = _rule_set(args.select, "--select")
         ignore = _rule_set(args.ignore, "--ignore")
@@ -415,6 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("check", help="check a change against the project's contracts")
     c.add_argument("paths", nargs="*", help="only check these repo-relative paths")
     c.add_argument("--base", help="git revision to compare against (default: HEAD; merge base is used)")
+    c.add_argument(
+        "--settings-from-base",
+        action="store_true",
+        help="use wirecheck's settings from before the change, so that the change cannot loosen them (for CI)",
+    )
     c.add_argument("--staged", action="store_true", help="check staged changes (for pre-commit)")
     c.add_argument("--files", nargs="+", metavar="FILE", help="no git: treat these files as entirely new")
     c.add_argument("--format", choices=FORMATS, default="text")
