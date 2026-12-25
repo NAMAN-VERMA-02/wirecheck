@@ -780,6 +780,27 @@ _LABEL = {
 }
 
 
+def _claim_subject(claim: Claim) -> str:
+    """Stable identifier for what is claimed, independent of the sentence wording."""
+    if claim.kind == "docs":
+        target = (
+            "docstring"
+            if claim.target.startswith("docstring")
+            else "docs"
+            if claim.target == "documentation"
+            else claim.target
+        )
+        return f"docs:{target}" if target else "docs"
+    if claim.kind == "file":
+        target = claim.target.lower().removeprefix("./").lstrip("/")
+        return f"file:remove:{target}" if claim.verb == "remove" else f"file:{target}"
+    if claim.kind == "symbol":
+        if claim.verb == "rename":
+            return f"symbol:rename:{claim.target}->{claim.target2}"
+        return f"symbol:{claim.verb}:{claim.target}"
+    return claim.kind
+
+
 def check_report(message: str, ev: Evidence, *, path: str = MESSAGE_PATH) -> tuple[list[Verdict], list[Finding]]:
     """Verdicts for every claim in `message`, and findings for the failing ones."""
     verdicts = [verify(c, ev) for c in extract_claims(message)]
@@ -803,7 +824,7 @@ def check_report(message: str, ev: Evidence, *, path: str = MESSAGE_PATH) -> tup
                 line=v.claim.line,
                 message=f'report says "{quote}" ({_LABEL[v.claim.kind]}), but {v.evidence}',
                 hint=hint,
-                symbol=v.claim.target,
+                symbol=_claim_subject(v.claim),
             )
         )
     return verdicts, findings

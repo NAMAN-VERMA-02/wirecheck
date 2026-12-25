@@ -442,3 +442,64 @@ def test_deleted_module_hint_names_the_new_module_that_defines_the_name(tmp_path
     repo.delete("app/a.py").write({"app/c.py": "def f(x):\n    y = x\n    return y\n"})
     (hit,) = [f for f in findings_for(repo.check(), "WC203") if f.path == "app/b.py"]
     assert "deletes" in hit.message and "from app.c import f" in hit.hint
+
+
+# WC201: dataclasses.replace / _replace ----------------------------------------------
+def _replace_use(imports: str, body: str) -> dict:
+    return _append("app/api.py", f"{imports}\n\n\ndef bump(p: Point):\n    return {body}\n")
+
+
+def test_wc201_replace_with_unknown_field_is_flagged(repo):
+    repo.write(_replace_use("from dataclasses import replace", "replace(p, z=1)"))
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "no field `z`" in hit.message and "replace" in hit.message
+
+
+def test_wc201_replace_through_module_alias_is_flagged(repo):
+    repo.write(_replace_use("import dataclasses as dc", "dc.replace(p, z=1)"))
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "no field `z`" in hit.message
+
+
+def test_wc201_replace_with_valid_field_is_silent(repo):
+    repo.write(_replace_use("from dataclasses import replace", "replace(p, y=1)"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_replace_on_unknown_type_is_silent(repo):
+    repo.write(_append("app/api.py", "from dataclasses import replace\n\n\ndef bump(p):\n    return replace(p, z=1)\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_replace_that_is_not_dataclasses_replace_is_silent(repo):
+    other = "def replace(obj, **kw):\n    return obj\n"
+    repo.write(_replace_use(other, "replace(p, z=1)"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_namedtuple_replace_with_unknown_field_is_flagged(repo):
+    extra = "from typing import NamedTuple\n\n\nclass Pair(NamedTuple):\n    a: int\n    b: int\n"
+    body = "def swap(p: Pair):\n    return p._replace(c=1)\n"
+    repo.write(_append("app/api.py", f"{extra}\n\n{body}"))
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "no field `c`" in hit.message and "_replace" in hit.message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def f(p: Own):\n    return p._replace(b=2)\n",
+        "def f(p: Point):\n    if isinstance(p, Point3):\n        return replace(p, z=2)\n    return p\n",
+        "def f(p: Point):\n    def replace(o, **kw):\n        return o\n\n    return replace(p, z=2)\n",
+        "def f(p: Point, replace):\n    return replace(p, xx=2)\n",
+    ],
+    ids=["own-method", "subclass-field", "local-function", "parameter"],
+)
+def test_wc201_correct_replace_calls_are_silent(repo, body):
+    classes = (
+        "from dataclasses import dataclass, replace\n\n\n"
+        "@dataclass\nclass Point3(Point):\n    z: int = 0\n\n\n"
+        "@dataclass\nclass Own:\n    a: int\n\n    def _replace(self, **kw):\n        return self\n\n\n"
+    )
+    repo.write(_append("app/api.py", classes + body))
+    assert not findings_for(repo.check(), "WC201")
