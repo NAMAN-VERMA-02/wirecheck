@@ -467,6 +467,121 @@ def test_uninstall_git_not_a_repo(tmp_path):
         hooks.uninstall_git(tmp_path)
 
 
+AGENTS = [
+    (hooks.install_claude, hooks.uninstall_claude, ".claude/settings.json"),
+    (hooks.install_gemini, hooks.uninstall_gemini, ".gemini/settings.json"),
+    (hooks.install_cursor, hooks.uninstall_cursor, ".cursor/hooks.json"),
+]
+
+
+@pytest.mark.parametrize("command", ["wirecheck", "uvx wirecheck", "'/opt/my env/python' -P -m wirecheck"])
+@pytest.mark.parametrize("install,uninstall,name", AGENTS)
+def test_uninstall_gives_back_the_file_from_before_install(repo, install, uninstall, name, command):
+    path = repo / name
+    path.parent.mkdir()
+    events = {"stop": [{"command": "mine"}], "Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}
+    before = json.dumps({"version": 1, "other": "नाम", "hooks": events}, ensure_ascii=False, indent=2) + "\n"
+    path.write_bytes(before.encode())
+    install(repo, command=command)
+    installed = path.read_bytes()
+    res = uninstall(repo)
+    assert res.changed and res.backup.read_bytes() == installed
+    assert path.read_bytes() == before.encode()
+    assert not uninstall(repo).changed
+    assert path.read_bytes() == before.encode()
+
+
+@pytest.mark.parametrize("install,uninstall,name", AGENTS)
+def test_uninstall_after_install_on_a_new_file(repo, install, uninstall, name):
+    install(repo, command="wirecheck")
+    uninstall(repo)
+    assert "wirecheck" not in (repo / name).read_text()
+    assert "hooks" not in json.loads((repo / name).read_text())
+
+
+@pytest.mark.parametrize("install,uninstall,name", AGENTS)
+def test_uninstall_without_a_file_creates_none(repo, install, uninstall, name):
+    assert not uninstall(repo).changed
+    assert not (repo / name).parent.exists()
+
+
+def test_uninstall_claude_keeps_every_other_character(repo):
+    path = repo / ".claude" / "settings.json"
+    path.parent.mkdir()
+    before = (
+        '\ufeff{\r\n\t"limit": 1.50,  "name": "\\u00e9 } ] ,",\r\n'
+        '\t"hooks": {"Stop": [ {"hooks": [%s{"command": "mine"}%s]} ],\r\n'
+        '\t\t"PostToolUse": [{"command": "first"}%s, {"command": "last"}]}\r\n}'
+    )
+    ours = '{"type": "command", "command": "wirecheck hook claude-stop"}'
+    post = '{"hooks": [{"command": "python3 -m wirecheck hook claude-post-tool"}]}'
+    path.write_bytes((before % (ours + ", ", ", " + ours, ", " + post)).encode())
+    assert hooks.uninstall_claude(repo).changed
+    assert path.read_bytes() == (before % ("", "", "")).encode()
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["wirecheck hook claude-stop || true", "ruff check && wirecheck hook claude-stop", "my-wirecheck hook claude-stop"],
+)
+def test_uninstall_leaves_commands_that_wirecheck_did_not_write(repo, command):
+    path = repo / ".claude" / "settings.json"
+    path.parent.mkdir()
+    before = json.dumps({"hooks": {"Stop": [{"hooks": [{"command": command}]}]}}).encode()
+    path.write_bytes(before)
+    assert not hooks.uninstall_claude(repo).changed
+    assert path.read_bytes() == before
+
+
+def test_uninstall_knows_the_powershell_form(repo):
+    path = repo / ".gemini" / "settings.json"
+    path.parent.mkdir()
+    command = "& 'C:\\Program Files\\python.exe' -P -m wirecheck hook gemini-after-agent"
+    path.write_text(json.dumps({"hooks": {"AfterAgent": [{"hooks": [{"command": command}]}]}}))
+    assert hooks.uninstall_gemini(repo).changed
+    assert json.loads(path.read_text()) == {}
+
+
+def test_uninstall_statusline(tmp_path):
+    path = tmp_path / "settings.json"
+    before = '{\n  "model": "x"\n}\n'
+    path.write_text(before)
+    hooks.install_statusline(tmp_path, command="wirecheck")
+    assert hooks.uninstall_statusline(tmp_path).changed
+    assert path.read_text() == before
+    assert not hooks.uninstall_statusline(tmp_path).changed
+
+
+def test_uninstall_leaves_another_status_line(tmp_path):
+    path = tmp_path / "settings.json"
+    before = '{"statusLine": {"type": "command", "command": "mine.sh | wirecheck statusline"}}'
+    path.write_text(before)
+    assert not hooks.uninstall_statusline(tmp_path).changed
+    assert path.read_text() == before
+
+
+@pytest.mark.parametrize("target", ["claude", "gemini", "cursor", "statusline"])
+def test_uninstall_cli(repo, tmp_path_factory, monkeypatch, capsys, target):
+    from wirecheck import cli
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path_factory.mktemp("home")))
+    assert cli.main(["install", target, "--root", str(repo)]) == 0
+    assert cli.main(["uninstall", target, "--root", str(repo)]) == 0
+    assert "removed" in capsys.readouterr().out
+    assert cli.main(["uninstall", target, "--root", str(repo)]) == 0
+    assert "nothing to remove" in capsys.readouterr().out
+
+
+def test_uninstall_refuses_broken_json(repo, capsys):
+    from wirecheck import cli
+
+    path = repo / ".claude" / "settings.json"
+    path.parent.mkdir()
+    path.write_text("{ nope")
+    assert cli.main(["uninstall", "claude", "--root", str(repo)]) == 2
+    assert path.read_text() == "{ nope"
+
+
 def test_install_git_not_a_repo(tmp_path):
     with pytest.raises(ValueError):
         hooks.install_git(tmp_path, command="wirecheck")

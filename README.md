@@ -166,11 +166,13 @@ Other claims ("added tests", "created `retry.py`", "no breaking changes") are ch
 | --- | --- |
 | **Claude Code, Gemini CLI, Cursor** | `wirecheck install claude`, `gemini` or `cursor`: a fast check after every edit, and a full one before the agent stops, also of what it has committed. Cursor is asked to fix the errors only once. |
 | **Codex and other MCP clients** | `wirecheck mcp`: four tools (check, context, contracts, lookup) |
-| **Git** | `wirecheck install git`, or the pre-commit framework (below): checks what you commit. `wirecheck uninstall git` removes the hook again and puts back the one it replaced. |
+| **Git** | `wirecheck install git`, or the pre-commit framework (below): checks what you commit |
 | **Pull requests** | the GitHub Action (below): marks the lines and uploads SARIF |
 | **By hand** | `wirecheck check` with common selection and output options such as `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|junit\|markdown` |
 
 A loop guard lets the agent stop when it truly cannot fix an error.
+
+`wirecheck uninstall` with `claude`, `gemini`, `cursor`, `statusline` or `git` removes what `install` wrote and leaves the rest as it was. For git it also puts back the hook that was replaced.
 
 <details>
 <summary><b>pre-commit</b></summary>
