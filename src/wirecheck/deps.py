@@ -170,7 +170,7 @@ def _setuptools_requirement_files(pyproject: str) -> list[str]:
     return out
 
 
-_TOX_FACTOR_RE = re.compile(r"^[A-Za-z0-9_.,!-]+\s*:(?!//)\s*(.+)$")
+_TOX_FACTOR_RE = re.compile(r"^[A-Za-z0-9_.,!{}-]+\s*:(?!//)\s*(.+)$")
 _TOX_SUBST_RE = re.compile(r"^\{\[([^\]]+)\]([^}]+)\}$")
 _PIP_VALUE_FLAGS = frozenset(
     {

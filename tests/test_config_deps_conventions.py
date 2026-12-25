@@ -631,6 +631,8 @@ def test_tox_ini_dependencies_factors_and_includes_are_declared(tmp_path):
                     py312: requests>=2
                     py311,py312: httpx>=0.27
                     !py310: polars
+                    py{313,314}: duckdb
+                    {lint,docs}: mkdocs
                     -r deps/extra.txt
                     -r{toxinidir}/deps/more
                     -c constraints.txt
@@ -646,8 +648,9 @@ def test_tox_ini_dependencies_factors_and_includes_are_declared(tmp_path):
     )
     names = declared_distributions(tmp_path)
     assert {"attrs", "pytest", "requests", "httpx", "polars", "click", "pyyaml", "ruff"} <= names
+    assert {"duckdb", "mkdocs"} <= names
     assert "constraints-txt" not in names
-    assert "py312" not in names
+    assert not {"py", "py312"} & names
 
 
 def test_noxfile_install_dependencies_and_includes_are_declared(tmp_path):
