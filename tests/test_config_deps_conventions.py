@@ -30,6 +30,21 @@ def test_every_rule_is_documented_and_numbered_by_family():
     assert set(ALL_RULES) >= DEFAULT_OFF
 
 
+@pytest.mark.parametrize("directory", ["dist", ".tox", ".nox"])
+def test_default_exclusions_apply_to_nested_outputs(tmp_path, directory):
+    cfg = Config(root=tmp_path)
+    assert cfg.is_excluded(f"{directory}/generated.py")
+    assert cfg.is_excluded(f"services/api/{directory}/lib/generated.py")
+    assert not cfg.is_excluded(f"services/api/{directory}_tools/module.py")
+
+
+@pytest.mark.parametrize("directory", ["build", "env"])
+def test_nested_source_package_is_checked(tmp_path, directory):
+    cfg = Config(root=tmp_path)
+    assert cfg.is_excluded(f"{directory}/generated.py")
+    assert not cfg.is_excluded(f"app/{directory}/__init__.py")
+
+
 def test_rule_enabled_defaults_and_overrides(tmp_path):
     cfg = Config(root=tmp_path)
     assert cfg.rule_enabled("WC101") and not cfg.rule_enabled("WC506")
