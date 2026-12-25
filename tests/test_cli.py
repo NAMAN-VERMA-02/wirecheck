@@ -357,6 +357,7 @@ def test_a_report_never_fails_on_letters_the_console_lacks(project, fmt):
         return proc.stdout
 
     out, utf8 = run("cp1252"), run("utf-8")
+    run("cp1252:surrogateescape")  # what Python uses for a pipe on Windows when nothing is set
     if fmt in ("json", "sarif", "gitlab"):
         assert out.isascii() and "नाम" in str(json.loads(out))
     elif fmt == "junit":

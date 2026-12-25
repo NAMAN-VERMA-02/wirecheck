@@ -391,7 +391,7 @@ def _escape_unprintable(stream) -> None:
     A pipe on Windows uses a legacy code page such as cp1252. JSON, SARIF, GitLab and JUnit reports are pure ASCII
     already. An error handler that the user chose (`PYTHONIOENCODING=cp1252:replace`) stays.
     """
-    if isinstance(stream, io.TextIOWrapper) and stream.errors == "strict":
+    if isinstance(stream, io.TextIOWrapper) and stream.errors in ("strict", "surrogateescape"):  # Windows pipes: either
         stream.reconfigure(errors="backslashreplace")
 
 
