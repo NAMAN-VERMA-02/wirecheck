@@ -262,6 +262,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                 role == "user"
                 and msg.get("role", "user") == "user"
                 and not entry.get("isMeta")
+                and not entry.get("isCompactSummary")
                 and (
                     isinstance(content, str)
                     or (

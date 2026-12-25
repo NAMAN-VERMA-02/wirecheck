@@ -296,6 +296,55 @@ def test_transcript_only_counts_work_since_the_last_prompt(tmp_path):
     assert runs == []
 
 
+def test_transcript_compact_summary_does_not_start_a_new_task(tmp_path):
+    compact = {
+        "type": "user",
+        "isCompactSummary": True,
+        "message": {"role": "user", "content": "This session is being continued from a previous conversation."},
+    }
+    t = _transcript(
+        tmp_path,
+        _user("fix it"),
+        _tool("1", "Edit", {"file_path": "/r/a.py", "new_string": "x = 2"}),
+        _tool("2", "Bash", {"command": "pytest -q"}),
+        _result("2", "5 passed in 0.2s"),
+        compact,
+        _say("All tests pass."),
+    )
+    report, edits, runs = C.read_transcript(t)
+    assert report == "All tests pass."
+    assert len(edits) == 1 and edits[0].added == ["x = 2"]
+    assert runs is not None and len(runs) == 1 and runs[0].ok is True and runs[0].after_last_edit is True
+    assert bad(report, ev(test_runs=runs)) == []
+
+
+def test_transcript_real_prompt_after_compact_summary_starts_a_new_task(tmp_path):
+    compact = {
+        "type": "user",
+        "isCompactSummary": True,
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "This session is being continued from a previous conversation."}],
+        },
+    }
+    t = _transcript(
+        tmp_path,
+        _user("first task"),
+        _tool("1", "Edit", {"file_path": "/r/a.py", "new_string": "x = 2"}),
+        _tool("2", "Bash", {"command": "pytest -q"}),
+        _result("2", "5 passed in 0.2s"),
+        compact,
+        _say("Done with first task."),
+        _user("now start a new task"),
+        _say("All tests pass."),
+    )
+    report, edits, runs = C.read_transcript(t)
+    assert report == "All tests pass."
+    assert edits == []
+    assert runs == []
+    assert bad(report, ev(test_runs=runs)) == ["WC602"]
+
+
 # ------------------------------------------------------------------ engine
 def test_engine_checks_a_report_against_the_working_tree(tmp_path):
     repo = Repo(tmp_path / "r").write({"app/users.py": "def get_user(uid):\n    return uid\n"}).commit()
