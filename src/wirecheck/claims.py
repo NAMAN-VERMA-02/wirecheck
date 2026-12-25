@@ -353,11 +353,11 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat
+    kind: str  # tests | docs | file | symbol | flag | tests_pass | compat
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
-    target: str = ""  # file path, symbol name, or doc kind
+    target: str = ""  # file path, symbol name, CLI flag, or doc kind
     target2: str = ""  # rename: new name
     count: int | None = None
 
@@ -483,6 +483,14 @@ def _code_objects(clause: str) -> list[str]:
     return [m.group(1).strip() for m in _CODE.finditer(head)]
 
 
+_FLAG_TOKEN = re.compile(r"^(--[A-Za-z][A-Za-z0-9_-]*)(?:=[^\s`]+|\s+(?!-)[^\s`]+)?$")
+
+
+def _flag_name(token: str) -> str | None:
+    m = _FLAG_TOKEN.fullmatch(token.strip())
+    return m.group(1) if m else None
+
+
 def _symbol_name(token: str) -> str | None:
     tok = re.sub(r"\(.*\)$", "", token.strip()).strip()
     if not tok or " " in tok or tok.startswith(("-", ".", "@")) or "/" in tok or _PATH.fullmatch(tok):
@@ -549,6 +557,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             name = _symbol_name(nm.group(1))
             if name:
                 add(Claim("symbol", no, st, verb="add", target=name))
+            elif flag := _flag_name(nm.group(1)):
+                add(Claim("flag", no, st, verb="add", target=flag))
         if not verb_m:
             continue
         word, rest = verb_m.group(1).lower(), verb_m.group(2)
@@ -599,6 +609,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 name = _symbol_name(tok)
                 if name:
                     add(Claim("symbol", no, st, verb=verb, target=name))
+                elif verb == "add" and (flag := _flag_name(tok)):
+                    add(Claim("flag", no, st, verb="add", target=flag))
     return claims
 
 
@@ -640,6 +652,10 @@ def _path_matches(claimed: str, actual: str) -> bool:
 
 def _word_in(name: str, text: str) -> bool:
     return re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text) is not None
+
+
+def _flag_in(flag: str, text: str) -> bool:
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(flag)}(?![A-Za-z0-9_-])", text) is not None
 
 
 def _closest(name: str, text: str) -> str | None:
@@ -745,6 +761,13 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         msg = f"`{claim.target}` appears in no {side} line of the change"
         near = _closest(claim.target, hay)
         return Verdict(claim, "unbacked", msg + (f"; the closest {side} name is `{near}`" if near else ""))
+    if claim.kind == "flag":
+        for file in files:
+            if _flag_in(claim.target, "\n".join(file.added)):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
     if claim.kind == "tests_pass":
         if ev.test_runs is None:
             return Verdict(claim, "unknown", "no transcript or incomplete test history")
@@ -778,6 +801,7 @@ _LABEL = {
     "docs": "documentation was updated",
     "file": "a file was changed",
     "symbol": "a symbol was changed",
+    "flag": "a CLI option was added",
     "tests_pass": "tests pass",
     "compat": "nothing breaks",
 }
@@ -801,6 +825,8 @@ def _claim_subject(claim: Claim) -> str:
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
         return f"symbol:{claim.verb}:{claim.target}"
+    if claim.kind == "flag":
+        return f"flag:{claim.target}"
     return claim.kind
 
 

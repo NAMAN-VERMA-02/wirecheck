@@ -141,6 +141,37 @@ def test_a_dotted_symbol_name_is_still_a_symbol():
     assert kinds("Added `cart.total`") == [("symbol", "add", "total")]
 
 
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("Added a `--verbose` flag", "--verbose"),
+        ("Added `--dry-run` to the CLI", "--dry-run"),
+        ("Added `--timeout <seconds>` option", "--timeout"),
+        ("Added `--format=json` flag", "--format"),
+        ("A new `--strict` flag fails on warnings", "--strict"),
+    ],
+)
+def test_added_cli_flag_is_extracted_as_a_claim(message, expected):
+    assert kinds(message) == [("flag", "add", expected)]
+
+
+def test_usage_mention_of_cli_flag_is_not_a_claim():
+    assert kinds("Run it with `--verbose`") == []
+    assert kinds("Run `tool --dry-run` to preview changes") == []
+    assert kinds("Will add `--verbose` later") == []
+
+
+def test_cli_flag_claim_requires_exact_option_in_added_lines():
+    exact = C.FileDiff("cli.py", added=['parser.add_argument("--verbose", action="store_true")'])
+    different = C.FileDiff("cli.py", added=['parser.add_argument("--verbose-log", action="store_true")'])
+    removed = C.FileDiff("cli.py", removed=['parser.add_argument("--verbose", action="store_true")'])
+
+    assert bad("Added a `--verbose` flag", ev(exact)) == []
+    assert bad("Added a `--verbose` flag", ev(different)) == ["WC601"]
+    assert bad("Added a `--verbose` flag", ev(removed)) == ["WC601"]
+    assert bad("Added `--timeout <seconds>`", ev(C.FileDiff("cli.py", added=['p.add_argument("--timeout")']))) == []
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
