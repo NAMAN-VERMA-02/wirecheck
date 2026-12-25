@@ -108,6 +108,35 @@ def test_backticked_paths_without_combining_marks_keep_the_path_match():
     assert bad("Updated `--config=ruff.toml`", ev(C.FileDiff("ruff.toml", added=["a = 1"]))) == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "web/Cart.vue",
+        "web/Cart.svelte",
+        "notebooks/demo.ipynb",
+        "proto/cart.proto",
+        "infra/main.tf",
+        "config/pom.xml",
+        "build.gradle",
+        "data/cart.csv",
+        "schema/cart.graphql",
+        "scripts/deploy.ps1",
+        "assets/logo.svg",
+        ".env.example",
+    ],
+)
+def test_more_file_endings_are_paths_in_claims(name):
+    assert kinds(f"Created `{name}`") == [("file", "add", name)]
+
+
+def test_a_file_name_without_a_folder_is_not_a_symbol():
+    assert kinds("Added `Cart.vue`") == [("file", "add", "Cart.vue")]
+
+
+def test_a_dotted_symbol_name_is_still_a_symbol():
+    assert kinds("Added `cart.total`") == [("symbol", "add", "total")]
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
