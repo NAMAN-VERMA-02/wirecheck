@@ -220,6 +220,46 @@ def test_wc302_silent_when_named_in_config(repo):
     assert not findings_for(repo.check(), "WC302")
 
 
+@pytest.mark.parametrize(
+    "config_path, config_body",
+    [
+        ("serverless.yml", "functions:\n  pay:\n    handler: app/fn.handler\n"),
+        ("deploy.json", '{"functions": {"pay": {"handler": "app/fn.handler"}}}\n'),
+    ],
+)
+def test_wc302_silent_when_named_as_slash_handler_in_yaml_or_json(repo, config_path, config_body):
+    repo.write(
+        {
+            config_path: config_body,
+            "app/fn.py": "def handler(event, context):\n    return {'ok': True}\n",
+        }
+    )
+    res = repo.check()
+    assert not findings_for(res, "WC302")
+    assert not findings_for(res, "WC301")
+
+
+def test_wc302_still_reports_when_yaml_only_has_docs_path_or_url(repo):
+    from wirecheck.config import load_config
+    from wirecheck.index import build_index
+
+    repo.write(
+        {
+            "serverless.yml": (
+                "docs: docs/readme.md\nguide: app/readme.md\nhomepage: https://example.com/app/fn.handler\n"
+            ),
+            "app/readme.py": "def md():\n    return 'doc'\n",
+            "app/fn.py": "def handler(event, context):\n    return {'ok': True}\n",
+        }
+    )
+    idx = build_index(repo.root, load_config(repo.root), use_cache=False)
+    assert not idx.config_mentions("docs.readme")
+    assert not idx.config_mentions("app.readme")
+    assert not idx.config_mentions("app.fn")
+    symbols = {f.symbol for f in findings_for(repo.check(), "WC302")}
+    assert {"app.readme", "app.fn"} <= symbols
+
+
 # WC303 ------------------------------------------------------------------------------
 def test_wc303_handler_not_registered_in_hub(repo):
     repo.write({"app/handlers/archive.py": "def handle(): return 'archive'\n"})

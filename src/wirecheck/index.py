@@ -41,10 +41,21 @@ from .model import (
 from .pyparse import parse_module
 
 _CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf", ".ipynb"}  # notebooks import code too
+_HANDLER_CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
+_CONFIG_SLASH_HANDLER_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:@-])"
+    r"([A-Za-z_][A-Za-z0-9_]*+(?:/[A-Za-z_][A-Za-z0-9_]*+)++)\.([A-Za-z_][A-Za-z0-9_]*+)"
+    r"(?![A-Za-z0-9_./:-])"
+)
+_NON_SYMBOL_EXTS = {
+    "cfg", "conf", "css", "csv", "env", "gif", "gz", "htm", "html", "ico", "ini", "jpeg", "jpg",
+    "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
+    "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
+}  # fmt: skip
 _CACHE_SCHEMA = 29
 _MODULE_DUNDERS = {
     "__file__",
@@ -1225,6 +1236,13 @@ def build_index(
             except OSError:
                 continue
         index.config_refs.update(_CONFIG_IDENT_RE.findall(text))
+        if Path(rel).suffix.lower() in _HANDLER_CONFIG_SUFFIXES:
+            for mod_path, func in _CONFIG_SLASH_HANDLER_RE.findall(text):
+                if func.lower() in _NON_SYMBOL_EXTS:
+                    continue
+                mod = index.modules.get(mod_path.replace("/", ".")) or index.by_path.get(f"{mod_path}.py")
+                if mod is not None and (func in mod.symbols or func in mod.top_bound):
+                    index.config_refs.add(f"{mod.name}.{func}")
 
     index.stats = {"modules": len(index.by_path), "parsed": parsed, "cache_hits": hits}
     return index
