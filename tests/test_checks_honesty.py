@@ -405,6 +405,56 @@ def test_wc403_assertions_removed(repo):
     assert "2 -> 0" in f.message and f.severity.value == "error"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    return\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except AssertionError:\n        pass\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except:\n        pass\n",
+        "    with contextlib.suppress(AssertionError):\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n",
+    ],
+)
+def test_wc403_unreached_or_swallowed_assertions(repo, body):
+    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
+    repo.write({"tests/test_pay.py": text})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "2 -> 0" in f.message and f.severity.value == "error"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    if charge(0) == 0:\n        return\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except ValueError:\n        pass\n",
+        "    with contextlib.suppress(ValueError):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+    ],
+)
+def test_wc403_silent_for_reached_assertions(repo, body):
+    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
+    repo.write({"tests/test_pay.py": text})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    return\n    assert charge(1) == 100\n",
+        "    try:\n        assert charge(1) == 100\n    except AssertionError:\n        pass\n",
+        "    with contextlib.suppress(AssertionError):\n        assert charge(1) == 100\n",
+    ],
+)
+def test_wc403_silent_when_assertion_was_already_hidden(tmp_path, body):
+    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
+    repo = Repo(tmp_path).write({**BASE, "tests/test_pay.py": text}).commit()
+    repo.write({"tests/test_pay.py": text + "\n# touched\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_test_deleted(repo):
     text = dedent(BASE["tests/test_pay.py"])
     repo.write({"tests/test_pay.py": text[: text.index("def test_negative")]})
