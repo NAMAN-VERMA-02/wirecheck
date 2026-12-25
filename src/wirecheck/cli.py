@@ -387,6 +387,19 @@ def cmd_install(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from .hooks import uninstall_git
+
+    try:
+        res = uninstall_git(_root(args.root))
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    print(f"wirecheck: {res.message}")
+    if res.backup:
+        print(f"wirecheck: it had changes of its own, so a copy is at {res.backup}")
+    return EXIT_OK
+
+
 def cmd_hook(args: argparse.Namespace) -> int:
     from .hooks import run_hook
 
@@ -501,6 +514,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--force", action="store_true", help="git: replace an existing pre-commit hook")
     add_root(i)
     i.set_defaults(func=cmd_install)
+
+    u = sub.add_parser("uninstall", help="remove the git hook and put back the one it replaced")
+    u.add_argument("target", choices=("git",))
+    add_root(u)
+    u.set_defaults(func=cmd_uninstall)
 
     h = sub.add_parser("hook", help="run as an agent hook (reads the hook JSON on stdin)")
     h.add_argument(

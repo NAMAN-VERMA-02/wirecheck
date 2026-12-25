@@ -607,18 +607,79 @@ def _git_hooks_dir(root: Path) -> Path:
     return root / ".git" / "hooks"
 
 
+def _git_hook_script(command: str) -> str:
+    return (
+        "#!/bin/sh\n"
+        f"{GIT_HOOK_MARKER}: checks staged changes against the project's contracts.\n"
+        "# Skip once with `git commit --no-verify`.\n"
+        f"exec {command} check --staged\n"
+    )
+
+
+def _is_untouched_git_hook(text: str) -> bool:
+    """Whether `text` is exactly a hook that `install_git` writes, with any form of `wirecheck_command`."""
+    head, tail = _git_hook_script("\0").split("\0")
+    if not (text.startswith(head) and text.endswith(tail)):
+        return False
+    command = text[len(head) : -len(tail)]
+    if command in ("wirecheck", "uvx wirecheck"):
+        return True
+    try:
+        python = shlex.split(command)[0]
+    except (ValueError, IndexError):
+        return False
+    return command == f"{shlex.quote(python)} -P -m wirecheck"
+
+
+def _git_hook_to_restore(path: Path) -> Path | None:
+    """The newest backup of `path` that wirecheck did not write."""
+    numbered = []
+    for backup in path.parent.glob(f"{path.name}.bak*"):
+        suffix = backup.name.removeprefix(f"{path.name}.bak")
+        if backup.is_file() and (not suffix or suffix.isdecimal()):
+            # By number: copy2 keeps the old modification time, so that says nothing about age.
+            numbered.append((int(suffix or 1), backup))
+    for _, backup in sorted(numbered, reverse=True):
+        if GIT_HOOK_MARKER not in backup.read_text(encoding="utf-8", errors="replace"):
+            return backup
+    return None
+
+
+def uninstall_git(root: Path) -> InstallResult:
+    """Remove our pre-commit hook and put back the hook it replaced. A hook we did not write stays."""
+    if not (root / ".git").exists():
+        raise ValueError(f"{root} is not a git repository")
+    path = _git_hooks_dir(root) / "pre-commit"
+    if not path.exists():
+        return InstallResult(path, False, f"nothing to remove: there is no pre-commit hook at {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if GIT_HOOK_MARKER not in text:
+        return InstallResult(path, False, f"nothing to remove: {path} was not written by wirecheck")
+    kept = None
+    if not _is_untouched_git_hook(text):  # lines that the user added must not be lost
+        kept = path.with_name(path.name + ".removed")
+        n = 1
+        while kept.exists():
+            n += 1
+            kept = path.with_name(f"{path.name}.removed{n}")
+        shutil.copy2(path, kept)
+    previous = _git_hook_to_restore(path)
+    if previous:
+        os.replace(previous, path)
+        message = f"removed the wirecheck pre-commit hook and restored {previous.name} to {path}"
+    else:
+        path.unlink()
+        message = f"removed the wirecheck pre-commit hook at {path}"
+    return InstallResult(path, True, message, kept)
+
+
 def install_git(root: Path, force: bool = False, command: str | None = None) -> InstallResult:
     command = command or wirecheck_command()
     if not (root / ".git").exists():
         raise ValueError(f"{root} is not a git repository")
     hooks_dir = _git_hooks_dir(root)
     path = hooks_dir / "pre-commit"
-    script = (
-        "#!/bin/sh\n"
-        f"{GIT_HOOK_MARKER}: checks staged changes against the project's contracts.\n"
-        "# Skip once with `git commit --no-verify`.\n"
-        f"exec {command} check --staged\n"
-    )
+    script = _git_hook_script(command)
     backup = None
     if path.exists():
         existing = path.read_text(encoding="utf-8", errors="replace")

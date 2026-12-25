@@ -398,6 +398,75 @@ def test_install_git_force_backup_is_an_exact_copy(repo):
     assert result.backup.read_bytes() == original
 
 
+@pytest.mark.parametrize("command", ["wirecheck", "uvx wirecheck", "'/opt/my env/python' -P -m wirecheck"])
+def test_uninstall_git_removes_an_untouched_hook_and_can_run_twice(repo, command):
+    hooks.install_git(repo, command=command)
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    res = hooks.uninstall_git(repo)
+    assert res.changed and res.backup is None
+    assert not hook.exists()
+    assert not hooks.uninstall_git(repo).changed
+
+
+def test_uninstall_git_restores_the_newest_hook_of_the_user(repo):
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\r\necho first\r\n")
+    hooks.install_git(repo, force=True, command="wirecheck")  # .bak: first
+    hook.write_bytes(b"#!/bin/sh\r\necho second\r\n")
+    hooks.install_git(repo, force=True, command="wirecheck")  # .bak2: second
+    hooks.install_git(repo, command="uvx wirecheck")  # .bak3: our own hook, which must not come back
+    res = hooks.uninstall_git(repo)
+    assert res.changed
+    assert hook.read_bytes() == b"#!/bin/sh\r\necho second\r\n"
+    assert not hook.with_name("pre-commit.bak2").exists()
+    assert hook.with_name("pre-commit.bak").exists() and hook.with_name("pre-commit.bak3").exists()
+    assert not hooks.uninstall_git(repo).changed
+    assert hook.read_bytes() == b"#!/bin/sh\r\necho second\r\n"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda text: text + "echo mine\n",
+        lambda text: text.replace("exec wirecheck", "exec ruff check && wirecheck"),
+    ],
+)
+def test_uninstall_git_keeps_a_copy_of_an_edited_hook(repo, edit, capsys):
+    from wirecheck import cli
+
+    hooks.install_git(repo, command="wirecheck")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    edited = edit(hook.read_text())
+    hook.write_text(edited)
+    hook.with_name("pre-commit.removed").write_text("older copy\n")
+    assert cli.main(["uninstall", "git", "--root", str(repo)]) == 0
+    assert not hook.exists()
+    assert hook.with_name("pre-commit.removed").read_text() == "older copy\n"
+    assert hook.with_name("pre-commit.removed2").read_text() == edited
+    assert "pre-commit.removed2" in capsys.readouterr().out
+
+
+def test_uninstall_git_leaves_a_foreign_hook(repo):
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nmine\n")
+    hook.with_name("pre-commit.bak").write_text("#!/bin/sh\nold\n")
+    assert not hooks.uninstall_git(repo).changed
+    assert hook.read_text() == "#!/bin/sh\nmine\n"
+
+
+def test_uninstall_git_uses_core_hooks_path(repo):
+    subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", "githooks"], check=True)
+    hooks.install_git(repo, command="wirecheck")
+    assert (repo / "githooks" / "pre-commit").exists()
+    assert hooks.uninstall_git(repo).changed
+    assert not (repo / "githooks" / "pre-commit").exists()
+
+
+def test_uninstall_git_not_a_repo(tmp_path):
+    with pytest.raises(ValueError, match="not a git repository"):
+        hooks.uninstall_git(tmp_path)
+
+
 def test_install_git_not_a_repo(tmp_path):
     with pytest.raises(ValueError):
         hooks.install_git(tmp_path, command="wirecheck")
