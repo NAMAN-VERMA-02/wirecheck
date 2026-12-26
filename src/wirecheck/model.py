@@ -159,6 +159,7 @@ class MemberAccess:
     attr: str
     line: int
     call: CallSite | None = None
+    value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
 
 
 @dataclass
