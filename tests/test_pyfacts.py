@@ -537,3 +537,176 @@ def test_guarded_accesses_are_not_typed_member_accesses():
         """
     )
     assert sorted(a.attr for a in mod.member_accesses) == ["late", "send"]
+
+
+def test_patched_self_calls_positive_cases():
+    mod = parse(
+        """
+        import pytest
+        import app.store
+        import app.store as st
+        from app import store
+
+        def test_direct(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+
+        def test_import_aliases(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert store.save(1) == "[1]"
+            assert st.save(1) == "[1]"
+
+        def test_local_import_alias(monkeypatch):
+            from app import store as local_store
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert local_store.save(1) == "[1]"
+
+        def test_keyword_args_and_raising(monkeypatch):
+            monkeypatch.setattr(target="app.store.save", value=lambda n: "[1]", raising=False)
+            assert app.store.save(1) == "[1]"
+
+        def test_assigned_result(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            result = app.store.save(1)
+            assert result == "[1]"
+
+        def test_unittest_and_raises(self, monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            self.assertEqual(app.store.save(1), "[1]")
+            with pytest.raises(ValueError):
+                app.store.save(2)
+
+        async def test_async(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert await app.store.save(1) == "[1]"
+
+        def test_context_inside(monkeypatch):
+            with monkeypatch.context():
+                monkeypatch.setattr("app.store.save", lambda n: "[1]")
+                assert app.store.save(1) == "[1]"
+        """,
+        path="tests/test_store.py",
+        name="tests.test_store",
+        is_test=True,
+    )
+    for name in (
+        "test_direct",
+        "test_import_aliases",
+        "test_local_import_alias",
+        "test_keyword_args_and_raising",
+        "test_assigned_result",
+        "test_unittest_and_raises",
+        "test_async",
+        "test_context_inside",
+    ):
+        assert mod.symbols[name].test_patched_calls == ["app.store.save"], name
+
+
+def test_patched_self_calls_near_misses_stay_silent():
+    mod = parse(
+        """
+        import app.store
+        import app.payment
+        import app.service
+        from app.store import save
+
+        def test_dependency_mock(monkeypatch):
+            monkeypatch.setattr("app.gateway.send", lambda x: "ok")
+            assert app.payment.charge(100) == "ok"
+
+        def test_no_direct_assert(monkeypatch):
+            called = []
+            monkeypatch.setattr("app.store.save", lambda n: called.append(n))
+            app.service.save_item(1)
+            assert called == [1]
+
+        def test_similar_prefix(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save_all(1) == "[1]"
+            assert app.store.saver(1) == "[1]"
+
+        def test_bare_import_not_rebound(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert save(1) == "[1]"
+
+        def test_patched_call_used_as_argument(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.service.format(app.store.save(1)) == "formatted:[1]"
+
+        def test_assert_before_patch(monkeypatch):
+            assert app.store.save(1) == "[1]"
+            monkeypatch.setattr("app.store.save", lambda n: "[2]")
+
+        def test_undo_clears_patch(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            result = app.store.save(1)
+            monkeypatch.undo()
+            assert app.store.save(1) == "[1]"
+            assert result == "[1]"
+
+        def test_context_does_not_leak(monkeypatch):
+            with monkeypatch.context():
+                monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+
+        def test_if_patch_does_not_leak(monkeypatch, flag):
+            if flag:
+                monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+
+        def test_reassigned_result(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            result = app.store.save(1)
+            result = app.service.format(result)
+            assert result == "formatted:[1]"
+
+        def test_branch_reassignment_invalidates(monkeypatch, flag):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            result = app.store.save(1)
+            if flag:
+                result = app.service.format(result)
+            assert result == "[1]"
+
+        def test_shadowed_by_fixture(monkeypatch, app):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+
+        def test_shadowed_by_local(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            app = object()
+            assert app.store.save(1) == "[1]"
+
+        def test_dynamic_and_object_targets(monkeypatch, target):
+            monkeypatch.setattr(target, lambda n: "[1]")
+            monkeypatch.setattr(app.store, "save", lambda n: "[1]")
+            monkeypatch.setattr("single", lambda n: "[1]")
+            monkeypatch.setattr("app.store.save", name="save", value=lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+
+        def test_attribute_not_called(monkeypatch):
+            monkeypatch.setattr("app.store.TIMEOUT", 5)
+            assert app.store.TIMEOUT == 5
+        """,
+        path="tests/test_store.py",
+        name="tests.test_store",
+        is_test=True,
+    )
+    for qual, sym in mod.symbols.items():
+        if sym.test_asserts >= 0:
+            assert sym.test_patched_calls == [], qual
+
+
+def test_patched_self_calls_respects_module_level_shadowing():
+    mod = parse(
+        """
+        app = object()
+
+        def test_shadowed_module_global(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+        """,
+        path="tests/test_store.py",
+        name="tests.test_store",
+        is_test=True,
+    )
+    assert mod.symbols["test_shadowed_module_global"].test_patched_calls == []

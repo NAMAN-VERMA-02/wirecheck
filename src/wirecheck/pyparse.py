@@ -856,6 +856,22 @@ def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
                 sym.test_skips.append(mark)
 
 
+def _apply_test_patches(mod: Module, tree: ast.Module) -> None:
+    """Record monkeypatched targets that each test function asserts directly on."""
+    shadowed = {q for q in mod.symbols if "." not in q}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test"):
+            sym = mod.symbols.get(stmt.name)
+            if sym is not None and sym.test_asserts >= 0:
+                sym.test_patched_calls = pyfacts.patched_self_calls(stmt, mod.imports, shadowed)
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                    sym = mod.symbols.get(f"{stmt.name}.{item.name}")
+                    if sym is not None and sym.test_asserts >= 0:
+                        sym.test_patched_calls = pyfacts.patched_self_calls(item, mod.imports, shadowed)
+
+
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
     """Parse one Python file into a :class:`Module`."""
     mod = Module(
@@ -892,6 +908,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     mod.has_module_getattr = "__getattr__" in mod.symbols or "__getattr__" in mod.top_bound
     if is_test:
         _apply_shared_skips(mod, tree)
+        _apply_test_patches(mod, tree)
     first_line = None
     if tree.body:
         first = tree.body[0]
