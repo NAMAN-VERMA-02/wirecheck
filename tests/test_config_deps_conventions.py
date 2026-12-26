@@ -30,6 +30,21 @@ def test_every_rule_is_documented_and_numbered_by_family():
     assert set(ALL_RULES) >= DEFAULT_OFF
 
 
+@pytest.mark.parametrize("directory", ["dist", ".tox", ".nox"])
+def test_default_exclusions_apply_to_nested_outputs(tmp_path, directory):
+    cfg = Config(root=tmp_path)
+    assert cfg.is_excluded(f"{directory}/generated.py")
+    assert cfg.is_excluded(f"services/api/{directory}/lib/generated.py")
+    assert not cfg.is_excluded(f"services/api/{directory}_tools/module.py")
+
+
+@pytest.mark.parametrize("directory", ["build", "env"])
+def test_nested_source_package_is_checked(tmp_path, directory):
+    cfg = Config(root=tmp_path)
+    assert cfg.is_excluded(f"{directory}/generated.py")
+    assert not cfg.is_excluded(f"app/{directory}/__init__.py")
+
+
 def test_rule_enabled_defaults_and_overrides(tmp_path):
     cfg = Config(root=tmp_path)
     assert cfg.rule_enabled("WC101") and not cfg.rule_enabled("WC506")
@@ -98,7 +113,7 @@ def test_wrong_setting_type_names_the_setting_and_expected_type(tmp_path, settin
 @pytest.mark.parametrize(
     ("line", "message"),
     [
-        ('fail_on = "warn"', "fail_on: 'warn' is not a severity; use error, warning or info"),
+        ('fail_on = "warn"', "fail_on: 'warn' is not a severity; use error, warning, info or never"),
         ('severity = { WC104 = "high" }', "severity.WC104: 'high' is not a severity; use error, warning or info"),
         (
             'severity = { undefined-name = "off" }',
@@ -838,6 +853,46 @@ def test_import_name_that_differs_from_the_package_is_declared(tmp_path, module,
     assert DependencyOracle(tmp_path, set()).classify(module) == "declared"
     write(tmp_path, {"requirements.txt": "requests\n"})
     assert DependencyOracle(tmp_path, set()).classify(module) != "declared"
+
+
+def test_wc102_setup_py_allows_setuptools_pkg_resources_and_wheel_only(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "requirements.txt": "click\n"}).commit()
+    repo.write(
+        {
+            "setup.py": "import pkg_resources\nimport wheel\nfrom setuptools import setup\n\nsetup(name='demo')\n",
+            "packages/sub/setup.py": "from setuptools import setup\n\nsetup(name='sub')\n",
+        }
+    )
+    assert findings_for(repo.check(), "WC102") == []
+
+    repo.write(
+        {
+            "setup.py": (
+                "import pkg_resources\nimport wheel\nfrom setuptools import setup\n"
+                "import missing_build_helper\n\nsetup(name='demo')\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == "missing_build_helper"
+
+
+def test_wc102_other_files_still_require_setuptools_pkg_resources_and_wheel(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "requirements.txt": "click\n",
+                "setup.py": "import pkg_resources\nimport wheel\nfrom setuptools import setup\n\nsetup(name='demo')\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/a.py": "import pkg_resources\nimport setuptools\nimport wheel\n"})
+    found = findings_for(repo.check(), "WC102")
+    assert {f.symbol for f in found} == {"setuptools", "pkg_resources", "wheel"}
 
 
 # conventions ----------------------------------------------------------------------------

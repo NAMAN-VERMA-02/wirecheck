@@ -41,6 +41,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -430,6 +431,17 @@ def wirecheck_command() -> str:
     return f"{shlex.quote(sys.executable)} -P -m wirecheck"  # -P: never import from the project
 
 
+def _is_wirecheck_command(command: str) -> bool:
+    """Whether `command` is a form that `wirecheck_command` returns, or returned in an older version."""
+    if command in ("wirecheck", "uvx wirecheck"):
+        return True
+    try:
+        python = shlex.split(command)[0]
+    except (ValueError, IndexError):
+        return False
+    return command in (f"{shlex.quote(python)} -P -m wirecheck", f"{shlex.quote(python)} -m wirecheck")
+
+
 def _has_command(entries: Any, needle: str) -> bool:
     if not isinstance(entries, list):
         return False
@@ -470,10 +482,15 @@ def _save_settings(path: Path, data: dict, original: str | None) -> Path | None:
     return backup
 
 
+def _user_settings(home: Path | None) -> Path:
+    """Claude Code's settings file for every project."""
+    return (home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")) / "settings.json"
+
+
 def install_statusline(home: Path | None = None, command: str | None = None) -> InstallResult:
     """Show the test state in Claude Code's status bar, in every project. Never replaces a status line."""
     command = f"{command or wirecheck_command()} statusline"
-    path = (home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")) / "settings.json"
+    path = _user_settings(home)
     data, original = _read_settings(path)
     now = data.get("statusLine")
     if now:
@@ -587,6 +604,138 @@ def install_cursor(root: Path, command: str | None = None) -> InstallResult:
     return InstallResult(path, True, message, backup)
 
 
+# --------------------------------------------------------------- uninstallers
+def _is_our_hook(entry: Any, sub: str) -> bool:
+    """Whether the command of `entry` is exactly what an installer writes for `sub`."""
+    command = entry.get("command") if isinstance(entry, dict) else None
+    if not isinstance(command, str) or not command.endswith(f" {sub}"):
+        return False
+    return _is_wirecheck_command(command.removesuffix(f" {sub}").removeprefix("& "))
+
+
+def _our_hooks(data: dict, subs: tuple[str, ...]) -> tuple[list[tuple], list[str]]:
+    """The paths to cut from `data` to take out our hooks, and the events that held them.
+
+    A group, event or "hooks" object that would be left empty goes as a whole.
+    """
+
+    def ours(entry: Any) -> bool:
+        return any(_is_our_hook(entry, sub) for sub in subs)
+
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return [], []
+    paths: list[tuple] = []
+    events: list[str] = []
+    emptied = 0
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        cut: list[tuple] = []
+        whole = 0
+        for i, group in enumerate(groups):
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            found = [j for j, hook in enumerate(inner) if ours(hook)] if isinstance(inner, list) else []
+            if ours(group) or (found and len(found) == len(inner)):
+                cut.append(("hooks", event, i))
+                whole += 1
+            else:
+                cut += [("hooks", event, i, "hooks", j) for j in found]
+        if not cut:
+            continue
+        events.append(event)
+        if whole == len(groups):
+            cut = [("hooks", event)]
+            emptied += 1
+        paths += cut
+    if emptied and emptied == len(hooks):
+        paths = [("hooks",)]
+    return paths, events
+
+
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+
+
+def _skip_space(text: str, i: int) -> int:
+    return _JSON_SPACE.match(text, i).end()
+
+
+def _json_members(text: str, start: int) -> list[tuple[Any, int, int, int]]:
+    """(key or index, start, value start, end) of each member of the valid JSON object or array at `start`."""
+    decoder = json.JSONDecoder()
+    members: list[tuple[Any, int, int, int]] = []
+    i = _skip_space(text, start + 1)
+    while text[i] not in "}]":
+        begin, key = i, len(members)
+        if text[start] == "{":
+            key, i = decoder.raw_decode(text, i)
+            i = _skip_space(text, _skip_space(text, i) + 1)  # past the colon
+        _, end = decoder.raw_decode(text, i)
+        members.append((key, begin, i, end))
+        i = _skip_space(text, end)
+        if text[i] == ",":
+            i = _skip_space(text, i + 1)
+    return members
+
+
+def _cut_json(text: str, path: tuple) -> str:
+    """`text` without the value at `path`. Every other character stays as it is."""
+    start = _skip_space(text, 1 if text.startswith("\ufeff") else 0)
+    for key in path[:-1]:  # with a repeated key the last one counts, as for json.loads
+        start = next(value for k, _, value, _ in reversed(_json_members(text, start)) if k == key)
+    members = _json_members(text, start)
+    n = max(i for i, member in enumerate(members) if member[0] == path[-1])
+    if len(members) == 1:
+        begin, end = start + 1, _skip_space(text, members[0][3])
+    elif n + 1 < len(members):
+        begin, end = members[n][1], members[n + 1][1]
+    else:
+        begin, end = members[n - 1][3], members[n][3]
+    return text[:begin] + text[end:]
+
+
+def _cut_and_save(path: Path, original: str, cuts: list[tuple]) -> Path:
+    """Write `original` without `cuts`, keeping the previous version and the file mode."""
+    text = original
+    for cut in reversed(cuts):  # from the end, so that earlier list indexes stay valid
+        text = _cut_json(text, cut)
+    mode = path.stat().st_mode
+    backup = path.with_name(path.name + ".bak")
+    _atomic_write(backup, original, mode)
+    _atomic_write(path, text, mode)
+    return backup
+
+
+def _uninstall_hooks(path: Path, subs: tuple[str, ...]) -> InstallResult:
+    data, original = _read_settings(path)
+    cuts, events = _our_hooks(data, subs)
+    if not cuts:
+        return InstallResult(path, False, f"nothing to remove: there are no wirecheck hooks in {path}")
+    backup = _cut_and_save(path, original, cuts)
+    return InstallResult(path, True, f"removed {', '.join(events)} hook(s) from {path}", backup)
+
+
+def uninstall_claude(root: Path) -> InstallResult:
+    return _uninstall_hooks(root / ".claude" / "settings.json", ("hook claude-stop", "hook claude-post-tool"))
+
+
+def uninstall_gemini(root: Path) -> InstallResult:
+    return _uninstall_hooks(root / ".gemini" / "settings.json", ("hook gemini-after-agent", "hook gemini-after-tool"))
+
+
+def uninstall_cursor(root: Path) -> InstallResult:
+    return _uninstall_hooks(root / ".cursor" / "hooks.json", ("hook cursor-after-file-edit", "hook cursor-stop"))
+
+
+def uninstall_statusline(home: Path | None = None) -> InstallResult:
+    path = _user_settings(home)
+    data, original = _read_settings(path)
+    if not _is_our_hook(data.get("statusLine"), "statusline"):
+        return InstallResult(path, False, f"nothing to remove: there is no wirecheck status line in {path}")
+    backup = _cut_and_save(path, original, [("statusLine",)])
+    return InstallResult(path, True, f"removed the status line from {path}", backup)
+
+
 GIT_HOOK_MARKER = "# installed by wirecheck"
 
 
@@ -607,18 +756,72 @@ def _git_hooks_dir(root: Path) -> Path:
     return root / ".git" / "hooks"
 
 
+def _git_hook_script(command: str) -> str:
+    return (
+        "#!/bin/sh\n"
+        f"{GIT_HOOK_MARKER}: checks staged changes against the project's contracts.\n"
+        "# Skip once with `git commit --no-verify`.\n"
+        f"exec {command} check --staged\n"
+    )
+
+
+def _is_untouched_git_hook(text: str) -> bool:
+    """Whether `text` is exactly a hook that `install_git` writes, with any form of `wirecheck_command`."""
+    head, tail = _git_hook_script("\0").split("\0")
+    if not (text.startswith(head) and text.endswith(tail)):
+        return False
+    return _is_wirecheck_command(text[len(head) : -len(tail)])
+
+
+def _git_hook_to_restore(path: Path) -> Path | None:
+    """The newest backup of `path` that wirecheck did not write."""
+    numbered = []
+    for backup in path.parent.glob(f"{path.name}.bak*"):
+        suffix = backup.name.removeprefix(f"{path.name}.bak")
+        if backup.is_file() and (not suffix or suffix.isdecimal()):
+            # By number: copy2 keeps the old modification time, so that says nothing about age.
+            numbered.append((int(suffix or 1), backup))
+    for _, backup in sorted(numbered, reverse=True):
+        if GIT_HOOK_MARKER not in backup.read_text(encoding="utf-8", errors="replace"):
+            return backup
+    return None
+
+
+def uninstall_git(root: Path) -> InstallResult:
+    """Remove our pre-commit hook and put back the hook it replaced. A hook we did not write stays."""
+    if not (root / ".git").exists():
+        raise ValueError(f"{root} is not a git repository")
+    path = _git_hooks_dir(root) / "pre-commit"
+    if not path.exists():
+        return InstallResult(path, False, f"nothing to remove: there is no pre-commit hook at {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if GIT_HOOK_MARKER not in text:
+        return InstallResult(path, False, f"nothing to remove: {path} was not written by wirecheck")
+    kept = None
+    if not _is_untouched_git_hook(text):  # lines that the user added must not be lost
+        kept = path.with_name(path.name + ".removed")
+        n = 1
+        while kept.exists():
+            n += 1
+            kept = path.with_name(f"{path.name}.removed{n}")
+        shutil.copy2(path, kept)
+    previous = _git_hook_to_restore(path)
+    if previous:
+        os.replace(previous, path)
+        message = f"removed the wirecheck pre-commit hook and restored {previous.name} to {path}"
+    else:
+        path.unlink()
+        message = f"removed the wirecheck pre-commit hook at {path}"
+    return InstallResult(path, True, message, kept)
+
+
 def install_git(root: Path, force: bool = False, command: str | None = None) -> InstallResult:
     command = command or wirecheck_command()
     if not (root / ".git").exists():
         raise ValueError(f"{root} is not a git repository")
     hooks_dir = _git_hooks_dir(root)
     path = hooks_dir / "pre-commit"
-    script = (
-        "#!/bin/sh\n"
-        f"{GIT_HOOK_MARKER}: checks staged changes against the project's contracts.\n"
-        "# Skip once with `git commit --no-verify`.\n"
-        f"exec {command} check --staged\n"
-    )
+    script = _git_hook_script(command)
     backup = None
     if path.exists():
         existing = path.read_text(encoding="utf-8", errors="replace")

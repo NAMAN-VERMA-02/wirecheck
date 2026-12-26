@@ -6,8 +6,9 @@ import builtins
 import os
 import sys
 from collections.abc import Iterator
+from pathlib import PurePosixPath
 
-from ..model import Finding, Module, Severity
+from ..model import Finding, HiddenUse, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -250,19 +251,30 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
+
+
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
     """Top-level names that code outside this change already imports (absolute imports only)."""
     tops: set[str] = set()
     for m in ctx.index.by_path.values():
         changed = m.path in ctx.changes.changed_files
+        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
-            tops.add(imp.module.split(".")[0])
+            top = imp.module.split(".")[0]
+            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                continue
+            tops.add(top)
     for m in ctx.index.scripts.values():
+        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if not imp.level and imp.module and m.path not in ctx.changes.changed_files:
-                tops.add(imp.module.split(".")[0])
+                top = imp.module.split(".")[0]
+                if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                    continue
+                tops.add(top)
     return tops
 
 
@@ -272,12 +284,15 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
+        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
+            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                continue  # pip supplies setuptools/wheel for legacy setup.py builds
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
@@ -365,18 +380,37 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# Code that can add names to a module, or to builtins, which no binding shows.
+_NAME_INJECTORS = {"builtins", "modules", "f_globals", "global_enum", "_convert_"}
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
-    """WC104: names read in new code that are bound nowhere in their module."""
+    """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
         known = m.bound_names | _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        loads: list[NameUse | HiddenUse] = [u for u in m.name_loads if u.name not in known]
+        if not _NAME_INJECTORS & m.referenced_names:
+            loads += [u for u in m.hidden_loads if u.name not in _BUILTIN_NAMES and u.name != "_"]
         reported: set[str] = set()
-        for use in m.name_loads:
-            if use.name in known or use.name in reported or not ctx.is_new_line(m, use.line):
+        for use in loads:
+            if use.name in reported or not ctx.is_new_line(m, use.line):
                 continue
             reported.add(use.name)
+            if isinstance(use, HiddenUse):
+                yield finding(
+                    "WC104",
+                    Severity.ERROR,
+                    m,
+                    use.line,
+                    f"`{use.name}` is used here, but only another scope defines it",
+                    f"This line cannot see the `{use.name}` bound at line {use.bound_line}. Pass it in or define it "
+                    "here. A class attribute needs `self.` or the class name.",
+                    use.name,
+                )
+                continue
             if all_names is None:
                 all_names = {s.name for s in ctx.index.all_symbols()}
             yield finding(

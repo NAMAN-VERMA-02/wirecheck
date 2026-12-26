@@ -46,6 +46,11 @@ def _pay(extra: str) -> dict:
         ("raise NotImplementedError", "error"),
         ("raise NotImplemented", "error"),
         ("raise NotImplemented('soon')", "error"),
+        ('return "not implemented"', "error"),
+        ('return "not yet implemented"', "error"),
+        ('print("not implemented yet")', "error"),
+        ('assert False, "TODO"', "error"),
+        ('assert False, "not implemented"', "error"),
         ("# TODO: call the gateway\n    pass", "error"),
         ("pass", "warning"),
         ("...", "warning"),
@@ -56,6 +61,52 @@ def test_wc401_placeholder_bodies(repo, body, severity):
     repo.write(_pay(f"def refund(order):\n    {body}\n"))
     (f,) = findings_for(repo.check(), "WC401")
     assert "refund" in f.message and f.severity.value == severity
+    if body.startswith("raise NotImplemented") and "Error" not in body:
+        assert "`raise NotImplemented`" in f.message and "NotImplementedError" not in f.message
+        assert "not an exception" in f.hint and "TypeError" in f.hint
+    elif body.startswith("raise NotImplementedError"):
+        assert "`raise NotImplementedError`" in f.message
+
+
+def test_wc401_silent_for_normal_messages_and_http_501(repo):
+    repo.write(
+        _pay(
+            """
+            def missing_item(order):
+                return "not found"
+
+
+            def http_501_text(request):
+                return "501 Not Implemented"
+
+
+            def http_501_tuple(request):
+                return (501, "Not Implemented")
+
+
+            def http_501_dict(request):
+                return {"status": 501, "error": "Not Implemented"}
+
+
+            def print_normal(order):
+                print("refunded")
+
+
+            def log_and_return(order):
+                print(order)
+                return "not implemented"
+
+
+            def assert_condition(order):
+                assert order, "TODO"
+
+
+            def assert_unreachable(order):
+                assert False, "unreachable"
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
 
 
 def test_wc401_silent_for_return_not_implemented(repo):
@@ -647,6 +698,68 @@ def test_wc403_silent_for_added_assertions_and_renames(repo):
     assert not findings_for(repo.check(), "WC403")
 
 
+@pytest.mark.parametrize("new_name", ["_test_negative", "check_negative"])
+def test_wc403_function_renamed_to_non_test_name_is_reported(repo, new_name):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", f"def {new_name}")
+    repo.write({"tests/test_pay.py": text})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "test_negative" in f.message and new_name in f.message
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize("new_name", ["test_below_zero", "testing_negative", "testNegative"])  # pytest runs all three
+def test_wc403_function_renamed_to_another_test_name_stays_silent(repo, new_name):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", f"def {new_name}")
+    repo.write({"tests/test_pay.py": text})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("new_path", ["tests/old_pay.py", "app/old_pay.py"])
+@pytest.mark.parametrize("staged", [True, False])
+def test_wc403_file_renamed_to_non_test_name_is_reported(repo, new_path, staged):
+    if staged:
+        repo.git("mv", "tests/test_pay.py", new_path)
+    else:
+        content = (repo.root / "tests/test_pay.py").read_text(encoding="utf-8")
+        repo.delete("tests/test_pay.py").write({new_path: content})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "tests/test_pay.py" in f.message and new_path in f.message
+    assert f.severity.value == "error"
+
+
+def test_wc403_test_turned_into_a_helper_of_other_tests_stays_silent(repo):
+    text = dedent(BASE["tests/test_pay.py"]).replace("def test_negative", "def check_negative")
+    repo.write({"tests/test_pay.py": text + "\n\ndef test_all():\n    assert check_negative() is None\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_fixture_with_a_test_name_may_be_renamed(repo):
+    text = "import pytest\n\n\n@pytest.fixture\ndef test_client():\n    return object()\n"
+    repo.write({"tests/test_client.py": text}).commit()
+    repo.write({"tests/test_client.py": text.replace("test_client", "client")})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_project_with_its_own_test_names_stays_silent(repo):
+    repo.write({"pytest.ini": "[pytest]\npython_files = check_*.py\npython_functions = check_*\n"}).commit()
+    repo.git("mv", "tests/test_pay.py", "tests/check_pay.py")
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_tests_moved_to_a_base_that_a_test_file_imports_stay_silent(repo):
+    text = (repo.root / "tests/test_pay.py").read_text(encoding="utf-8")
+    repo.delete("tests/test_pay.py").write(
+        {"tests/pay_base.py": text, "tests/test_card.py": "from tests.pay_base import *  # noqa: F403\n"}
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("new_path", ["tests/test_billing.py", "tests/billing_test.py", "tests/tests.py"])
+def test_wc403_file_renamed_to_another_test_name_stays_silent(repo, new_path):
+    repo.git("mv", "tests/test_pay.py", new_path)
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_prefix_rename_that_drops_assertions_is_reported(tmp_path):
     before = dedent(
         """
@@ -785,6 +898,15 @@ def test_gutting_to_pass_is_a_warning_and_new_stub_wording_is_kept(tmp_path):
     repo.write({"app/pay.py": "def charge(amount):\n    pass\n"})
     (f,) = findings_for(repo.check(), "WC401")
     assert f.severity.value == "warning" and "lost its implementation" in f.message
+
+
+def test_gutting_to_raise_not_implemented_names_the_constant(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    repo.write({"app/pay.py": "def charge(amount):\n    raise NotImplemented\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.severity.value == "error" and "lost its implementation" in f.message
+    assert "`raise NotImplemented`" in f.message and "NotImplementedError" not in f.message
+    assert "not an exception" in f.hint and "TypeError" in f.hint
 
 
 def test_class_pytestmark_skip_weakens_its_tests(tmp_path):

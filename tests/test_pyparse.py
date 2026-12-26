@@ -192,6 +192,20 @@ def test_match_and_type_params_bind_names():
 def test_dunder_all_is_read():
     m = parse('__all__ = ["a", "b"]\n__all__ += ["c"]\n')
     assert m.dunder_all == ["a", "b", "c"]
+    assert m.dunder_all_lines == {"a": 1, "b": 1, "c": 2} and not m.dunder_all_partial
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "__all__ = ['a']\n__all__ += other.__all__\n",
+        "__all__ = ['a', *other.__all__]\n",
+        "__all__ = names()\n",
+        "__all__ = ['a']\n__all__.remove('a')\n",
+    ],
+)
+def test_dunder_all_with_a_part_that_cannot_be_read(source):
+    assert parse(source).dunder_all_partial
 
 
 # A7 ---------------------------------------------------------------------------
@@ -265,6 +279,10 @@ def test_file_suppressions():
     assert m.suppressions[3] == {"WC101"}
 
 
+def test_file_suppression_with_a_rule_name():
+    assert parse("# wirecheck: ignore-file[undefined-name]\nimport a\n").file_suppressions == {"WC104"}
+
+
 def test_file_suppression_with_rules():
     m = parse("# wirecheck: ignore-file[WC104, wc102]\nimport a\n")
     assert m.file_suppressions == {"WC104", "WC102"}
@@ -274,7 +292,7 @@ def test_file_suppression_with_rules():
 @pytest.mark.parametrize(
     "comment",
     [
-        "# wirecheck: ignore-file[undefined-name]",
+        "# wirecheck: ignore-file[no-such-rule]",
         "# wirecheck: ignore-file[WC104",
         "# wirecheck: ignore-files",
         '# Do not add "# wirecheck: ignore-file" here.',
@@ -303,3 +321,33 @@ def test_package_flag_and_module_getattr():
     m = parse_module("def __getattr__(name):\n    return 1\n", "pkg/__init__.py", "pkg")
     assert m.is_package
     assert m.has_module_getattr
+
+
+# Bracketed ignore comments never fall back to silencing every rule ----------------
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        ("# wirecheck: ignore[unknown-member]", {"WC105"}),
+        ("# wirecheck: ignore [WC307]", {"WC307"}),
+        ("# wirecheck: ignore[WC307]", {"WC307"}),
+        ("# wirecheck: ignore", {"*"}),
+        ("# wirecheck: ignore[WC307, unknown-member]", {"WC307", "WC105"}),
+    ],
+)
+def test_ignore_comment_rules(comment, expected):
+    m = parse(f"import a  {comment}\n")
+    assert m.suppressions[1] == expected
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# wirecheck: ignore[]",
+        "# wirecheck: ignore[!!]",
+        "# wirecheck: ignore[no-such-rule]",
+        "# wirecheck: ignore[WC307",
+    ],
+)
+def test_malformed_bracket_never_silences_all(comment):
+    m = parse(f"import a  {comment}\n")
+    assert "*" not in m.suppressions.get(1, set())
