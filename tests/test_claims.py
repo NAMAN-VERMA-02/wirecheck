@@ -835,3 +835,17 @@ def test_a_partial_run_backs_a_claim_that_does_not_say_all(tmp_path):
     runs = C.read_transcript(t)[2]
     (v,) = C.check_report("Tests pass.", C.Evidence(test_runs=runs))[0]
     assert v.status == "backed"
+
+
+@pytest.mark.parametrize("command", ["uvx pytest -k cart", 'bash -c "pytest -k cart"'])
+def test_a_wrapped_partial_run_is_partial(command):
+    assert C._test_command(command) == ("pytest", True, True)
+
+
+@pytest.mark.parametrize("command", ["uvx pytest", 'bash -c "pytest"'])
+def test_a_wrapped_full_run_stays_full(command):
+    assert C._test_command(command) == ("pytest", True, False)
+
+
+def test_uvx_with_options_is_still_only_a_possible_test_run():
+    assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
