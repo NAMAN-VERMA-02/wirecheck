@@ -236,9 +236,9 @@ def test_wc102_silent_for_sibling_script_module(repo):
     [
         ("imp", "3.12", "importlib"),
         ("asyncore", "3.12", "asyncio"),
-        ("distutils", "3.12", "shutil"),
-        ("cgi", "3.13", "html"),
-        ("telnetlib", "3.13", "telnetlib3"),
+        ("distutils", "3.12", "setuptools"),
+        ("cgi", "3.13", "Remove the import"),
+        ("telnetlib", "3.13", "Remove the import"),
     ],
 )
 def test_wc102_removed_stdlib_module(repo, module, version, advice):
