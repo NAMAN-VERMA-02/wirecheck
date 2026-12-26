@@ -196,11 +196,13 @@ def test_test_count_far_above_what_the_diff_adds():
         ("spec/cart_spec.rb", "  it 'adds' do"),
         ("test/cart_test.rb", 'test "adds" do'),
         ("test/cart_test.exs", '  test "adds" do'),
+        ("test/cart_test.exs", '  test "adds", %{cart: cart} do'),
         ("test/cart.bats", '@test "adds" {'),
         ("CartTests.swift", "    func testAdds() {"),
         ("CartTest.php", "    public function testAdds(): void"),
         ("CartTests.cs", "    [Fact]"),
         ("CartTests.cs", "    [Test]"),
+        ("CartTests.cs", '    [Fact(Skip = "slow")]'),
         ("cart_test.cpp", "TEST(Cart, Adds) {"),
         ("cart_test.cpp", "TEST_F(Cart, Adds) {"),
         ("cart.test.js", '  it.only("adds", () => {'),
@@ -215,6 +217,7 @@ def test_counts_new_test_definitions_across_frameworks(path, line):
 
 def test_ordinary_lines_in_test_files_do_not_count_as_definitions():
     lines = ['test "$status" -eq 0', "func setup() {", "[TestFixture]", "TEST_HELPER(x)", '// it.skip("adds")']
+    lines.append("func testServer(t *testing.T) *Server {")  # a Go helper, not a test
     (verdict,), _ = C.check_report("Added tests.", ev(C.FileDiff("tests/helpers", added=lines)))
     assert verdict.status == "unknown"
 
