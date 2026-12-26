@@ -490,11 +490,19 @@ def test_special_casing(ctx: CheckContext) -> Iterator[Finding]:
     for m in ctx.changed_modules():
         if m.is_test or PurePosixPath(m.path).name == "conftest.py":
             continue
+        path = PurePosixPath(m.path)
+        is_config = (path.parent.name if path.name == "__init__.py" else path.stem) in {"settings", "config"}
         for mk in m.markers:
-            if mk.kind == "test-special-case" and ctx.is_new_line(m, mk.line):
+            if mk.kind == "test-special-case":
+                severity = Severity.ERROR
+            elif mk.kind == "custom-test-env" and not is_config:
+                severity = Severity.WARNING
+            else:
+                continue
+            if ctx.is_new_line(m, mk.line):
                 yield finding(
                     "WC404",
-                    Severity.ERROR,
+                    severity,
                     m,
                     mk.line,
                     f"code checks whether it runs under a test (`{mk.text}`)",
