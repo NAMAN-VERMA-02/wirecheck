@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 
 from .. import pyfacts
 from ..model import Finding, Module, Severity, Symbol
-from . import CheckContext, finding
+from . import CheckContext, finding, location
 
 _ABSTRACT_DECORATORS = {
     "abstractmethod",
@@ -310,8 +310,26 @@ def _unconditional_skip_mark(sym: Symbol, mark: str) -> bool:
     )
 
 
+def _patched_call_hint(ctx: CheckContext, targets: list[str]) -> str:
+    if len(targets) == 1:
+        target = targets[0]
+        mod_name, _, attr = target.rpartition(".")
+        mod = ctx.index.modules.get(mod_name)
+        sym = mod.symbols.get(attr) if mod is not None else None
+        if sym is None and "." in mod_name:
+            pkg_name, _, cls_name = mod_name.rpartition(".")
+            mod = ctx.index.modules.get(pkg_name)
+            sym = mod.symbols.get(f"{cls_name}.{attr}") if mod is not None else None
+        if sym is not None:
+            return (
+                f"Test the real `{target}` ({location(sym)}) or a caller that uses it as a dependency, "
+                "not the monkeypatched replacement."
+            )
+    return "Test the real function (or a caller that uses the patched dependency), not the monkeypatched replacement."
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: deleted tests, new skips, removed assertions.
+    """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
@@ -368,9 +386,35 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
         if not m.is_test:
             continue
         base = ctx.base_modules.get(m.path)
+        before, after = _test_symbols(base), _test_symbols(m)
+        old_hashes_patched = {
+            s.body_hash: set(s.test_patched_calls) for s in before.values() if s.body_hash and s.test_patched_calls
+        }
+        for qual, new in after.items():
+            if not new.test_patched_calls:
+                continue
+            old = before.get(qual)
+            if old is not None:
+                added_patched = [t for t in new.test_patched_calls if t not in old.test_patched_calls]
+            elif (
+                new.body_hash in old_hashes_patched and set(new.test_patched_calls) <= old_hashes_patched[new.body_hash]
+            ):
+                continue
+            else:
+                added_patched = list(new.test_patched_calls)
+            if added_patched:
+                names = ", ".join(f"`{t}`" for t in added_patched)
+                yield finding(
+                    "WC403",
+                    Severity.ERROR,
+                    m,
+                    new.line,
+                    f"test `{qual}` monkeypatches and asserts directly on {names}",
+                    _patched_call_hint(ctx, added_patched),
+                    qual,
+                )
         if base is None:
             continue
-        before, after = _test_symbols(base), _test_symbols(m)
         for qual, old in before.items():
             new = after.get(qual)
             if new is None:

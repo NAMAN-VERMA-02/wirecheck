@@ -56,7 +56,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 30
+_CACHE_SCHEMA = 32
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -938,7 +938,7 @@ class _Deferred(list):
 
 
 def _call_site(row: list) -> CallSite:
-    return CallSite(line=row[0], nargs=row[1], kwnames=row[2], star=row[3], kwstar=row[4], expects_error=row[5])
+    return CallSite(*row)
 
 
 def _name_call(row: list) -> NameCall:
@@ -999,7 +999,8 @@ def _plain(value):
     if isinstance(value, NameUse):
         return [value.name, value.line]
     if isinstance(value, CallSite):
-        return [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
+        row = [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
+        return [*row, value.end_line]
     if isinstance(value, NameCall):
         return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):
