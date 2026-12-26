@@ -851,6 +851,72 @@ def test_wc403_silent_when_a_test_is_split_in_two(tmp_path):
     assert findings_for(repo.check(), "WC403")
 
 
+
+# Literal loops and tuple equality preserve distinct assertion obligations (issue #305).
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "    for amount in (1, 0):\n        assert charge(amount) == amount * 100\n",
+        "    for amount in [1, 0]:\n        assert charge(amount) == amount * 100\n",
+        "    assert (charge(1), charge(0)) == (100, 0)\n",
+    ],
+)
+def test_wc403_static_loop_and_tuple_equality_keep_assertion_count(repo, replacement):
+    source = dedent(BASE["tests/test_pay.py"])
+    old = "    assert charge(1) == 100\n    assert charge(0) == 0\n"
+    repo.write({"tests/test_pay.py": source.replace(old, replacement)})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "replacement, expected",
+    [
+        ("    for amount in items():\n        assert charge(amount) == amount * 100\n", "2 -> 1"),
+        ("    for amount in [1, *items()]:\n        assert charge(amount) == amount * 100\n", "2 -> 1"),
+        ("    for amount in (1, 0):\n        if amount:\n            assert charge(amount) == 100\n", "2 -> 1"),
+        ("    for amount in (1, 0):\n        assert charge(amount) == amount * 100\n        break\n", "2 -> 1"),
+        ("    for amount in ():\n        assert charge(amount) == amount * 100\n", "2 -> 0"),
+        ("    assert (charge(1), charge(0)) != (100, 0)\n", "2 -> 1"),
+        ("    assert (charge(1), charge(0)) == (100, 0, 200)\n", "2 -> 1"),
+        ("    assert (charge(1), charge(0)) == expected\n", "2 -> 1"),
+    ],
+)
+def test_wc403_dynamic_or_non_equivalent_rewrites_still_warn(repo, replacement, expected):
+    source = dedent(BASE["tests/test_pay.py"])
+    old = "    assert charge(1) == 100\n    assert charge(0) == 0\n"
+    repo.write({"tests/test_pay.py": source.replace(old, replacement)})
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert expected in hit.message
+    assert hit.severity.value == ("error" if expected.endswith(" -> 0") else "warning")
+
+
+def test_wc403_three_assertions_preserved_by_written_loop_or_tuple(repo):
+    source = dedent(BASE["tests/test_pay.py"])
+    old = "    assert charge(1) == 100\n    assert charge(0) == 0\n"
+    three = old + "    assert charge(-1) == -100\n"
+    repo.write({"tests/test_pay.py": source.replace(old, three)}).commit("three coverage points")
+    source = source.replace(old, three)
+    for equivalent in (
+        "    for amount in (1, 0, -1):\n        assert charge(amount) == amount * 100\n",
+        "    assert (charge(1), charge(0), charge(-1)) == (100, 0, -100)\n",
+    ):
+        repo.write({"tests/test_pay.py": source.replace(three, equivalent)})
+        assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_fixed_loop_with_assert_helper_counts_each_iteration(repo):
+    source = dedent(BASE["tests/test_pay.py"])
+    old = "    assert charge(1) == 100\n    assert charge(0) == 0\n"
+    replacement = (
+        "    import unittest\n"
+        "    checker = unittest.TestCase()\n"
+        "    for amount in (1, 0):\n"
+        "        checker.assertEqual(charge(amount), amount * 100)\n"
+    )
+    repo.write({"tests/test_pay.py": source.replace(old, replacement)})
+    assert not findings_for(repo.check(), "WC403")
+
+
 # WC404 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("name", ["PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"])
 def test_wc404_test_special_case(repo, name):

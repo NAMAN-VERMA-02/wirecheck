@@ -353,6 +353,80 @@ def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
     return ignored
 
 
+def _tuple_assertion_count(test: ast.expr) -> int:
+    """Count item-wise obligations for equality between two literal tuples.
+
+    Tuple inequality is a single claim (only one item needs to differ), and
+    comparisons with dynamic/non-tuple operands remain a single assertion.
+    """
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and isinstance(test.left, ast.Tuple)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Tuple)
+        and len(test.left.elts) == len(test.comparators[0].elts)
+    ):
+        return len(test.left.elts)
+    return 1
+
+
+def _fixed_for_count(node: ast.For | ast.AsyncFor) -> int | None:
+    """Known number of visits to a for-body, or None when it is uncertain.
+
+    Only a written list/tuple without unpacking qualifies. A control-flow
+    branch, early exit, exception handler or nested loop might skip some
+    iterations or assertions, so those loops receive no multiplier.
+    """
+    if (
+        not isinstance(node, ast.For)
+        or not isinstance(node.iter, (ast.List, ast.Tuple))
+        or any(isinstance(item, ast.Starred) for item in node.iter.elts)
+    ):
+        return None
+    uncertain = (
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.Try,
+        ast.TryStar,
+        ast.With,
+        ast.AsyncWith,
+        ast.Match,
+        ast.Break,
+        ast.Continue,
+        ast.Return,
+        ast.Raise,
+        ast.Yield,
+        ast.YieldFrom,
+    )
+    if any(isinstance(part, uncertain) for part in _walk_own(node.body)):
+        return None
+    return len(node.iter.elts)
+
+
+def _loop_assertion_weights(body: list[ast.stmt]) -> tuple[dict[int, int], set[int]]:
+    """Multipliers for nodes in provably repeated bodies; unsafe bodies stay at one.
+
+    Assertions in a for/else clause are not repeated with the body. An unknown
+    outer loop also prevents a known inner loop from claiming more assertions.
+    """
+    weights: dict[int, int] = {}
+    uncertain: set[int] = set()
+    for loop in _walk_own(body):
+        if not isinstance(loop, (ast.For, ast.AsyncFor)):
+            continue
+        count = _fixed_for_count(loop)
+        for sub in _walk_own(loop.body):
+            if count is None:
+                uncertain.add(id(sub))
+            else:
+                weights[id(sub)] = weights.get(id(sub), 1) * count
+    return weights, uncertain
+
+
 def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
     """(number of meaningful assertions, skip / xfail markers) for a test function.
 
@@ -370,16 +444,20 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         for sub in _walk_own(branch.body + branch.orelse)
     }
     ignored = _unreachable_assertions(node.body)
+    loop_weights, uncertain_loop_nodes = _loop_assertion_weights(node.body)
     asserts = 0
     for sub in _walk_own(node.body):
         if id(sub) in ignored:
             continue
+        # A dynamic or conditionally controlled loop cannot establish how many
+        # times an assertion is exercised, even when its body contains one.
+        weight = 1 if id(sub) in uncertain_loop_nodes else loop_weights.get(id(sub), 1)
         prefix = SKIP_IN_IF if id(sub) in in_if else ""
         if isinstance(sub, ast.Assert):
             test = sub.test
             if isinstance(test, ast.Constant) and bool(test.value):
                 continue  # `assert True` proves nothing
-            asserts += 1
+            asserts += _tuple_assertion_count(test) * weight
         elif isinstance(sub, ast.Raise):
             exc = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
             name = dotted(exc)
@@ -391,7 +469,7 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
             if last in ("skip", "skipTest", "xfail"):
                 skips.append(prefix + (name or last))
             elif last.startswith("assert") or last in ("raises", "warns", "fail", "expect"):
-                asserts += 1
+                asserts += weight
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips
