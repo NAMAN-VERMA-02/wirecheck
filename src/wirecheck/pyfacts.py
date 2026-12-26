@@ -240,6 +240,7 @@ def call_site(node: ast.Call) -> CallSite:
         kwnames=[k.arg for k in node.keywords if k.arg],
         star=any(isinstance(a, ast.Starred) for a in node.args),
         kwstar=any(k.arg is None for k in node.keywords),
+        end_line=node.end_lineno or node.lineno,
     )
 
 
