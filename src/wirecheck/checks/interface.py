@@ -307,6 +307,36 @@ def _property_calls(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _swapped_arguments(target: Target, call: CallSite, old: ParamSpec) -> list[tuple[str, str]]:
+    """(meant for, now goes to) for positional arguments that reordered parameters send elsewhere."""
+    new = target.spec.positional
+    common = set(old.positional) & set(new)
+    if [n for n in old.positional if n in common] == [n for n in new if n in common]:
+        return []  # same order: parameters were only renamed, added or removed
+    start = 1 if target.skip_first else 0
+    passed = zip(old.positional[start : start + call.nargs], new[start:], strict=False)
+    moved = [(was, now) for was, now in passed if was != now and was in common]
+    return moved if len(moved) >= 2 else []
+
+
+def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[str, str]], new_sym: Symbol) -> Finding:
+    keywords = target.spec.positional[target.spec.posonly :]
+    if all(was in keywords for was, _ in moved):
+        fix = f"Pass them by keyword ({', '.join(f'`{was}=`' for was, _ in moved)}), or reorder the arguments."
+    else:
+        fix = "Reorder the arguments."
+    return finding(
+        "WC202",
+        Severity.WARNING,
+        m,
+        call.line,
+        f"this call to `{target.label}` passes arguments in the old order: "
+        + ", ".join(f"the one for `{was}` now goes to `{now}`" for was, now in moved),
+        f"{fix} New signature: {signature_hint(target.label, _display_spec(target), new_sym)}",
+        target.fq,
+    )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
     """WC202: calls broken by a changed signature or non-callable property."""
     yield from _property_calls(ctx)
@@ -324,8 +354,14 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
             if target.fq not in changed or ctx.is_new_line(m, call.line):
                 continue
             old_spec, new_sym = changed[target.fq]
+            if bind_problem(target, call, old_spec) is not None:
+                continue
             new_problem = bind_problem(target, call)
-            if new_problem is None or bind_problem(target, call, old_spec) is not None:
+            if new_problem is None:
+                # The call still fits. Unless its arguments were edited too, it may now mean something else.
+                edited = any(ctx.is_new_line(m, n) for n in range(call.line + 1, call.end_line + 1))
+                if not edited and (moved := _swapped_arguments(target, call, old_spec)):
+                    yield _swap_finding(m, call, target, moved, new_sym)
                 continue
             yield finding(
                 "WC202",
