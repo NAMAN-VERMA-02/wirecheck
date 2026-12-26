@@ -234,8 +234,8 @@ def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec 
     return changed
 
 
-def _static_property_owner(idx: ProjectIndex, cls: str, name: str) -> str | None:
-    """Resolve a property only through known, non-dynamic single inheritance."""
+def _static_member_owner(idx: ProjectIndex, cls: str, name: str, kinds: tuple[str, ...]) -> str | None:
+    """Resolve a member only through known, non-dynamic single inheritance."""
     seen: set[str] = set()
     owner = None
     while cls not in seen:
@@ -248,7 +248,7 @@ def _static_property_owner(idx: ProjectIndex, cls: str, name: str) -> str | None
         if info.dynamic or len(bases) > 1:
             return None
         if owner is None and name in info.own_members():
-            if info.method_kinds.get(name) != "property" or name in info.class_attrs or name in info.instance_attrs:
+            if info.method_kinds.get(name) not in kinds or name in info.class_attrs or name in info.instance_attrs:
                 return None
             owner = cls
         if not bases:
@@ -257,6 +257,13 @@ def _static_property_owner(idx: ProjectIndex, cls: str, name: str) -> str | None
         if parent is None or parent.kind != "class":
             return None
         cls = parent.fq
+    return None
+
+
+def _known_dispatch_owner(idx: ProjectIndex, cls: str, name: str, kinds: tuple[str, ...]) -> str | None:
+    owner = _static_member_owner(idx, cls, name, kinds)
+    if owner and all(_static_member_owner(idx, d, name, kinds) == owner for d in idx.descendants(cls)):
+        return owner
     return None
 
 
@@ -280,10 +287,7 @@ def _property_calls(ctx: CheckContext) -> Iterator[Finding]:
             # A typed receiver can be a subclass; only report where dispatch is known.
             key = (cls, acc.attr)
             if key not in owners:
-                owner = _static_property_owner(idx, cls, acc.attr)
-                if owner and any(_static_property_owner(idx, d, acc.attr) != owner for d in idx.descendants(cls)):
-                    owner = None
-                owners[key] = owner
+                owners[key] = _known_dispatch_owner(idx, cls, acc.attr, ("property",))
             owner = owners[key]
             fq = f"{owner}.{acc.attr}"
             if fq not in changed:
@@ -307,9 +311,139 @@ def _property_calls(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_METHOD_KINDS = ("instance", "static", "class")
+
+
+def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
+    """Methods which were definitely ordinary properties in the base revision."""
+    out: dict[str, tuple[Symbol, bool]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if not base or base.parse_error or base.has_star_import or "property" in base.top_bound:
+            continue
+        for cls, info in m.classes.items():
+            old_info = base.classes.get(cls)
+            if not old_info or old_info.dynamic or info.dynamic or "property" in old_info.own_members():
+                continue
+            for name, kind in info.method_kinds.items():
+                if kind not in _METHOD_KINDS or old_info.method_kinds.get(name) != "property":
+                    continue
+                old, sym = base.symbols.get(f"{cls}.{name}"), m.symbols.get(f"{cls}.{name}")
+                if not old or old.decorators != ["property"] or not sym or not sym.params:
+                    continue
+                if (
+                    not old.params
+                    or old.params.bind_error(1, [])
+                    or sym.decorators not in ([], ["classmethod"], ["staticmethod"])
+                ):
+                    continue
+                if any(d in m.top_bound or d in info.own_members() or m.has_star_import for d in sym.decorators):
+                    continue
+                if (
+                    name in old_info.class_attrs
+                    or name in old_info.instance_attrs
+                    or name in ctx.index.foreign_attr_stores
+                ):
+                    continue
+                value = old.property_value
+                non_callable = bool(value) and (
+                    value == "literal" or value not in base.top_bound | old_info.own_members()
+                )
+                out[f"{m.name}.{cls}.{name}"] = sym, non_callable
+    return out
+
+
+def _before_property_change(ctx: CheckContext) -> ProjectIndex:
+    """Resolve old receivers against the old classes/imports, reusing the modules already parsed."""
+    idx = ctx.index
+    before = ProjectIndex(root=idx.root, config=idx.config, source_roots=idx.source_roots)
+    modules = {m.path: m for m in idx.every_module() if m.path not in ctx.base_modules}
+    modules.update((m.path, m) for m in ctx.base_modules.values() if m is not None)
+    for path, mod in sorted(modules.items()):
+        if not mod.importable:
+            before.scripts[path] = mod
+        else:
+            before.by_path[path] = mod
+            existing = before.modules.get(mod.name)
+            if existing is None or (existing.is_test and not mod.is_test):
+                before.modules[mod.name] = mod
+    return before
+
+
+def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
+    changed = _former_properties(ctx)
+    if not changed:
+        return
+    idx = ctx.index
+    names = {fq.rsplit(".", 1)[-1] for fq in changed}
+    owners: dict[tuple[str, str], str | None] = {}
+    old_owners: dict[tuple[str, str], str | None] = {}
+    before = _before_property_change(ctx)
+
+    def old_owner(module: Module, typ: str, name: str) -> str | None:
+        cls = before.resolve_type(module, typ)
+        if cls is None:
+            return None
+        key = (cls, name)
+        if key not in old_owners:
+            old_owners[key] = _known_dispatch_owner(before, cls, name, ("property",))
+        return old_owners[key]
+
+    for m in idx.every_module():
+        old = ctx.base_modules.get(m.path, m)
+        if m.parse_error or not old or old.parse_error:
+            continue
+        # A read line can be unchanged even when a parameter annotation or import changed.
+        # Ambiguous old receivers are safe only if *all* dispatch to the same old property.
+        old_types: dict[tuple[str, str, str], set[str]] = {}
+        if old is not m:
+            for previous in old.member_accesses:
+                if previous.attr in names and previous.value_use:
+                    key = (previous.receiver, previous.attr, previous.value_use[0])
+                    old_types.setdefault(key, set()).add(previous.type_expr)
+        for acc in m.member_accesses:
+            if acc.attr not in names or not acc.value_use:
+                continue
+            kind, start, end = acc.value_use
+            if ctx.changes.touches(m.path, start, end):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None:
+                continue
+            if acc.type_expr.startswith("@class:") and any(
+                "classmethod" in s.decorators and s.line <= acc.line <= s.end_line for s in m.symbols.values()
+            ):
+                continue  # cls.member accesses the class, not a property value on an instance
+            key = (cls, acc.attr)
+            if key not in owners:
+                owners[key] = _known_dispatch_owner(idx, cls, acc.attr, _METHOD_KINDS)
+            fq = f"{owners[key]}.{acc.attr}"
+            if fq not in changed:
+                continue
+            types = old_types.get((acc.receiver, acc.attr, kind), set()) if old is not m else {acc.type_expr}
+            if not types:
+                continue
+            if any(old_owner(old, typ, acc.attr) != owners[key] for typ in types):
+                continue
+            sym, non_callable = changed[fq]
+            if kind == "result" and not non_callable:
+                continue  # forwarding a callable (or an unknown value) can still be correct
+            spec = bound_spec(sym.params, "staticmethod" not in sym.decorators)
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{sym.qualname}` changed from a property to a method; this reads the method instead of its value",
+                f"Call the method to obtain its value. New signature: {signature_hint(sym.qualname, spec, sym)}.",
+                fq,
+            )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: calls broken by a changed signature or non-callable property."""
+    """WC202: callers broken by a change of signature or a property/method conversion."""
     yield from _property_calls(ctx)
+    yield from _former_property_reads(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
