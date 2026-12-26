@@ -845,3 +845,7 @@ def test_a_wrapped_partial_run_is_partial(command):
 @pytest.mark.parametrize("command", ["uvx pytest", 'bash -c "pytest"'])
 def test_a_wrapped_full_run_stays_full(command):
     assert C._test_command(command) == ("pytest", True, False)
+
+
+def test_uvx_with_options_is_still_only_a_possible_test_run():
+    assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)

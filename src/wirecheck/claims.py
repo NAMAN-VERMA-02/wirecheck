@@ -197,7 +197,7 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
             ["bundle", "exec"],
         ):
             args = args[2:]
-        if args[:1] == ["uvx"]:
+        if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
             args = args[1:]
         if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] == "-c":
             inner = _test_command(args[2])  # the quoted command is one word: split it again
