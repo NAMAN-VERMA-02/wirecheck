@@ -231,6 +231,25 @@ def test_wc102_silent_for_sibling_script_module(repo):
     assert not findings_for(repo.check(), "WC102")
 
 
+@pytest.mark.parametrize(
+    ("module", "version", "advice"),
+    [
+        ("imp", "3.12", "importlib"),
+        ("asyncore", "3.12", "asyncio"),
+        ("distutils", "3.12", "shutil"),
+        ("cgi", "3.13", "html"),
+        ("telnetlib", "3.13", "telnetlib3"),
+    ],
+)
+def test_wc102_removed_stdlib_module(repo, module, version, advice):
+    repo.write({"app/api.py": f"import {module}\n"})
+    (finding,) = findings_for(repo.check(), "WC102")
+    assert finding.severity.value == "error"
+    assert f"removed from the standard library in Python {version}" in finding.message
+    assert advice in finding.message
+    assert "not installed" not in finding.message
+
+
 # WC103 ------------------------------------------------------------------------------
 def test_wc103_missing_module_attribute(repo):
     repo.write({"app/api.py": "from app import users\n\nusers.fetch_user(1)\n"})
