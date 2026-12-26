@@ -337,6 +337,24 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if top in existing_tops:
                 continue  # the project already imports it elsewhere: not new to this change
             kind = deps.classify(top)
+        removed = _REMOVED_STDLIB_MODULES.get(top)
+        if removed is not None and kind in ("stdlib", "unknown"):
+            version, replacement = removed
+            advice = (
+                f"Use `{replacement}` instead."
+                if replacement
+                else "Remove the import; there is no direct standard-library replacement."
+            )
+            yield finding(
+                "WC102",
+                Severity.WARNING if relaxed else Severity.ERROR,
+                m,
+                imp.line,
+                f"`{top}` was removed from the standard library in Python {version}. {advice}",
+                None,
+                top,
+            )
+            continue
             if kind == "unknown" and imp.type_checking:
                 continue  # stub-only modules such as `_typeshed` exist only for type checkers
             if kind == "unknown":
