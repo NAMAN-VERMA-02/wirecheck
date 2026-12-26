@@ -517,6 +517,145 @@ def test_wc202_preexisting_invalid_call_is_silent(tmp_path):
     assert not findings_for(repo.check(), "WC202")
 
 
+def _convert_property(
+    tmp_path, reader, *, getter="return 3", after=None, extra="", current_read=None, method="def vat(self):"
+):
+    models = f"class Cart:\n    @property\n    def vat(self):\n        {getter}\n" + extra
+    repo = Repo(tmp_path).write({"models.py": models, "use.py": reader}).commit()
+    repo.write({"models.py": after or models.replace("    @property\n    def vat(self):", f"    {method}", 1)})
+    if current_read is not None:
+        repo.write({"use.py": current_read})
+    return repo
+
+
+@pytest.mark.parametrize("expr", ["cart.vat * 2", "2 + cart.vat", "-cart.vat", "cart.vat[0]"])
+def test_wc202_property_becomes_method_in_unchanged_value_use(tmp_path, expr):
+    reader = f"from models import Cart\ndef total(cart: Cart):\n    return {expr}\n"
+    repo = _convert_property(tmp_path, reader, getter="return self.rate")
+    (f,) = findings_for(repo.check(), "WC202")
+    assert (f.path, f.line, f.symbol) == ("use.py", 3, "models.Cart.vat")
+    assert "property" in f.message and "method" in f.message
+    assert "Cart.vat()" in f.hint and "models.py:2" in f.hint
+
+
+@pytest.mark.parametrize("stmt", ["value = cart.vat", "value: int = cart.vat", "return cart.vat"])
+def test_wc202_property_known_value_forwarded(tmp_path, stmt):
+    reader = f"from models import Cart\ndef total():\n    cart = Cart()\n    {stmt}\n"
+    repo = _convert_property(tmp_path, reader, current_read=reader + "# unrelated edit\n")
+    assert [f.line for f in findings_for(repo.check(), "WC202")] == [4]
+
+
+def test_wc202_property_method_with_required_argument_has_accurate_hint(tmp_path):
+    reader = "from models import Cart\ndef total(cart: Cart):\n    return cart.vat * 2\n"
+    repo = _convert_property(tmp_path, reader, method="def vat(self, country):")
+    (f,) = findings_for(repo.check(), "WC202")
+    assert "Cart.vat(country)" in f.hint
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_wc202_property_read_with_inheritance(tmp_path, override):
+    child = "\nclass Child(Cart):\n" + ("    @property\n    def vat(self): return 2\n" if override else "    pass\n")
+    reader = "from models import Child, Cart\ndef f(cart: Child): return cart.vat * 2\ndef g(cart: Cart): return cart.vat * 2\n"
+    repo = _convert_property(tmp_path, reader, extra=child)
+    assert [f.line for f in findings_for(repo.check(), "WC202")] == ([] if override else [2, 3])
+
+
+@pytest.mark.parametrize(
+    ("reader", "getter"),
+    [
+        ("cart.vat()", "return 3"),
+        ("cart.vat = 3", "return 3"),
+        ("del cart.vat", "return 3"),
+        ("cb = cart.vat", "return lambda: 3"),
+        ("return cart.vat", "return self.unknown"),
+        ("register(cart.vat)", "return lambda: 3"),
+        ("return callable(cart.vat)", "return lambda: 3"),
+        ("return Cart.vat", "return 3"),
+        ("return '%s' % cart.vat", "return 3"),
+        ("with pytest.raises(TypeError):\n        return cart.vat * 2", "return 3"),
+    ],
+)
+def test_wc202_property_to_method_near_misses(tmp_path, reader, getter):
+    use = f"from models import Cart\nimport pytest\ndef f(cart: Cart):\n    {reader}\n"
+    repo = _convert_property(tmp_path, use, getter=getter)
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_changed_read_is_not_a_stranded_caller(tmp_path):
+    old = "from models import Cart\ndef total(cart: Cart): return 0\n"
+    repo = _convert_property(tmp_path, old, current_read=old.replace("return 0", "return cart.vat * 2"))
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_instance_read_not_class_descriptor(tmp_path):
+    extra = "\n    def instance(this): return this.vat * 2\n    @classmethod\n    def desc(klass): return klass.vat\n"
+    repo = _convert_property(tmp_path, "", extra=extra)
+    found = findings_for(repo.check(), "WC202")
+    assert [(f.path, f.line) for f in found] == [("models.py", 5)]
+
+
+@pytest.mark.parametrize("method", ["@replaced\n    def vat(self):", "@property\n    def vat(self):"])
+def test_wc202_no_proven_method_conversion(tmp_path, method):
+    reader = "from models import Cart\ndef total(cart: Cart): return cart.vat * 2\n"
+    repo = _convert_property(tmp_path, reader, method=method)
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_property_method_cache_parity(tmp_path):
+    reader = "from models import Cart\ndef total(cart: Cart): return cart.vat * 2\n"
+    repo = _convert_property(tmp_path, reader)
+    expected = findings_for(repo.check(), "WC202")
+    assert len(expected) == 1
+    assert findings_for(repo.check(use_cache=True), "WC202") == expected
+    assert findings_for(repo.check(use_cache=True), "WC202") == expected
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("cart\n        .vat()", "cart\n        .vat"),
+        ("cart\n        .other", "cart\n        .vat"),
+        ("cart.vat\n        is None", "cart.vat\n        * 2"),
+    ],
+)
+def test_wc202_property_use_edited_on_a_continuation_line(tmp_path, before, after):
+    reader = f"from models import Cart\ndef f(cart: Cart):\n    return (\n        {before}\n    )\n"
+    repo = _convert_property(tmp_path, reader, current_read=reader.replace(before, after))
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_old_broken_getter_is_not_a_regression(tmp_path):
+    reader = "from models import Cart\ndef f(cart: Cart): return cart.vat * 2\n"
+    before = "class Cart:\n    @property\n    def vat(self, required): return 3\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": reader}).commit()
+    repo.write({"models.py": before.replace("    @property\n", "")})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_removed_child_override_does_not_strand_a_callback(tmp_path):
+    reader = "from models import Child\ndef f(child: Child): return child.vat\n"
+    before = (
+        "class Cart:\n    @property\n    def vat(self): return 3\nclass Child(Cart):\n    def vat(self): return 4\n"
+    )
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": reader}).commit()
+    repo.write({"models.py": before.replace("    @property\n", "").replace("    def vat(self): return 4", "    pass")})
+    assert not findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize("rebind", ["annotation", "import"])
+def test_wc202_changed_receiver_does_not_strand_a_callback(tmp_path, rebind):
+    reader = (
+        "from models import Other as T\ndef f(cart: T):\n    return cart.vat\n"
+        if rebind == "import"
+        else "from models import Other, Cart\ndef f(cart: Other):\n    return cart.vat\n"
+    )
+    current = reader.replace("Other as T", "Cart as T").replace("cart: Other", "cart: Cart")
+    repo = _convert_property(
+        tmp_path, reader, extra="\nclass Other:\n    def vat(self): return 3\n", current_read=current
+    )
+    assert not findings_for(repo.check(), "WC202")
+
+
 # WC203 ------------------------------------------------------------------------------
 def test_wc203_renamed_function_still_imported(repo):
     changed = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")
