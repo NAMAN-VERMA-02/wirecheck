@@ -291,7 +291,10 @@ def test_explain_lists_rules_with_defaults(capsys):
     assert cli.main(["explain", "--list"]) == 0
     assert capsys.readouterr() == listing
 
-    header, *lines = listing.out.splitlines()
+    table = listing.out.splitlines()
+    if "" in table:
+        table = table[: table.index("")]
+    header, *lines = table
     assert "Default severity" in header and "Enabled by default" in header
     rows = [line.split() for line in lines]
     assert [(rid, name) for rid, name, _, _ in rows] == sorted(ALL_RULES.items())
@@ -552,3 +555,10 @@ def test_a_link_to_a_file_outside_the_project_is_checked(tmp_path, capsys, args)
         pytest.skip("links need a privilege on Windows")
     assert cli.main(["check", "--root", str(root), *args]) == 1
     assert "link.py" in capsys.readouterr().out
+
+
+def test_check_with_fail_on_never_in_config_reports_and_exits_zero(project, fake_engine, capsys):
+    (project / ".wirecheck.toml").write_text('fail_on = "never"\n')
+    fake_engine.findings = [ERR]
+    assert cli.main(["check", "--root", str(project)]) == 0
+    assert "WC201" in capsys.readouterr().out

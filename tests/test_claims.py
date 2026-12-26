@@ -108,6 +108,39 @@ def test_backticked_paths_without_combining_marks_keep_the_path_match():
     assert bad("Updated `--config=ruff.toml`", ev(C.FileDiff("ruff.toml", added=["a = 1"]))) == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "web/Cart.vue",
+        "web/Cart.svelte",
+        "notebooks/demo.ipynb",
+        "proto/cart.proto",
+        "infra/main.tf",
+        "config/pom.xml",
+        "build.gradle",
+        "data/cart.csv",
+        "schema/cart.graphql",
+        "scripts/deploy.ps1",
+        "assets/logo.svg",
+        ".env.example",
+    ],
+)
+def test_more_file_endings_are_paths_in_claims(name):
+    assert kinds(f"Created `{name}`") == [("file", "add", name)]
+
+
+def test_a_file_name_without_a_folder_is_not_a_symbol():
+    assert kinds("Added `Cart.vue`") == [("file", "add", "Cart.vue")]
+
+
+def test_an_example_host_is_not_a_file():
+    assert kinds("Removed shop.example from the list") == []
+
+
+def test_a_dotted_symbol_name_is_still_a_symbol():
+    assert kinds("Added `cart.total`") == [("symbol", "add", "total")]
+
+
 def test_template_type_of_change_box_is_not_a_compat_claim():
     assert kinds("- [x] Bug fix (non-breaking change which fixes an issue)") == []
 
@@ -761,6 +794,16 @@ def _bash(command, out=_PASS, error=False):
         ([_EDIT, _bash("./scripts/test.sh", "done")], "unknown"),
         ([_EDIT, _bash("./check.sh", "boom", True)], "unknown"),
         ([_EDIT, _bash("pytest"), _bash("sed -i s/a/b/ app.py", "")], "unknown"),
+        ([_EDIT, _bash("pytest"), _bash("git apply fix.patch", "")], "unknown"),
+        ([_EDIT, _bash("pytest"), _bash("cat > app.py <<'EOF'\nbroken()\nEOF", "")], "unknown"),
+        ([_EDIT, _bash("pytest"), _bash("echo broken > app.py", "")], "unknown"),
+        ([_EDIT, _bash("pytest"), _bash("echo broken >> app.py", "")], "unknown"),
+        ([_EDIT, _bash("pytest"), _bash("echo broken | tee app.py", "")], "unknown"),
+        ([_EDIT, _bash("pytest"), _bash("echo broken | tee -a app.py", "")], "unknown"),
+        ([_EDIT, _bash("pytest > out.txt", _PASS)], "backed"),
+        ([_EDIT, _bash("pytest 2> /dev/null", _PASS)], "backed"),
+        ([_EDIT, _bash("pytest"), _bash("echo summary > out.txt", "")], "backed"),
+        ([_EDIT, _bash("pytest"), _bash("cat > README.md <<'EOF'\ncat > app.py\nEOF", "")], "backed"),
         ([_EDIT, _bash("pytest 2>&1 | head -2", "collected 10 items")], "unknown"),
         ([_EDIT, _bash("pytest tests/test_a.py"), _bash("pytest tests/test_b.py")], "unknown"),
         # false reports

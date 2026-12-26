@@ -28,6 +28,7 @@ from .model import (
     CallSite,
     ClassInfo,
     DynamicImport,
+    HiddenUse,
     ImportRef,
     Marker,
     MemberAccess,
@@ -40,11 +41,22 @@ from .model import (
 from .pyparse import parse_module
 
 _CONFIG_SUFFIXES = {".toml", ".cfg", ".ini", ".yaml", ".yml", ".json", ".conf", ".ipynb"}  # notebooks import code too
+_HANDLER_CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini"}
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
-_CACHE_SCHEMA = 22
+_CONFIG_SLASH_HANDLER_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:@-])"
+    r"([A-Za-z_][A-Za-z0-9_]*+(?:/[A-Za-z_][A-Za-z0-9_]*+)++)\.([A-Za-z_][A-Za-z0-9_]*+)"
+    r"(?![A-Za-z0-9_./:-])"
+)
+_NON_SYMBOL_EXTS = {
+    "cfg", "conf", "css", "csv", "env", "gif", "gz", "htm", "html", "ico", "ini", "jpeg", "jpg",
+    "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
+    "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
+}  # fmt: skip
+_CACHE_SCHEMA = 30
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -457,8 +469,8 @@ class ProjectIndex:
             return False
         try:
             proc = subprocess.run(
-                ["git", "-C", str(self.root), "check-ignore", "--no-index", "--stdin"],
-                input="\n".join(rel_paths),
+                ["git", "-C", str(self.root), "check-ignore", "--no-index", "-z", "--stdin"],
+                input="\0".join(rel_paths),
                 capture_output=True,
                 encoding="utf-8",
                 errors="surrogateescape",
@@ -478,9 +490,13 @@ class ProjectIndex:
 
     def module_defines(self, mod: Module, name: str) -> bool | None:
         """True/False if `name` is (not) available from `mod`; None when it cannot be known."""
-        if name in mod.symbols or name in mod.top_bound or name in _MODULE_DUNDERS:
-            return True
         if mod.dunder_all and name in mod.dunder_all:
+            return True
+        return self.module_binds(mod, name)
+
+    def module_binds(self, mod: Module, name: str) -> bool | None:
+        """Like `module_defines`, without taking the word of `__all__` for it."""
+        if name in mod.symbols or name in mod.top_bound or name in _MODULE_DUNDERS:
             return True
         if f"{mod.name}.{name}" in self.modules:
             return True  # submodule
@@ -939,6 +955,7 @@ def _module_from_dict(d: dict) -> Module:
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
+    d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
     d["dynamic_import_calls"] = [DynamicImport(**c) for c in d.get("dynamic_import_calls", [])]
     d["classes"] = {
         k: ClassInfo(
@@ -956,6 +973,7 @@ def _module_from_dict(d: dict) -> Module:
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     for key in _SET_FIELDS:
         d[key] = set(d[key])
+    d["exports"] = {k: (v[0], v[1]) for k, v in d.get("exports", {}).items()}
     d["suppressions"] = {int(k): set(v) for k, v in d["suppressions"].items()}
     return Module(**d)
 
@@ -1219,6 +1237,13 @@ def build_index(
             except OSError:
                 continue
         index.config_refs.update(_CONFIG_IDENT_RE.findall(text))
+        if Path(rel).suffix.lower() in _HANDLER_CONFIG_SUFFIXES:
+            for mod_path, func in _CONFIG_SLASH_HANDLER_RE.findall(text):
+                if func.lower() in _NON_SYMBOL_EXTS:
+                    continue
+                mod = index.modules.get(mod_path.replace("/", ".")) or index.by_path.get(f"{mod_path}.py")
+                if mod is not None and (func in mod.symbols or func in mod.top_bound):
+                    index.config_refs.add(f"{mod.name}.{func}")
 
     index.stats = {"modules": len(index.by_path), "parsed": parsed, "cache_hits": hits}
     return index

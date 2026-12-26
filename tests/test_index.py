@@ -294,3 +294,37 @@ def test_cache_deferred_fields_are_positional_rows(tmp_path):
     assert third.stats["parsed"] == 0
     for name, mod in first.modules.items():
         assert third.modules[name] == mod
+
+
+def test_is_ignored_detects_gitignored_paths_across_multiple_candidates(tmp_path):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path).write({".gitignore": "pkg/generated.py\n*_pb2.py\n", "pkg/__init__.py": ""}).commit()
+    idx = build_index(repo.root, repo.config(), use_cache=False)
+
+    assert idx.is_ignored([]) is False
+    # Multiple candidates (as passed by _candidate_paths): must not fail due to Windows CRLF translation.
+    assert idx.is_ignored(["pkg/generated.py", "pkg/generated/__init__.py", "pkg/generated.pyi", "pkg/generated.pyx"])
+    assert idx.is_ignored(["pkg/other.py", "pkg/schema_pb2.py"])
+    assert idx.is_ignored(["pkg/other.py", "pkg/another.py"]) is False
+
+
+def test_is_ignored_avoids_newline_delimited_stdin(tmp_path, monkeypatch):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path).write({".gitignore": "pkg/ignored.py\n", "pkg/__init__.py": ""}).commit()
+    idx = build_index(repo.root, repo.config(), use_cache=False)
+    captured: list[tuple[list[str], str]] = []
+    real_run = index_mod.subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        captured.append((list(cmd), kwargs.get("input", "")))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(index_mod.subprocess, "run", spy_run)
+    assert idx.is_ignored(["pkg/ignored.py", "pkg/other.py"]) is True
+    assert len(captured) == 1
+    cmd, stdin_data = captured[0]
+    assert "-z" in cmd
+    assert "\n" not in stdin_data
+    assert stdin_data == "pkg/ignored.py\0pkg/other.py"

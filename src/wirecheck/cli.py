@@ -289,6 +289,19 @@ def cmd_contracts(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _typescript_skip_note() -> str:
+    """The one place a missing optional extra is mentioned, per the design.
+
+    ``wirecheck check`` stays silent on TypeScript and JavaScript files when
+    the extra is absent; ``wirecheck explain`` says they were skipped.
+    """
+    from .tsparse import parser_available
+
+    if parser_available():
+        return ""
+    return "TypeScript and JavaScript files were skipped: install wirecheck[typescript] to parse them."
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     from .report import rule_docs, rule_names
 
@@ -301,6 +314,10 @@ def cmd_explain(args: argparse.Namespace) -> int:
         for rid, name in sorted(names.items()):
             enabled = "no" if rid in DEFAULT_OFF else "yes"
             print(f"{rid:5} {name:{width}}  {DEFAULT_SEVERITY[rid]:16}  {enabled}")
+        note = _typescript_skip_note()
+        if note:
+            print()
+            print(note)
         return EXIT_OK
 
     docs = rule_docs()
@@ -316,6 +333,10 @@ def cmd_explain(args: argparse.Namespace) -> int:
     print(title)
     print("-" * len(title))
     print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    note = _typescript_skip_note()
+    if note:
+        print()
+        print(note)
     return EXIT_OK
 
 
@@ -381,10 +402,34 @@ def cmd_install(args: argparse.Namespace) -> int:
             res = install_git(root, force=args.force)
     except (ValueError, FileExistsError) as exc:
         raise UsageError(str(exc)) from exc
+    return _print_result(res)
+
+
+def _print_result(res) -> int:
     print(f"wirecheck: {res.message}")
     if res.backup:
         print(f"wirecheck: previous version saved to {res.backup}")
     return EXIT_OK
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from .hooks import uninstall_claude, uninstall_cursor, uninstall_gemini, uninstall_git, uninstall_statusline
+
+    root = _root(args.root)
+    try:
+        if args.target == "claude":
+            res = uninstall_claude(root)
+        elif args.target == "gemini":
+            res = uninstall_gemini(root)
+        elif args.target == "cursor":
+            res = uninstall_cursor(root)
+        elif args.target == "statusline":
+            res = uninstall_statusline()
+        else:
+            res = uninstall_git(root)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    return _print_result(res)
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -501,6 +546,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--force", action="store_true", help="git: replace an existing pre-commit hook")
     add_root(i)
     i.set_defaults(func=cmd_install)
+
+    u = sub.add_parser("uninstall", help="remove what `install` wrote")
+    u.add_argument("target", choices=("claude", "gemini", "cursor", "statusline", "git"))
+    add_root(u)
+    u.set_defaults(func=cmd_uninstall)
 
     h = sub.add_parser("hook", help="run as an agent hook (reads the hook JSON on stdin)")
     h.add_argument(

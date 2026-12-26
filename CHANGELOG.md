@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+**New**
+- `# wirecheck: ignore-file` before the first statement silences a whole file, `# wirecheck: ignore-file[WC104]` only
+  the named rules (#213).
+- `fail_on = "never"` works in the settings too: findings are reported, nothing fails or blocks the agent from
+  stopping (#223).
+- Ignore comments take rule names as well as IDs, such as `ignore[unknown-member]` (#222).
+
+**Important fixes**
+- WC104 reports a name that only another scope defines, such as a local of another function or a class attribute
+  used without `self.` (#232).
+- An ignore comment with a rule name, a space before the bracket or a typo no longer silences every rule on its line
+  (#222). Only a comment without a bracket does. Findings that such a comment hid by accident will show up now.
+- A mistake in the settings no longer switches the agent hooks off without a word. They still let the agent go on, and
+  say what is wrong and that nothing was checked (#217).
+- The Stop hook lets the agent stop after one retry when it only words the same false claim differently. A test run
+  that failed in the meantime counts as a new problem (#215).
+- `check --files` refuses a path outside the project with exit code 2. Before, `../x.py` gave a clean result without a
+  check (#218).
+
+**Fewer false alarms**
+- WC101 knows modules that git ignores on Windows too, such as a generated `_version.py` (#225).
+- WC102 reads `tox.ini` and `noxfile.py` (#210), more names for conda files such as `environment-dev.yml`, and
+  `dependencies: [a, b]` on one line (#208).
+- WC104 knows `__cached__` (#219).
+- WC402 leaves an old TODO alone that only moved, in the same file or to another one (#220).
+
+**Catches more**
+- WC201 finds a wrong field name in `dataclasses.replace(...)` and in `_replace(...)` of a `NamedTuple` (#212).
+- WC203 finds a removed or renamed name that `__all__` of its module still lists (#226).
+- WC403 finds a test, or a test file, whose new name pytest does not collect (#221).
+- A normal comment no longer backs the claim that docstrings were added (#207).
+- Claims about more kinds of files are checked, such as `.vue`, `.svelte`, `.ipynb`, `.tf`, `.csv` and `.env.example`
+  (#224).
+
+Thanks to @osamaPY, @moaedsamer, @Viraj-Anand, @KaranDev316, @om-kulkarni1281 and @IamWasee for these pull requests.
+
 ## 0.5.0 (2026-12-25)
 
 **Safer against the change it checks**

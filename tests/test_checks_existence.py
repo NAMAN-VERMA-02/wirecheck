@@ -58,6 +58,23 @@ def test_wc101_import_of_missing_name(repo):
     assert "get_user" in f.hint
 
 
+@pytest.mark.parametrize(
+    ("comment", "reported"),
+    [
+        ("", True),
+        ("  # wirecheck: ignore[WC307]", True),
+        ("  # wirecheck: ignore[unknown-member]", True),
+        ("  # wirecheck: ignore [WC307]", True),
+        ("  # wirecheck: ignore[WC101]", False),
+        ("  # wirecheck: ignore[unresolved-import]", False),
+        ("  # wirecheck: ignore", False),
+    ],
+)
+def test_wc101_ignore_comment_only_silences_the_rules_it_names(repo, comment, reported):
+    repo.write({"app/api.py": f"from app.users import fetch_user{comment}\n\nfetch_user(1)\n"})
+    assert bool(findings_for(repo.check(), "WC101")) is reported
+
+
 def test_wc101_import_of_missing_module(repo):
     repo.write({"app/api.py": "import app.userz\n"})
     (f,) = findings_for(repo.check(), "WC101")
@@ -289,6 +306,69 @@ def test_wc104_silent_for_windows_only_builtin(repo):
     assert not findings_for(repo.check(), "WC104")
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def load():\n    rows = [1]\n    return rows\n\n\ndef report():\n    load()\n    return len(rows)\n",
+        "class Store:\n    rows = []\n\n    def report(self):\n        return len(rows)\n",
+    ],
+    ids=["local of another function", "class attribute without self"],
+)
+def test_wc104_name_defined_only_in_another_scope(repo, source):
+    repo.write({"app/api.py": source})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`rows`" in f.message and "line 2" in f.hint
+
+
+def test_wc104_silent_for_names_an_enclosing_scope_defines(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                COUNT = 0
+
+
+                def outer(rows):
+                    def inner():
+                        nonlocal rows
+                        global COUNT
+                        COUNT += len(rows) + LIMIT
+                        return [r for r in rows if (last := r)], last
+
+                    try:
+                        return inner()
+                    except OSError as error:
+                        return error
+
+
+                LIMIT = 3
+
+
+                class Store:
+                    rows = [1]
+                    doubled = [r * 2 for r in rows]
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "import builtins\n\nbuiltins.rows = 1",
+        "import sys\n\nsetattr(sys.modules[__name__], 'rows', 1)",
+        "from enum import IntEnum, global_enum\n\n\n@global_enum\nclass E(IntEnum):\n    A = 1",
+    ],
+)
+def test_wc104_silent_for_other_scopes_when_names_can_be_injected(repo, header):
+    repo.write(
+        {
+            "app/api.py": f"{header}\n\n\ndef load():\n    rows = 1\n    return rows\n\n\ndef report():\n    return rows\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
 # WC105 ------------------------------------------------------------------------------
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(
@@ -448,6 +528,22 @@ def test_syntax_error_names_the_running_python(tmp_path):
     (f,) = findings_for(repo.check(), "WC100")
     assert f.severity.value == "error" and f.line == 1
     assert f"Python {sys.version_info.major}.{sys.version_info.minor} cannot parse this file" in f.message
+
+
+def test_wc101_ignores_gitignored_module(tmp_path):
+    repo = Repo(tmp_path).write({".gitignore": "app/generated.py\n", "app/__init__.py": ""}).commit()
+    repo.write(
+        {
+            "app/use.py": """
+                import app.generated
+                from app.generated import Schema
+                import app.missing
+                from app.missing import Missing
+            """
+        }
+    )
+    wc101 = findings_for(repo.check(), "WC101")
+    assert [f.symbol for f in wc101] == ["app.missing", "app.missing"]
 
 
 def test_syntax_error_already_present_at_base_is_information(tmp_path):

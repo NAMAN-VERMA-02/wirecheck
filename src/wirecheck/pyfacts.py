@@ -254,6 +254,39 @@ def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
     return body
 
 
+_STUB_TEXT_RE = re.compile(
+    r"\bnot (?:yet )?implemented\b|\bto be implemented\b|\bimplement (?:this|me|later|here)\b", re.IGNORECASE
+)
+# "todo.txt", "My TODO list" and a status "TODO" are normal values, "TODO: call the gateway" is not.
+_STUB_TAG_RE = re.compile(r"^\W*(?:TODO|FIXME)\s*[:(-]\s*\w")
+_BARE_TAG_RE = re.compile(r"^\W*(?:TODO|FIXME)\W*$")
+_HTTP_501_RE = re.compile(r"\b501\b")
+
+
+def _str_literal(node: ast.expr | None) -> str:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def _is_stub_text(text: str, bare_tag: bool = True) -> bool:
+    if _STUB_TAG_RE.search(text) or bare_tag and _BARE_TAG_RE.search(text):
+        return True
+    # "501 Not Implemented" in any phrasing is an intentional HTTP status, not a stub.
+    return bool(_STUB_TEXT_RE.search(text)) and not _HTTP_501_RE.search(text)
+
+
+def _print_stub_text(call: ast.Call) -> str:
+    if dotted(call.func) not in ("print", "builtins.print") or not call.args:
+        return ""
+    if any(isinstance(n, ast.Call) for kw in call.keywords for n in ast.walk(kw.value)):
+        return ""
+    parts: list[str] = []
+    for arg in call.args:
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return ""
+        parts.append(arg.value)
+    return " ".join(parts)
+
+
 def stub_kind(node: FunctionNode) -> str:
     """Non-empty when the function body is a placeholder."""
     body = _strip_docstring(node.body)
@@ -268,14 +301,23 @@ def stub_kind(node: FunctionNode) -> str:
         return "ellipsis"
     if isinstance(stmt, ast.Raise) and stmt.exc is not None:
         exc = stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc
-        # `raise NotImplemented` is the same placeholder with a mistake in it (it raises a TypeError)
-        if dotted(exc) in (
-            "NotImplementedError",
-            "builtins.NotImplementedError",
-            "NotImplemented",
-            "builtins.NotImplemented",
-        ):
+        name = dotted(exc)
+        if name in ("NotImplementedError", "builtins.NotImplementedError"):
             return "not-implemented"
+        # `raise NotImplemented` is the same placeholder with a mistake in it (it raises a TypeError)
+        if name in ("NotImplemented", "builtins.NotImplemented"):
+            return "not-implemented-constant"
+    if isinstance(stmt, ast.Return) and _is_stub_text(_str_literal(stmt.value), bare_tag=False):
+        return "return-stub"
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and _is_stub_text(_print_stub_text(stmt.value)):
+        return "print-stub"
+    if (
+        isinstance(stmt, ast.Assert)
+        and isinstance(stmt.test, ast.Constant)
+        and not stmt.test.value
+        and _is_stub_text(_str_literal(stmt.msg))
+    ):
+        return "assert-stub"
     return ""
 
 
@@ -352,6 +394,27 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips
+
+
+def property_value(node: FunctionNode) -> str:
+    """A plain property getter that returns a known non-callable value, or an unknown empty string."""
+    if not isinstance(node, ast.FunctionDef) or len(node.decorator_list) != 1:
+        return ""
+    if not isinstance(node.decorator_list[0], ast.Name) or node.decorator_list[0].id != "property":
+        return ""
+    if node.returns is not None:
+        ann = annotation_type(node.returns)
+        # Unknown annotations (including Callable, aliases, Any and object) are not proof.
+        return ann if ann in {"int", "float", "bool", "str", "bytes", "complex", "list", "tuple", "dict", "set"} else ""
+    body = node.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    # Only a single unconditional literal return; do not guess about arbitrary expressions.
+    if len(body) == 1 and isinstance(body[0], ast.Return):
+        value = body[0].value
+        if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set)):
+            return "literal"
+    return ""
 
 
 def class_info(node: ast.ClassDef) -> ClassInfo:
@@ -706,6 +769,7 @@ def catches_attribute_error(node: ast.Try) -> bool:
     return any(h.type is None or _names_attribute_error(h.type) for h in node.handlers)
 
 
+_EXPECTS_RE = re.compile(r"suppress$|raises$|assertRaises")
 _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
 
 
@@ -757,6 +821,19 @@ def suppresses_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
         ):
             return True
     return False
+
+
+def expects_name_error(node: ast.Try | ast.With | ast.AsyncWith) -> bool:
+    """Code that asks whether a name exists: `except NameError`, `suppress(NameError)`, `raises(NameError)`."""
+    if not isinstance(node, (ast.With, ast.AsyncWith)):
+        caught = [h.type for h in node.handlers]
+    else:
+        calls = [i.context_expr for i in node.items if isinstance(i.context_expr, ast.Call)]
+        caught = [a for c in calls if _EXPECTS_RE.match(dotted(c.func).rsplit(".", 1)[-1]) for a in c.args]
+    return any(
+        t is None or any(dotted(e) == "NameError" for e in (t.elts if isinstance(t, ast.Tuple) else [t]))
+        for t in caught
+    )
 
 
 def pytestmark_skips(body: list[ast.stmt]) -> list[str]:

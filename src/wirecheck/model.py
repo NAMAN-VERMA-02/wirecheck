@@ -87,9 +87,10 @@ class Symbol:
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
     params: ParamSpec | None = None
-    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" when the body is a placeholder
+    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
+    property_value: str = ""  # definite literal or simple return annotation for a property getter
 
     @property
     def is_dunder(self) -> bool:
@@ -204,9 +205,25 @@ class NameUse:
 
 
 @dataclass
+class HiddenUse:
+    """A load of a name that the module binds, but only in a scope the load cannot see."""
+
+    name: str
+    line: int
+    bound_line: int
+
+
+@dataclass
 class Module:
     path: str
-    name: str  # dotted module name
+    name: str  # dotted module name; the repo relative path for TypeScript and JavaScript
+    language: str = "python"  # "python" | "typescript" | "javascript"
+    # Exported name -> (source path, source name). Local exports name this
+    # module; reexports name the module they forward to. Empty for Python,
+    # where `dunder_all` and imports carry the same facts.
+    exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    has_star_reexport: bool = False  # `export * from "./x"`: lookups are unknown
+    export_unknown: bool = False  # ambient blocks, `export =`, dynamic CommonJS
     is_package: bool = False  # __init__.py
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`
@@ -218,11 +235,14 @@ class Module:
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
+    hidden_loads: list[HiddenUse] = field(default_factory=list)
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
     dunder_all: list[str] | None = None
+    dunder_all_lines: dict[str, int] = field(default_factory=dict)  # name in `__all__` -> its line
+    dunder_all_partial: bool = False  # `__all__` also uses `other.__all__`, `__all__.remove(name)` or the like
     has_star_import: bool = False
     has_module_getattr: bool = False
     dynamic_imports: bool = False  # importlib / pkgutil / __import__ usage
