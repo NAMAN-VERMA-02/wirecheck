@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import re
 
-from .model import CallSite, ClassInfo, ParamSpec
+from .model import CallSite, ClassInfo, ImportRef, ParamSpec
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -394,6 +394,360 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips
+
+
+_CONTEXT_ASSERT_METHODS = {
+    "assertRaises",
+    "assertRaisesRegex",
+    "assertWarns",
+    "assertWarnsRegex",
+    "assertLogs",
+    "assertNoLogs",
+}
+
+
+def _monkeypatch_target(call: ast.Call) -> str:
+    """Dotted string target of `monkeypatch.setattr("pkg.mod.func", value)`, or "" if dynamic/ambiguous."""
+    if dotted(call.func) != "monkeypatch.setattr":
+        return ""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return ""
+    kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+    if "name" in kw:
+        return ""
+    if "target" not in kw and ((len(call.args) == 2 and "value" not in kw) or (len(call.args) == 1 and "value" in kw)):
+        target_node = call.args[0]
+    elif not call.args and "target" in kw and "value" in kw:
+        target_node = kw["target"]
+    else:
+        return ""
+    if not (isinstance(target_node, ast.Constant) and isinstance(target_node.value, str)):
+        return ""
+    target = target_node.value
+    parts = target.split(".")
+    if len(parts) < 2 or not all(p.isidentifier() for p in parts):
+        return ""
+    return target
+
+
+def _module_import_aliases(imports: list[ImportRef]) -> dict[str, str]:
+    """Unique top-level non-star import bindings -> dotted target names."""
+    seen: dict[str, set[str]] = {}
+    for imp in imports:
+        if imp.is_star or imp.in_function:
+            continue
+        if imp.name is None:
+            seen.setdefault(imp.alias, set()).add(imp.module)
+        elif imp.module:
+            seen.setdefault(imp.alias, set()).add(f"{imp.module}.{imp.name}")
+    return {alias: next(iter(targets)) for alias, targets in seen.items() if len(targets) == 1}
+
+
+def _resolve_call_target(func: ast.expr, aliases: dict[str, str], shadowed: set[str]) -> str:
+    """Resolve an attribute call callee using module aliases, or "" if bare/dynamic/shadowed.
+
+    Bare calls (`save(1)` after `from app.store import save`) return "" because
+    `monkeypatch.setattr("app.store.save", ...)` does not rebind a local name imported by value.
+    """
+    if not isinstance(func, ast.Attribute):
+        return ""
+    name = dotted(func)
+    if not name:
+        return ""
+    parts = name.split(".")
+    if parts[0] in shadowed:
+        return ""
+    for i in range(len(parts) - 1, 0, -1):
+        prefix = ".".join(parts[:i])
+        if prefix in aliases:
+            return f"{aliases[prefix]}.{'.'.join(parts[i:])}"
+    return name
+
+
+def _unwrap_assert_subjects(node: ast.expr) -> list[ast.expr]:
+    """Direct subject expressions of an assertion, without descending into call arguments."""
+    if isinstance(node, ast.Await):
+        return _unwrap_assert_subjects(node.value)
+    if isinstance(node, ast.NamedExpr):
+        return _unwrap_assert_subjects(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _unwrap_assert_subjects(node.operand)
+    if isinstance(node, ast.BoolOp):
+        out: list[ast.expr] = []
+        for value in node.values:
+            out.extend(_unwrap_assert_subjects(value))
+        return out
+    if isinstance(node, ast.Compare):
+        out = _unwrap_assert_subjects(node.left)
+        for comp in node.comparators:
+            out.extend(_unwrap_assert_subjects(comp))
+        return out
+    return [node]
+
+
+def _assigned_targets(stmts: list[ast.stmt]) -> set[str]:
+    """Simple names written, deleted, bound or imported directly in `stmts`."""
+    names: set[str] = set()
+    for n in _walk_own(stmts):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            names.add(n.id)
+        elif (
+            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            or isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
+            and n.name
+        ):
+            names.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names.add(n.rest)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                if alias.name != "*":
+                    names.add((alias.asname or alias.name).split(".")[0])
+    return names
+
+
+def _is_raises_context(node: ast.With | ast.AsyncWith) -> bool:
+    for item in node.items:
+        ctx = item.context_expr
+        if isinstance(ctx, ast.Call):
+            last = dotted(ctx.func).rsplit(".", 1)[-1]
+            if last == "raises" or last.startswith("assertRaises"):
+                return True
+    return False
+
+
+def _is_monkeypatch_context(node: ast.With | ast.AsyncWith) -> bool:
+    return any(
+        isinstance(item.context_expr, ast.Call) and dotted(item.context_expr.func) == "monkeypatch.context"
+        for item in node.items
+    )
+
+
+def _check_subjects(
+    subjects: list[ast.expr],
+    patched: set[str],
+    tainted: dict[str, set[str]],
+    aliases: dict[str, str],
+    shadowed: set[str],
+    hits: set[str],
+) -> None:
+    if not patched:
+        return
+    for subj in subjects:
+        if isinstance(subj, ast.Call):
+            target = _resolve_call_target(subj.func, aliases, shadowed)
+            if target in patched:
+                hits.add(target)
+        elif isinstance(subj, ast.Name) and subj.id in tainted:
+            hits.update(tainted[subj.id] & patched)
+
+
+def _invalidate_names(
+    names: set[str], tainted: dict[str, set[str]], aliases: dict[str, str], shadowed: set[str]
+) -> None:
+    for name in names:
+        tainted.pop(name, None)
+        aliases.pop(name, None)
+        shadowed.add(name)
+
+
+def patched_self_calls(
+    node: FunctionNode, module_imports: list[ImportRef] | None = None, module_shadowed: set[str] | None = None
+) -> list[str]:
+    """Dotted targets that a test monkeypatches with `monkeypatch.setattr` and asserts directly on.
+
+    Tracks statements sequentially without descending into nested functions, classes or lambdas.
+    Patches inside branches or `with monkeypatch.context()` stay scoped to that block, and
+    `monkeypatch.undo()` clears active patches. Ordinary dependency mocks stay silent because
+    only exact direct assertion subjects are checked.
+    """
+    base_aliases = _module_import_aliases(module_imports or [])
+    base_shadowed = set(module_shadowed or ()) | {
+        arg.arg
+        for arg in (
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+            node.args.vararg,
+            node.args.kwarg,
+        )
+        if arg is not None
+    }
+    for name in base_shadowed:
+        base_aliases.pop(name, None)
+    ignored = _unreachable_assertions(node.body)
+    hits: set[str] = set()
+
+    def bind_import(
+        stmt: ast.Import | ast.ImportFrom, aliases: dict[str, str], shadowed: set[str], tainted: dict[str, set[str]]
+    ) -> None:
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level > 0 or not stmt.module:
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        aliases.clear()
+                    else:
+                        _invalidate_names({(alias.asname or alias.name).split(".")[0]}, tainted, aliases, shadowed)
+                return
+            for alias in stmt.names:
+                if alias.name == "*":
+                    aliases.clear()
+                    continue
+                local = alias.asname or alias.name
+                aliases[local] = f"{stmt.module}.{alias.name}"
+                shadowed.discard(local)
+                tainted.pop(local, None)
+        else:
+            for alias in stmt.names:
+                local = alias.asname or alias.name
+                aliases[local] = alias.name
+                shadowed.discard(local.split(".")[0])
+                tainted.pop(local.split(".")[0], None)
+
+    def walk_block(
+        stmts: list[ast.stmt],
+        patched: set[str],
+        tainted: dict[str, set[str]],
+        aliases: dict[str, str],
+        shadowed: set[str],
+        in_raises: bool = False,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assert):
+                if id(stmt) not in ignored:
+                    _check_subjects(_unwrap_assert_subjects(stmt.test), patched, tainted, aliases, shadowed, hits)
+            elif isinstance(stmt, ast.Expr):
+                val = stmt.value
+                if isinstance(val, ast.Call):
+                    func_name = dotted(val.func)
+                    if func_name == "monkeypatch.undo":
+                        patched.clear()
+                        tainted.clear()
+                    elif not in_raises and (target := _monkeypatch_target(val)):
+                        patched.add(target)
+                    elif id(val) not in ignored:
+                        last = func_name.rsplit(".", 1)[-1]
+                        if last.startswith("assert") and last not in _CONTEXT_ASSERT_METHODS:
+                            args = list(val.args) + [kw.value for kw in val.keywords if kw.arg != "msg"]
+                            subjects: list[ast.expr] = []
+                            for arg in args:
+                                subjects.extend(_unwrap_assert_subjects(arg))
+                            _check_subjects(subjects, patched, tainted, aliases, shadowed, hits)
+                        elif in_raises:
+                            _check_subjects(_unwrap_assert_subjects(val), patched, tainted, aliases, shadowed, hits)
+                elif in_raises and isinstance(val, ast.Await) and id(val) not in ignored:
+                    _check_subjects(_unwrap_assert_subjects(val), patched, tainted, aliases, shadowed, hits)
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                if isinstance(stmt, ast.Assign):
+                    targets, value = stmt.targets, stmt.value
+                else:
+                    targets, value = [stmt.target], stmt.value
+                if value is not None:
+                    rhs = value.value if isinstance(value, ast.Await) else value
+                    if in_raises and isinstance(rhs, ast.Call) and id(value) not in ignored:
+                        _check_subjects(_unwrap_assert_subjects(rhs), patched, tainted, aliases, shadowed, hits)
+                    if len(targets) == 1 and isinstance(targets[0], ast.Name):
+                        lhs = targets[0].id
+                        new_taint: set[str] | None = None
+                        if isinstance(rhs, ast.Call):
+                            target = _resolve_call_target(rhs.func, aliases, shadowed)
+                            if target in patched:
+                                new_taint = {target}
+                        _invalidate_names({lhs}, tainted, aliases, shadowed)
+                        if new_taint:
+                            tainted[lhs] = new_taint
+                    else:
+                        written = {
+                            n.id
+                            for t in targets
+                            for n in ast.walk(t)
+                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                        }
+                        _invalidate_names(written, tainted, aliases, shadowed)
+            elif isinstance(stmt, ast.AugAssign):
+                if isinstance(stmt.target, ast.Name):
+                    _invalidate_names({stmt.target.id}, tainted, aliases, shadowed)
+            elif isinstance(stmt, ast.Delete):
+                written = {
+                    n.id
+                    for t in stmt.targets
+                    for n in ast.walk(t)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)
+                }
+                _invalidate_names(written, tainted, aliases, shadowed)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                bind_import(stmt, aliases, shadowed, tainted)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _invalidate_names({stmt.name}, tainted, aliases, shadowed)
+            elif isinstance(stmt, ast.If):
+                walk_block(stmt.body, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                walk_block(stmt.orelse, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                _invalidate_names(_assigned_targets(stmt.body + stmt.orelse), tainted, aliases, shadowed)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                bound = {
+                    n.id for n in ast.walk(stmt.target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                }
+                body_tainted = dict(tainted)
+                body_aliases = dict(aliases)
+                body_shadowed = set(shadowed)
+                _invalidate_names(bound, body_tainted, body_aliases, body_shadowed)
+                walk_block(stmt.body, set(patched), body_tainted, body_aliases, body_shadowed, in_raises)
+                walk_block(stmt.orelse, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                _invalidate_names(bound | _assigned_targets(stmt.body + stmt.orelse), tainted, aliases, shadowed)
+            elif isinstance(stmt, ast.While):
+                walk_block(stmt.body, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                walk_block(stmt.orelse, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                _invalidate_names(_assigned_targets(stmt.body + stmt.orelse), tainted, aliases, shadowed)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                bound = {
+                    n.id
+                    for item in stmt.items
+                    if item.optional_vars is not None
+                    for n in ast.walk(item.optional_vars)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                }
+                child_raises = in_raises or _is_raises_context(stmt)
+                if _is_monkeypatch_context(stmt) or child_raises != in_raises:
+                    child_tainted = dict(tainted)
+                    child_aliases = dict(aliases)
+                    child_shadowed = set(shadowed)
+                    _invalidate_names(bound, child_tainted, child_aliases, child_shadowed)
+                    walk_block(stmt.body, set(patched), child_tainted, child_aliases, child_shadowed, child_raises)
+                    _invalidate_names(bound | _assigned_targets(stmt.body), tainted, aliases, shadowed)
+                else:
+                    _invalidate_names(bound, tainted, aliases, shadowed)
+                    walk_block(stmt.body, patched, tainted, aliases, shadowed, in_raises)
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                all_stmts = list(stmt.body) + list(stmt.orelse) + list(stmt.finalbody)
+                walk_block(stmt.body, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                for handler in stmt.handlers:
+                    all_stmts.extend(handler.body)
+                    h_tainted = dict(tainted)
+                    h_aliases = dict(aliases)
+                    h_shadowed = set(shadowed)
+                    if handler.name:
+                        _invalidate_names({handler.name}, h_tainted, h_aliases, h_shadowed)
+                    walk_block(handler.body, set(patched), h_tainted, h_aliases, h_shadowed, in_raises)
+                walk_block(stmt.orelse, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                walk_block(stmt.finalbody, set(patched), dict(tainted), dict(aliases), set(shadowed), in_raises)
+                _invalidate_names(_assigned_targets(all_stmts), tainted, aliases, shadowed)
+            elif isinstance(stmt, ast.Match):
+                all_case_stmts: list[ast.stmt] = []
+                for case in stmt.cases:
+                    all_case_stmts.extend(case.body)
+                    pbound = {
+                        n.name for n in ast.walk(case.pattern) if isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name
+                    } | {n.rest for n in ast.walk(case.pattern) if isinstance(n, ast.MatchMapping) and n.rest}
+                    c_tainted = dict(tainted)
+                    c_aliases = dict(aliases)
+                    c_shadowed = set(shadowed)
+                    _invalidate_names(pbound, c_tainted, c_aliases, c_shadowed)
+                    walk_block(case.body, set(patched), c_tainted, c_aliases, c_shadowed, in_raises)
+                    _invalidate_names(pbound, tainted, aliases, shadowed)
+                _invalidate_names(_assigned_targets(all_case_stmts), tainted, aliases, shadowed)
+
+    walk_block(node.body, set(), {}, base_aliases, base_shadowed)
+    return sorted(hits)
 
 
 def property_value(node: FunctionNode) -> str:

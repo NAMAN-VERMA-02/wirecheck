@@ -90,6 +90,7 @@ class Symbol:
     stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
+    test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
     property_value: str = ""  # definite literal or simple return annotation for a property getter
 
     @property
