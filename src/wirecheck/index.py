@@ -56,7 +56,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 29
+_CACHE_SCHEMA = 30
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -973,6 +973,7 @@ def _module_from_dict(d: dict) -> Module:
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     for key in _SET_FIELDS:
         d[key] = set(d[key])
+    d["exports"] = {k: (v[0], v[1]) for k, v in d.get("exports", {}).items()}
     d["suppressions"] = {int(k): set(v) for k, v in d["suppressions"].items()}
     return Module(**d)
 

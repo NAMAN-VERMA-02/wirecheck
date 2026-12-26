@@ -291,7 +291,10 @@ def test_explain_lists_rules_with_defaults(capsys):
     assert cli.main(["explain", "--list"]) == 0
     assert capsys.readouterr() == listing
 
-    header, *lines = listing.out.splitlines()
+    table = listing.out.splitlines()
+    if "" in table:
+        table = table[: table.index("")]
+    header, *lines = table
     assert "Default severity" in header and "Enabled by default" in header
     rows = [line.split() for line in lines]
     assert [(rid, name) for rid, name, _, _ in rows] == sorted(ALL_RULES.items())
