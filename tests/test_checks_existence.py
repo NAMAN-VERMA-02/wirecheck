@@ -6,6 +6,7 @@ from textwrap import dedent
 import pytest
 
 from helpers_repo import Repo, findings_for
+from wirecheck.checks.existence import _REMOVED_STDLIB
 
 BASE = {
     "pyproject.toml": """
@@ -232,22 +233,35 @@ def test_wc102_silent_for_sibling_script_module(repo):
 
 
 @pytest.mark.parametrize(
-    ("module", "version", "advice"),
+    "module, version, hint",
     [
         ("imp", "3.12", "importlib"),
         ("asyncore", "3.12", "asyncio"),
         ("distutils", "3.12", "setuptools"),
-        ("cgi", "3.13", "Remove the import"),
-        ("telnetlib", "3.13", "Remove the import"),
+        ("telnetlib", "3.13", "no replacement"),
+        ("binhex", "3.11", "no replacement"),
     ],
 )
-def test_wc102_removed_stdlib_module(repo, module, version, advice):
+def test_wc102_module_removed_from_the_standard_library(repo, module, version, hint):
     repo.write({"app/api.py": f"import {module}\n"})
-    (finding,) = findings_for(repo.check(), "WC102")
-    assert finding.severity.value == "error"
-    assert f"removed from the standard library in Python {version}" in finding.message
-    assert advice in finding.message
-    assert "not installed" not in finding.message
+    found = findings_for(repo.check(), "WC102")
+    if module in sys.stdlib_module_names:  # this Python still has it
+        assert not found
+        return
+    (f,) = found
+    assert f.severity == "error" and hint in f.hint
+    assert f.message == f"`{module}` was removed from the standard library in Python {version}"
+
+
+def test_wc102_table_of_removed_modules_fits_this_python():
+    for module, (version, _) in _REMOVED_STDLIB.items():
+        gone = sys.version_info[:2] >= tuple(int(n) for n in version.split("."))
+        assert gone == (module not in sys.stdlib_module_names), module
+
+
+def test_wc102_removed_module_with_a_fallback(repo):
+    repo.write({"app/api.py": "try:\n    import cgi\nexcept ImportError:\n    cgi = None\n"})
+    assert not findings_for(repo.check(), "WC102")
 
 
 # WC103 ------------------------------------------------------------------------------
