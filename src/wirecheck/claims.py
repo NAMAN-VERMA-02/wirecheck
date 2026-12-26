@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .deps import _names_from_requirements
 from .model import Finding, Severity
 
 UNBACKED = "WC601"
@@ -58,6 +59,7 @@ class Evidence:
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
+    known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
 
     def added_text(self) -> str:
         return "\n".join(line for f in self.files for line in f.added)
@@ -353,7 +355,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat
+    kind: str  # tests | docs | file | symbol | tests_pass | compat | no_deps
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -429,6 +431,19 @@ _TESTS_PASS = re.compile(
 _COMPAT = re.compile(
     r"\b(no breaking changes?|non[- ]breaking|backwards?[- ]compatib(le|ility)|fully compatible|"
     r"without breaking (any )?(existing )?(callers|code|api|changes))\b",
+    re.IGNORECASE,
+)
+_NO_DEPS = re.compile(
+    r"\b(?:no (?:new|additional|extra) (?:dependencies|deps)|"
+    r"without (?:adding|introducing) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps)|"
+    r"(?:did not|didn't) (?:add|introduce) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps))\b"
+    r"(?!\s+(?:on|between)\b)",  # "no new dependencies on the database layer" is about the design
+    re.IGNORECASE,
+)
+# A plan, or a sentence that names its own exception.
+_NOT_NO_DEPS = re.compile(
+    r"\b(?:should|could|would|will|might|may|must|needs? to|plan(?:ned|s)?|todo|if|"
+    r"except|other than|besides|apart from|aside from|beyond|unless|but)\b",
     re.IGNORECASE,
 )
 _NEW_CODE = re.compile(r"\b[Aa] new\s+(?:[\w-]+\s+){0,2}?`([^`\n]{1,80})`")
@@ -515,6 +530,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             and not re.search(r"\b(is|are|was|this is) (a )?breaking\b", st, re.IGNORECASE)
         ):
             add(Claim("compat", no, st))
+        if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
+            add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
         if _TESTS_PASS.search(st):
@@ -653,6 +670,13 @@ def _closest(name: str, text: str) -> str | None:
     return best[0] if best else None
 
 
+_REQUIREMENTS = re.compile(r"(^|/)[^/]*requirements[^/]*\.txt$|(^|/)requirements/[^/]+\.txt$", re.IGNORECASE)
+
+
+def changes_requirements(files: list[FileDiff]) -> bool:
+    return any(f.added and _REQUIREMENTS.search(f.path) for f in files)
+
+
 _WHOLE_SUITE = re.compile(r"\b(?:all|every|full|entire|whole)\b", re.I)
 
 
@@ -774,6 +798,14 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             f = ev.broken_callers[0]
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
+    if claim.kind == "no_deps":
+        reqs = [f for f in files if _REQUIREMENTS.search(f.path)]
+        # A new version or a move to another file is not a new package.
+        old = ev.known_dependencies.union(*(_names_from_requirements(f.removed) for f in reqs))
+        for f in reqs:
+            if new := sorted(_names_from_requirements(f.added) - old):
+                return Verdict(claim, "contradicted", f"`{f.path}` adds {', '.join(f'`{n}`' for n in new[:3])}")
+        return Verdict(claim, "unknown", "no new package in a requirements file; other manifests are not compared")
     return Verdict(claim, "unknown", "")
 
 
@@ -784,6 +816,7 @@ _LABEL = {
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "compat": "nothing breaks",
+    "no_deps": "no dependency was added",
 }
 
 

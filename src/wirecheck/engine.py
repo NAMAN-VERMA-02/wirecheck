@@ -10,7 +10,7 @@ from . import claims, gitdiff
 from .checks import CheckContext, build_base_modules, run_checks
 from .config import Config, load_config
 from .conventions import Conventions, find_hubs, mine
-from .deps import DependencyOracle
+from .deps import DependencyOracle, declared_at
 from .gitdiff import ChangeSet
 from .index import ProjectIndex, build_index, list_files
 from .model import Finding, Severity
@@ -117,6 +117,8 @@ def _diff_evidence(root: Path, base: str | None, staged: bool) -> claims.Evidenc
                 data = path.read_bytes()
                 text = "" if b"\x00" in data[:8000] else data.decode("utf-8-sig", "replace")
                 ev.files.append(claims.FileDiff(path=rel, status="added", added=text.splitlines()))
+        if base and claims.changes_requirements(ev.files):
+            ev.known_dependencies = declared_at(root, base)
     except (gitdiff.GitError, OSError):
         ev.truncated = True
     return ev
