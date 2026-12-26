@@ -56,7 +56,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 30
+_CACHE_SCHEMA = 31
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -946,7 +946,9 @@ def _name_call(row: list) -> NameCall:
 
 
 def _member_access(row: list) -> MemberAccess:
-    return MemberAccess(row[0], row[1], row[2], row[3], _call_site(row[4]) if row[4] else None)
+    return MemberAccess(
+        row[0], row[1], row[2], row[3], _call_site(row[4]) if row[4] else None, tuple(row[5]) if row[5] else None
+    )
 
 
 def _module_from_dict(d: dict) -> Module:
@@ -1003,7 +1005,14 @@ def _plain(value):
     if isinstance(value, NameCall):
         return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):
-        return [value.receiver, value.type_expr, value.attr, value.line, _plain(value.call) if value.call else None]
+        return [
+            value.receiver,
+            value.type_expr,
+            value.attr,
+            value.line,
+            _plain(value.call) if value.call else None,
+            value.value_use,
+        ]
     if isinstance(value, _Deferred):
         if value._make is not None:
             return list(value._raw)
