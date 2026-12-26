@@ -278,7 +278,7 @@ shop/repo.py:
 | | [WC403 test-weakened](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC403.md) | skips added, assertions removed, tests deleted |
 | | [WC404 test-special-casing](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC404.md) | code that checks `PYTEST_CURRENT_TEST` or `"pytest" in sys.modules` |
 | **Claims** | WC601 unbacked-claim | the agent's report claims work the change does not show: "Added tests" with no test file, "Created `retry.py`" with no such file, a symbol it never wrote (with the closest real name) |
-| | WC602 contradicted-claim | "All tests pass" when no test ran in the session, or the last run after the final edit failed; "No breaking changes" while a changed signature breaks callers |
+| | WC602 contradicted-claim | "All tests pass" when no test ran in the session, or the last run after the final edit failed; "No breaking changes" while a changed signature breaks callers; "No new dependencies" while a `requirements*.txt` file lists a new package |
 | **Style** | [WC501 naming-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC501.md) | a new name that breaks the naming style the project uses |
 | | [WC502 print-in-logging-codebase](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC502.md) | `print()` in library code where the project logs |
 | | [WC503 bare-except-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC503.md) | a bare `except:` where the project catches named exceptions |
