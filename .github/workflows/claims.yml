@@ -1,0 +1,30 @@
+name: claims
+
+# `/claim` on an issue assigns it. See .github/claim_bot.py.
+on:
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time per person, so that five quick `/claim` comments cannot get past the limit.
+concurrency:
+  group: claims-${{ github.event.comment.user.login || 'sweep' }}
+
+jobs:
+  claims:
+    if: github.event_name != 'issue_comment' || !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 .github/claim_bot.py
+        env:
+          GH_TOKEN: ${{ github.token }}
