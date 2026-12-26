@@ -347,7 +347,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             )
             yield finding(
                 "WC102",
-                Severity.WARNING if relaxed else Severity.ERROR,
+                Severity.WARNING if (imp.in_function or imp.type_checking or not ctx.is_library(m)) else Severity.ERROR,
                 m,
                 imp.line,
                 f"`{top}` was removed from the standard library in Python {version}. {advice}",
