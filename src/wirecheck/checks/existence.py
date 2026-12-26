@@ -33,6 +33,42 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "reveal_locals",
 }
 
+# Standard-library modules that have been removed (PEP 594 and friends),
+# mapped to (Python version that removed it, suggested replacement or None).
+# Checked even when the running Python still ships the module, so code is
+# flagged before it breaks on a newer interpreter.
+_REMOVED_STDLIB_MODULES: dict[str, tuple[str, str | None]] = {
+    "aifc": ("3.13", None),
+    "asynchat": ("3.12", "asyncio"),
+    "asyncore": ("3.12", "asyncio"),
+    "audioop": ("3.13", None),
+    "binhex": ("3.11", "base64"),
+    "cgi": ("3.13", None),
+    "cgitb": ("3.13", None),
+    "chunk": ("3.13", None),
+    "crypt": ("3.13", "hashlib"),
+    "distutils": ("3.12", "setuptools"),
+    "formatter": ("3.10", None),
+    "imp": ("3.12", "importlib"),
+    "imghdr": ("3.13", None),
+    "lib2to3": ("3.13", "ast"),
+    "mailcap": ("3.13", None),
+    "msilib": ("3.13", None),
+    "nis": ("3.13", None),
+    "nntplib": ("3.13", None),
+    "ossaudiodev": ("3.13", None),
+    "parser": ("3.10", "ast"),
+    "pipes": ("3.13", "shlex"),
+    "smtpd": ("3.12", "aiosmtpd"),
+    "sndhdr": ("3.13", None),
+    "spwd": ("3.13", None),
+    "sunau": ("3.13", None),
+    "symbol": ("3.10", "ast"),
+    "telnetlib": ("3.13", None),
+    "uu": ("3.13", "base64"),
+    "xdrlib": ("3.13", "struct"),
+}
+
 
 def _public_names(m: Module) -> set[str]:
     return {n for n in (set(m.symbols) | m.top_bound) if "." not in n}
