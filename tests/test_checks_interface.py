@@ -517,6 +517,73 @@ def test_wc202_preexisting_invalid_call_is_silent(tmp_path):
     assert not findings_for(repo.check(), "WC202")
 
 
+# Two parameters change places: the old call still fits, but its arguments go to the wrong names.
+def _swap(tmp_path, before, after, call):
+    name = before.split()[1].split("(")[0].rstrip(":")
+    caller = f"from models import {name}\n\n{call}\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    return findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    "before, after, call",
+    [
+        ("def move(dst, src): ...\n", "def move(src, dst): ...\n", 'move("a", "b")'),
+        ("def move(dst, src): ...\n", "def move(src, dst, force=False): ...\n", 'move("a", "b")'),
+        ("def move(a=0, b=0, c=0): ...\n", "def move(c=0, a=0, b=0): ...\n", "move(1, 2)"),
+        ("def move(a, b, c): ...\n", "def move(c, b, a): ...\n", "move(1, 2, 3)"),
+        (
+            "class Disk:\n    def move(self, dst, src): ...\n",
+            "class Disk:\n    def move(self, src, dst): ...\n",
+            'disk = Disk()\ndisk.move("a", "b")',
+        ),
+        (
+            "class Move:\n    def __init__(self, dst, src): ...\n",
+            "class Move:\n    def __init__(self, src, dst): ...\n",
+            'Move("a", "b")',
+        ),
+    ],
+)
+def test_wc202_swapped_parameters(tmp_path, before, after, call):
+    (f,) = _swap(tmp_path, before, after, call)
+    assert f.path == "use.py" and f.severity == "warning"
+    assert "old order" in f.message and "by keyword" in f.hint
+
+
+def test_wc202_swapped_positional_only_parameters(tmp_path):
+    (f,) = _swap(tmp_path, "def move(dst, src, /): ...\n", "def move(src, dst, /): ...\n", "move(1, 2)")
+    assert "Reorder the arguments" in f.hint and "keyword" not in f.hint
+
+
+@pytest.mark.parametrize(
+    "before, after, call",
+    [
+        # Calls with keywords are fine, and so is one positional argument that moved.
+        ("def move(dst, src): ...\n", "def move(src, dst): ...\n", 'move(src="b", dst="a")'),
+        ("def move(x, dst, src): ...\n", "def move(x, src, dst): ...\n", "move(1)"),
+        # The moved parameters are not passed.
+        ("def move(a, b=0, c=0): ...\n", "def move(a, c=0, b=0): ...\n", "move(1)"),
+        # A rename is not a swap, and neither is a parameter added or removed.
+        ("def move(dst, src): ...\n", "def move(target, source): ...\n", "move(1, 2)"),
+        ("def move(a, b): ...\n", "def move(x, a, b=0): ...\n", "move(1, 2)"),
+        ("def move(a, b, c=0): ...\n", "def move(b, c=0): ...\n", "move(1, 2)"),
+        ("def move(*, dst, src): ...\n", "def move(*, src, dst): ...\n", "move(dst=1, src=2)"),
+    ],
+)
+def test_wc202_reordered_parameters_near_misses(tmp_path, before, after, call):
+    assert not _swap(tmp_path, before, after, call)
+
+
+@pytest.mark.parametrize("fixed", ['move(\n    "b",\n    "a",\n)', 'move(\n    "a",\n    "b",\n)'])
+def test_wc202_swapped_parameters_multiline_call(tmp_path, fixed):
+    """A call whose arguments were edited with the signature is not an old call, even if `move(` was not."""
+    old = 'from models import move\n\nmove(\n    "a",\n    "b",\n)\n'
+    repo = Repo(tmp_path).write({"models.py": "def move(dst, src): ...\n", "use.py": old}).commit()
+    repo.write({"models.py": "def move(src, dst): ...\n", "use.py": f"from models import move\n\n{fixed}\n"})
+    assert len(findings_for(repo.check(), "WC202")) == (0 if '"b",\n    "a"' in fixed else 1)
+
+
 # WC203 ------------------------------------------------------------------------------
 def test_wc203_renamed_function_still_imported(repo):
     changed = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")

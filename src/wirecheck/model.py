@@ -134,6 +134,7 @@ class CallSite:
     star: bool = False  # *args at the call
     kwstar: bool = False  # **kwargs at the call
     expects_error: bool = False  # inside `with pytest.raises(TypeError)` and friends: a bad call on purpose
+    end_line: int = 0  # last line of a call written over several lines
 
     @property
     def checkable(self) -> bool:

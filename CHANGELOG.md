@@ -3,6 +3,7 @@
 ## Unreleased
 
 **New**
+- WC202 warns about an old call that passes parameters by position after they changed places (#260).
 - `# wirecheck: ignore-file` before the first statement silences a whole file, `# wirecheck: ignore-file[WC104]` only
   the named rules (#213).
 - `fail_on = "never"` works in the settings too: findings are reported, nothing fails or blocks the agent from
