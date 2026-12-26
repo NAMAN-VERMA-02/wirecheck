@@ -331,6 +331,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# return placeholder values", "placeholder"),
         ("# not implemented", "not implemented"),
         ("# Refunds are not implemented yet", "not implemented"),
+        ("# WIP: add validation", "TODO"),
+        ("# left as an exercise", "you would implement"),
+        ("# ... (unchanged)", "rest unchanged"),
+        ("# quick hack until the API is ready", "XXX/HACK"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -358,6 +362,10 @@ def test_give_up_markers(text, label):
         "# 501 Not Implemented",
         "# HTTP 501 (Not Implemented)",
         "# Not Implemented (501)",
+        "# the team tracks WIP using a Kanban board",
+        "# The left-hand exercise builds shoulder strength",
+        "the value is unchanged",
+        "# The quick hackathon starts tomorrow",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
