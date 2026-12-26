@@ -513,6 +513,7 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
+        self._record_custom_test_env(node)
         self._mark_read(node.value, "operation", node)
         self.generic_visit(node)
 
@@ -788,12 +789,18 @@ class _Collector(ast.NodeVisitor):
     visit_ParamSpec = visit_TypeVar
     visit_TypeVarTuple = visit_TypeVar
 
+    def _record_custom_test_env(self, node: ast.AST) -> None:
+        if (key := pyfacts.custom_test_env_key(node)) is not None:
+            self.mod.markers.append(Marker(key.lineno, "custom-test-env", key.value))
+
     def visit_Compare(self, node: ast.Compare) -> None:
+        self._record_custom_test_env(node)
         if pyfacts.is_test_special_case(node):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        self._record_custom_test_env(node)
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True

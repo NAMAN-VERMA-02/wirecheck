@@ -1351,6 +1351,31 @@ def pytest_module_skip(body: list[ast.stmt]) -> bool:
 PYTEST_ENV_VARS = {"PYTEST_CURRENT_TEST", "PYTEST_VERSION", "PYTEST_XDIST_WORKER"}  # wirecheck: ignore[WC404]
 
 
+CUSTOM_TEST_ENV_VARS = {"TESTING", "UNIT_TEST", "RUNNING_TESTS"}
+
+
+def custom_test_env_key(node: ast.AST) -> ast.Constant | None:
+    """Recognize literal keys in direct environment reads, not arbitrary strings."""
+    key = None
+    if isinstance(node, ast.Call) and dotted(node.func) in {"os.environ.get", "os.getenv"}:
+        if node.args:
+            key = node.args[0]
+        else:
+            key = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and dotted(node.value) == "os.environ":
+        key = node.slice
+    elif (
+        isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.In, ast.NotIn))
+        and dotted(node.comparators[0]) == "os.environ"
+    ):
+        key = node.left
+    if isinstance(key, ast.Constant) and key.value in CUSTOM_TEST_ENV_VARS:
+        return key
+    return None
+
+
 def is_test_special_case(node: ast.AST) -> bool:
     """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules` and friends."""
     if isinstance(node, ast.Constant) and node.value in PYTEST_ENV_VARS:

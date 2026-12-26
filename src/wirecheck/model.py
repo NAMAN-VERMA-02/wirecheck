@@ -165,7 +165,7 @@ class MemberAccess:
 @dataclass
 class Marker:
     line: int
-    kind: str  # "give-up" | "test-special-case"
+    kind: str  # "give-up" | "test-special-case" | "custom-test-env"
     text: str
     excerpt: str = ""  # the source text the marker was found in, trimmed
 
