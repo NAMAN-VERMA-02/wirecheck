@@ -190,6 +190,38 @@ def test_test_count_far_above_what_the_diff_adds():
     assert [x.rule for x in f] == ["WC601"] and "adds 1 test function" in f[0].message
 
 
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("spec/cart_spec.rb", "  it 'adds' do"),
+        ("test/cart_test.rb", 'test "adds" do'),
+        ("test/cart_test.exs", '  test "adds" do'),
+        ("test/cart_test.exs", '  test "adds", %{cart: cart} do'),
+        ("test/cart.bats", '@test "adds" {'),
+        ("CartTests.swift", "    func testAdds() {"),
+        ("CartTest.php", "    public function testAdds(): void"),
+        ("CartTests.cs", "    [Fact]"),
+        ("CartTests.cs", "    [Test]"),
+        ("CartTests.cs", '    [Fact(Skip = "slow")]'),
+        ("cart_test.cpp", "TEST(Cart, Adds) {"),
+        ("cart_test.cpp", "TEST_F(Cart, Adds) {"),
+        ("cart.test.js", '  it.only("adds", () => {'),
+        ("cart.test.js", '  it.skip("adds", () => {'),
+    ],
+)
+def test_counts_new_test_definitions_across_frameworks(path, line):
+    diff = C.FileDiff(path, added=[line] * 3)
+    (verdict,), findings = C.check_report("Added 3 tests.", ev(diff))
+    assert verdict.status == "backed" and not findings
+
+
+def test_ordinary_lines_in_test_files_do_not_count_as_definitions():
+    lines = ['test "$status" -eq 0', "func setup() {", "[TestFixture]", "TEST_HELPER(x)", '// it.skip("adds")']
+    lines.append("func testServer(t *testing.T) *Server {")  # a Go helper, not a test
+    (verdict,), _ = C.check_report("Added tests.", ev(C.FileDiff("tests/helpers", added=lines)))
+    assert verdict.status == "unknown"
+
+
 def test_parametrized_tests_are_not_counted_short():
     t = C.FileDiff("tests/test_x.py", added=["@pytest.mark.parametrize('a', range(12))", "def test_x(a):"])
     assert bad("Added 12 new tests.", ev(t)) == []
