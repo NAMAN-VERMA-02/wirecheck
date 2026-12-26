@@ -908,8 +908,10 @@ def test_wc403_fixed_loop_with_assert_helper_counts_each_iteration(repo):
     source = dedent(BASE["tests/test_pay.py"])
     old = "    assert charge(1) == 100\n    assert charge(0) == 0\n"
     replacement = (
+        "    import unittest\n"
+        "    checker = unittest.TestCase()\n"
         "    for amount in (1, 0):\n"
-        "        self.assertEqual(charge(amount), amount * 100)\n"
+        "        checker.assertEqual(charge(amount), amount * 100)\n"
     )
     repo.write({"tests/test_pay.py": source.replace(old, replacement)})
     assert not findings_for(repo.check(), "WC403")
