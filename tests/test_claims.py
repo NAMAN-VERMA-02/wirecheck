@@ -902,3 +902,17 @@ def test_a_package_that_another_manifest_declared_is_not_new(tmp_path):
     repo.write({"requirements.txt": "flask\nrequests\nhttpx\n"})
     (f,) = findings_for(repo.check(report="No new dependencies were added."), "WC602")
     assert "`httpx`" in f.message and "`requests`" not in f.message
+
+
+@pytest.mark.parametrize("command", ["uvx pytest -k cart", 'bash -c "pytest -k cart"'])
+def test_a_wrapped_partial_run_is_partial(command):
+    assert C._test_command(command) == ("pytest", True, True)
+
+
+@pytest.mark.parametrize("command", ["uvx pytest", 'bash -c "pytest"'])
+def test_a_wrapped_full_run_stays_full(command):
+    assert C._test_command(command) == ("pytest", True, False)
+
+
+def test_uvx_with_options_is_still_only_a_possible_test_run():
+    assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)

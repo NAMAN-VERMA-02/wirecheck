@@ -248,6 +248,9 @@ class _Collector(ast.NodeVisitor):
         self.type_checking_depth = 0
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
+        self._value_reads: dict[
+            int, tuple[str, int, int]
+        ] = {}  # only direct attribute operands, not nested callable arguments
         # Accesses that may fail on purpose: probed with hasattr()/getattr(x, "a", d) in the
         # same scope, or inside `try: ... except AttributeError`. Their receiver is unknown.
         self.guards: list[set[tuple[str, str]]] = []
@@ -492,7 +495,33 @@ class _Collector(ast.NodeVisitor):
                     ),
                 )
 
+    def _mark_read(self, operand: ast.expr | None, kind: str, context: ast.expr | ast.stmt) -> None:
+        if isinstance(operand, ast.Attribute) and not self.call_error_depth and not self.annotation_depth:
+            self._value_reads[id(operand)] = (kind, context.lineno, context.end_lineno or context.lineno)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        # A built-in number has no reflected operator that can consume a method object.
+        # Do not guess about arbitrary operands (or e.g. string % formatting).
+        for operand, other in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(other, ast.Constant) and isinstance(other.value, (int, float, complex)):
+                self._mark_read(operand, "operation", node)
+        self.generic_visit(node)
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
+        if not isinstance(node.op, ast.Not):  # a method has a valid truth value
+            self._mark_read(node.operand, "operation", node)
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        self._mark_read(node.value, "operation", node)
+        self.generic_visit(node)
+
+    def visit_Return(self, node: ast.Return) -> None:
+        self._mark_read(node.value, "result", node)
+        self.generic_visit(node)
+
     def visit_Assign(self, node: ast.Assign) -> None:
+        self._mark_read(node.value, "result", node)
         self._record_assign_targets(node.targets, node.lineno, getattr(node, "end_lineno", node.lineno))
         if (
             not self.func_depth
@@ -503,6 +532,7 @@ class _Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._mark_read(node.value, "result", node)
         self._record_assign_targets([node.target], node.lineno, getattr(node, "end_lineno", node.lineno))
         self.visit(node.target)
         self._visit_annotation(node.annotation)
@@ -704,10 +734,13 @@ class _Collector(ast.NodeVisitor):
             self._bind(node.id, node.lineno)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        use = self._value_reads.pop(id(node), None)
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
             typ = self._receiver_type(node.value)
             if typ and not self._guarded(node.value, node.attr):
-                self.mod.member_accesses.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
+                self.mod.member_accesses.append(
+                    MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
+                )
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
             isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
@@ -856,6 +889,22 @@ def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
                 sym.test_skips.append(mark)
 
 
+def _apply_test_patches(mod: Module, tree: ast.Module) -> None:
+    """Record monkeypatched targets that each test function asserts directly on."""
+    shadowed = {q for q in mod.symbols if "." not in q}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test"):
+            sym = mod.symbols.get(stmt.name)
+            if sym is not None and sym.test_asserts >= 0:
+                sym.test_patched_calls = pyfacts.patched_self_calls(stmt, mod.imports, shadowed)
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                    sym = mod.symbols.get(f"{stmt.name}.{item.name}")
+                    if sym is not None and sym.test_asserts >= 0:
+                        sym.test_patched_calls = pyfacts.patched_self_calls(item, mod.imports, shadowed)
+
+
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
     """Parse one Python file into a :class:`Module`."""
     mod = Module(
@@ -892,6 +941,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     mod.has_module_getattr = "__getattr__" in mod.symbols or "__getattr__" in mod.top_bound
     if is_test:
         _apply_shared_skips(mod, tree)
+        _apply_test_patches(mod, tree)
     first_line = None
     if tree.body:
         first = tree.body[0]

@@ -199,6 +199,13 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
             ["bundle", "exec"],
         ):
             args = args[2:]
+        if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
+            args = args[1:]
+        if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] == "-c":
+            inner = _test_command(args[2])  # the quoted command is one word: split it again
+            if inner and inner[1]:
+                return inner
+            maybe, args = inner or maybe, []
         if args and not _DRY_RUN.intersection(args):
             args[0] = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             line = " ".join(args)
