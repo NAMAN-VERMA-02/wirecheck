@@ -66,8 +66,21 @@ def _stand_in(kind: str, noun: str) -> str:
 
 
 _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("TODO", re.compile(r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])", re.IGNORECASE)),
-    ("XXX/HACK", re.compile(r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])")),
+    (
+        "TODO",
+        re.compile(
+            r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
+            r"|^\W*WIP\b(?:\s*[:;,.(\u2013\u2014-]|\s*$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "XXX/HACK",
+        re.compile(
+            r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])"
+            r"|(?i:\bquick hack until (?:the )?api is ready\b)"
+        ),
+    ),
     (
         "in a real implementation",
         re.compile(
@@ -112,7 +125,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "you would implement",
         re.compile(
-            r"\byou (?:would|will|should|may|might|can) (?:need to |want to )?(?:implement|replace|add|plug in)\b",
+            r"\byou (?:would|will|should|may|might|can) (?:need to |want to )?(?:implement|replace|add|plug in)\b"
+            r"|\bleft as an exercise\b",
             re.IGNORECASE,
         ),
     ),
@@ -128,7 +142,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "rest unchanged",
         re.compile(
-            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b",
+            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b"
+            rf"|(?:\.\.\.|…)[^\n]*\(\s*unchanged\s*\)(?={_LINE_END})",
             re.IGNORECASE,
         ),
     ),
