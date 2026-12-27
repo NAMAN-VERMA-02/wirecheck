@@ -780,12 +780,10 @@ def _path_matches(claimed: str, actual: str) -> bool:
         claimed_parts = c.split("/")
         actual_parts = a.split("/")
 
-        if claimed_parts[-len(actual_parts):] == actual_parts:
+        if claimed_parts[-len(actual_parts) :] == actual_parts:
             return True
 
-    return a == c or a.endswith("/" + c) or (
-        ("/" not in c) and a.rsplit("/", 1)[-1] == c
-    )
+    return a == c or a.endswith("/" + c) or (("/" not in c) and a.rsplit("/", 1)[-1] == c)
 
 
 def _word_in(name: str, text: str) -> bool:
