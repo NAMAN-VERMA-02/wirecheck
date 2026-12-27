@@ -159,6 +159,310 @@ def test_held_out_false_alarm_patterns_stay_silent():
     assert kinds(msg) == [("file", "add", "docs/memory.md")]
 
 
+def _dep_claims(message: str) -> list[tuple[str, str, str, str]]:
+    return [(c.kind, c.verb, c.target, c.target2) for c in C.extract_claims(message) if c.kind == "dependency"]
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("Upgraded django to 5.0", [("dependency", "upgrade", "django", "5.0")]),
+        ("Upgrade django to 5.0.", [("dependency", "upgrade", "django", "5.0")]),
+        ("Pinned requests to 2.31", [("dependency", "pin", "requests", "2.31")]),
+        ("Pin requests to 2.31", [("dependency", "pin", "requests", "2.31")]),
+        ("Updated `pydantic` to `2.8`", [("dependency", "update", "pydantic", "2.8")]),
+        ("Update requests to v2.31.0", [("dependency", "update", "requests", "2.31.0")]),
+        ("Bumped flask from 2.3 to 3.0", [("dependency", "upgrade", "flask", "3.0")]),
+        ("Upgraded django from 4.2 to 5.0", [("dependency", "upgrade", "django", "5.0")]),
+        ("Upgraded django from 4.2 to 5.0 after testing", [("dependency", "upgrade", "django", "5.0")]),
+        ("Upgraded Django to 5.0", [("dependency", "upgrade", "Django", "5.0")]),
+        ("Updated `scikit_learn` from `1.4` to `1.5.0`", [("dependency", "update", "scikit_learn", "1.5.0")]),
+        ("Downgraded numpy to 1.26", [("dependency", "downgrade", "numpy", "1.26")]),
+        ("Upgraded @types/node to 20.11.0", [("dependency", "upgrade", "@types/node", "20.11.0")]),
+        ("Upgraded zope.interface to 6.1", [("dependency", "upgrade", "zope.interface", "6.1")]),
+        (
+            "Upgraded github.com/gin-gonic/gin to 1.9.1",
+            [("dependency", "upgrade", "github.com/gin-gonic/gin", "1.9.1")],
+        ),
+        ("Upgraded django to 5.0-rc.1.", [("dependency", "upgrade", "django", "5.0-rc.1")]),
+        (
+            "Updated django to 5.0 and pinned requests to 2.31",
+            [("dependency", "update", "django", "5.0"), ("dependency", "pin", "requests", "2.31")],
+        ),
+        (
+            "Updated django to 5.0 and did not pin requests to 2.31",
+            [("dependency", "update", "django", "5.0")],
+        ),
+        (
+            "Updated django to 5.0 but don't pin requests to 2.31",
+            [("dependency", "update", "django", "5.0")],
+        ),
+        ("Upgraded django to 5.0. Bumped django to 5.0.", [("dependency", "upgrade", "django", "5.0")]),
+    ],
+)
+def test_extracts_dependency_version_claims(message, expected):
+    assert _dep_claims(message) == expected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Project-version claims belong to #273, not #338.
+        "Bumped the version to 1.2.0",
+        "Bumped version to 1.2.0",
+        "Updated package version to 1.2.0",
+        "Updated project to 1.2.0",
+        "Updated app to 2.0",
+        # Non-package nouns / filenames / runtimes.
+        "Updated timeout to 5.0",
+        "Updated threshold to 0.8",
+        "Updated `app.py` to 2.0",
+        "Updated `config.toml` to 1.2",
+        "Upgraded src/config to 2.0",
+        "Upgraded python to 3.12",
+        # Negations, plans, and unchecked checklist items.
+        "Will upgrade django to 5.0",
+        "Didn't upgrade django to 5.0",
+        "Did not upgrade django to 5.0 or pin requests to 2.31",
+        "Should pin requests to 2.31",
+        "- [ ] Upgraded django to 5.0",
+    ],
+)
+def test_non_dependency_or_negated_version_phrases_are_not_extracted(message):
+    assert _dep_claims(message) == []
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("django==5.0", []),
+        ("django==5.0.3", []),
+        ("django==5.0-rc.1", []),
+        ("django==v5.0", []),
+        ("django>=5.0", []),
+        ("django>= 5.0", []),
+        ("django~=5.0", []),
+        ('"django": "^5.0.0"', []),
+        ('"django": "~5.0"', []),
+        ("django=5.0", []),
+        ("django>=5.0,<6.0", []),
+        ("django>=4.2, ==5.0", []),
+        ("django==15.0", ["WC601"]),
+        ("django==1.5.0", ["WC601"]),
+        ("django==5.01", ["WC601"]),
+        ("django==5.00", ["WC601"]),
+        ("django<=5.0", ["WC601"]),
+        ("django<= 5.0", ["WC601"]),
+        ("django<5.0", ["WC601"]),
+        ("django< 5.0", ["WC601"]),
+        ("django!=5.0", ["WC601"]),
+        ("django!= 5.0", ["WC601"]),
+        ("django>5.0", ["WC601"]),
+        ("django>=4.2,<5.0", ["WC601"]),
+        ("django-cors-headers==5.0", ["WC601"]),
+    ],
+)
+def test_dependency_version_boundaries(line, expected):
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", added=[line]))) == expected
+
+
+def test_dependency_verifies_target_version_not_old_version():
+    old_only = ev(C.FileDiff("requirements.txt", added=["django==4.2"], removed=["django==4.1"]))
+    updated = ev(C.FileDiff("requirements.txt", added=["django==5.0.3"], removed=["django==4.2"]))
+    assert bad("Upgraded django from 4.2 to 5.0", old_only) == ["WC601"]
+    assert bad("Upgraded django from 4.2 to 5.0", updated) == []
+
+
+def test_dependency_multiple_declarations_on_one_line():
+    mixed_setup = ev(C.FileDiff("setup.py", added=['    install_requires=["django==4.2", "requests==5.0"],']))
+    mixed_json = ev(C.FileDiff("package.json", added=['  "dependencies": {"django": "^4.2", "requests": "^5.0"}']))
+    mixed_space = ev(C.FileDiff("requirements.txt", added=["django==4.2 requests==5.0"]))
+    constraint = ev(C.FileDiff("pyproject.toml", added=['dependencies = ["django>=5.0,<6.0", "requests==2.31"]']))
+    assert bad("Upgraded django to 5.0", mixed_setup) == ["WC601"]
+    assert bad("Upgraded requests to 5.0", mixed_setup) == []
+    assert bad("Upgraded django to 5.0", mixed_json) == ["WC601"]
+    assert bad("Upgraded requests to 5.0", mixed_json) == []
+    assert bad("Upgraded django to 5.0", mixed_space) == ["WC601"]
+    assert bad("Upgraded requests to 5.0", mixed_space) == []
+    assert bad("Upgraded django to 5.0", constraint) == []
+    assert bad("Pinned requests to 2.31", constraint) == []
+
+
+def test_dependency_multiline_toml_lock_files():
+    matched = ev(
+        C.FileDiff(
+            "uv.lock",
+            added=["[[package]]", 'name = "django"', 'version = "5.0.3"'],
+        )
+    )
+    wrong_pkg = ev(
+        C.FileDiff(
+            "poetry.lock",
+            added=[
+                "[[package]]",
+                'name = "requests"',
+                'version = "5.0.3"',
+                "[[package]]",
+                'name = "django"',
+                'version = "4.2.11"',
+            ],
+        )
+    )
+    reset_by_section = ev(
+        C.FileDiff(
+            "Cargo.lock",
+            added=["[[package]]", 'name = "django"', "", 'version = "5.0.3"'],
+        )
+    )
+    assert bad("Upgraded django to 5.0", matched) == []
+    assert bad("Upgraded django to 5.0", wrong_pkg) == ["WC601"]
+    (v,), findings = C.check_report("Upgraded django to 5.0", reset_by_section)
+    assert v.status == "unknown" and findings == []
+
+
+def test_dependency_multiline_json_lock_files():
+    # Nested object (`engines`) must not clear the enclosing package name before `version`.
+    nested = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=[
+                '    "node_modules/django": {',
+                '      "engines": {',
+                '        "node": ">=18"',
+                "      },",
+                '      "version": "5.0.3"',
+                "    }",
+            ],
+        )
+    )
+    scoped = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=['    "node_modules/@types/node": {', '      "version": "20.11.5"', "    }"],
+        )
+    )
+    pipfile_lock = ev(
+        C.FileDiff(
+            "Pipfile.lock",
+            added=['    "default": {', '        "django": {', '            "version": "==5.0.3"', "        }", "    }"],
+        )
+    )
+    nested_other_version = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=[
+                '    "node_modules/django": {',
+                '      "meta": {',
+                '        "version": "5.0.3"',
+                "      },",
+                '      "version": "4.2.11"',
+                "    }",
+            ],
+        )
+    )
+    v1_nested_deps = ev(
+        C.FileDiff(
+            "package-lock.json",
+            added=[
+                "{",
+                '  "dependencies": {',
+                '    "parent-package": {',
+                '      "version": "1.0.0",',
+                '      "dependencies": {',
+                '        "django": {',
+                '          "version": "5.0.3"',
+                "        }",
+                "      }",
+                "    }",
+                "  }",
+                "}",
+            ],
+        )
+    )
+    assert bad("Upgraded django to 5.0", nested) == []
+    assert bad("Upgraded @types/node to 20.11", scoped) == []
+    assert bad("Upgraded django to 5.0", pipfile_lock) == []
+    assert bad("Upgraded django to 5.0", nested_other_version) == ["WC601"]
+    assert bad("Upgraded django to 5.0", v1_nested_deps) == []
+    assert bad("Upgraded parent-package to 5.0", v1_nested_deps) == ["WC601"]
+    assert bad("Upgraded parent-package to 1.0", v1_nested_deps) == []
+
+
+def test_dependency_lock_file_version_without_package_context_is_unknown():
+    # When `name = "django"` stays in unchanged diff context, FileDiff.added has only `version`.
+    toml_orphan = ev(C.FileDiff("uv.lock", added=['version = "5.0.3"'], removed=['version = "4.2.11"']))
+    json_orphan = ev(C.FileDiff("package-lock.json", added=['      "version": "5.0.3"']))
+    unrelated_orphan = ev(C.FileDiff("uv.lock", added=['version = "2.31.0"'], removed=['version = "2.30.0"']))
+    other_pkg_ver = ev(C.FileDiff("uv.lock", added=['name = "requests"', 'version = "5.0.3"']))
+    for orphan_ev in (toml_orphan, json_orphan):
+        (v,), findings = C.check_report("Upgraded django to 5.0", orphan_ev)
+        assert v.status == "unknown" and findings == []
+    assert bad("Upgraded django to 5.0", unrelated_orphan) == ["WC601"]
+    assert bad("Upgraded django to 5.0", other_pkg_ver) == ["WC601"]
+
+
+def test_dependency_same_line_lock_files():
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.lock", added=["django==5.0.3"]))) == []
+    assert (
+        bad("Upgraded @types/node to 20.11", ev(C.FileDiff("pnpm-lock.yaml", added=["  '@types/node@20.11.5':"]))) == []
+    )
+    assert bad("Upgraded requests to 2.31", ev(C.FileDiff("Gemfile.lock", added=["    requests (2.31.0)"]))) == []
+
+
+def test_dependency_removed_comment_missing_file_and_truncated():
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", removed=["django==5.0"]))) == ["WC601"]
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", added=["# django==5.0"]))) == ["WC601"]
+    assert bad(
+        "Upgraded django to 5.0", ev(C.FileDiff("requirements.txt", added=["requests==2.31  # django==5.0"]))
+    ) == ["WC601"]
+    assert bad("Upgraded django to 5.0", ev(C.FileDiff("app/settings.py", added=['DJANGO = "5.0"']))) == ["WC601"]
+    assert bad("Upgraded django to 5.0", ev(SRC)) == ["WC601"]
+    (v,), findings = C.check_report("Upgraded django to 5.0", ev(SRC, truncated=True))
+    assert v.status == "unknown" and findings == []
+
+
+@pytest.mark.parametrize(
+    "path, line, message",
+    [
+        ("pyproject.toml", 'description = "This project uses django 5.0"', "Upgraded django to 5.0"),
+        ("pyproject.toml", 'description = "Requires django>=5.0"', "Upgraded django to 5.0"),
+        ("pyproject.toml", 'description = "django==4.2, requests==5.0"', "Upgraded requests to 5.0"),
+        ("pyproject.toml", 'classifiers = ["Framework :: Django :: 5.0"]', "Upgraded django to 5.0"),
+        ("pyproject.toml", 'keywords = ["django 5.0"]', "Upgraded django to 5.0"),
+        ("package.json", '  "description": "Compatible with django 5.0",', "Upgraded django to 5.0"),
+        ("package.json", '  "description": "Requires django>=5.0",', "Upgraded django to 5.0"),
+        ("package.json", '  "homepage": "https://example.com/django/5.0",', "Upgraded django to 5.0"),
+        ("package.json", '  "keywords": ["django 5.0"]', "Upgraded django to 5.0"),
+        ("setup.py", '    description="Built for django 5.0",', "Upgraded django to 5.0"),
+        ("setup.cfg", "description = Works with django==5.0", "Upgraded django to 5.0"),
+        ("Cargo.toml", 'description = "Wrapper for serde 1.0"', "Upgraded serde to 1.0"),
+        ("tox.ini", "description = Runs tests against django==5.0", "Upgraded django to 5.0"),
+        ("pom.xml", "  <description>Uses django==5.0</description>", "Upgraded django to 5.0"),
+        ("go.mod", "module example.com/django-5.0", "Upgraded django to 5.0"),
+    ],
+)
+def test_dependency_descriptive_text_is_not_evidence(path, line, message):
+    assert bad(message, ev(C.FileDiff(path, added=[line]))) == ["WC601"]
+
+
+def test_dependency_case_sensitive_go_module_paths():
+    go_mod = ev(C.FileDiff("go.mod", added=["\tgithub.com/Azure/azure-sdk-for-go v1.2.3"]))
+    go_sub = ev(C.FileDiff("go.mod", added=["\tgithub.com/Azure/azure-sdk-for-go/subpkg v1.2.3"]))
+    assert bad("Upgraded github.com/Azure/azure-sdk-for-go to 1.2.3", go_mod) == []
+    assert bad("Upgraded github.com/azure/azure-sdk-for-go to 1.2.3", go_mod) == ["WC601"]
+    assert bad("Upgraded github.com/Azure/azure-sdk-for-go to 1.2.3", go_sub) == ["WC601"]
+
+
+def test_dependency_label_and_subject():
+    (v,), (f,) = C.check_report("Upgraded scikit_learn to 1.5.0", ev(SRC))
+    assert v.status == "unbacked"
+    assert f.rule == "WC601"
+    assert "a dependency version was changed" in f.message
+    assert f.symbol == "dependency:scikit-learn@1.5.0"
+    _, (go_f,) = C.check_report("Upgraded github.com/Azure/azure-sdk-for-go to 1.2.3", ev(SRC))
+    assert go_f.symbol == "dependency:github.com/Azure/azure-sdk-for-go@1.2.3"
+
+
 # ---------------------------------------------------------------- verdicts
 def test_backed_claims_are_silent():
     msg = "- Added `get_user`\n- Added tests for `get_user`\n- Updated `app/users.py`"
