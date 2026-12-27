@@ -628,3 +628,93 @@ def test_python_files_that_are_test_data_are_not_judged(tmp_path):
     # A folder that is imported as a package holds code, and so does `data` outside the tests.
     repo.write({"tests/data/__init__.py": "", "tests/data/b.py": case, "app/data/c.py": case})
     assert {f.path for f in findings_for(repo.check(), "WC104")} == {"tests/data/b.py", "app/data/c.py"}
+
+
+CART = """
+import contextlib
+from functools import cached_property
+
+
+class Cart:
+    @property
+    def vat(self):
+        return 2
+"""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def reset(cart: Cart):\n    cart.vat = 0\n",
+        "def raise_it(cart: Cart):\n    cart.vat += 1\n",
+        "def build():\n    cart = Cart()\n    cart.vat = 0\n",
+        "def spread(cart: Cart):\n    cart.vat, other = 0, 1\n",
+        "class Basket(Cart):\n    def clear(self):\n        self.vat = 0\n",
+    ],
+)
+def test_wc105_assigning_a_property_without_a_setter(repo, code):
+    repo.write({"app/cart.py": f"{CART}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "cannot be assigned: `Cart.vat` (app/cart.py:7) is a property with no setter" in f.message
+    assert "@vat.setter" in f.hint
+
+
+@pytest.mark.parametrize("accessor", ["getter", "deleter"])
+def test_wc105_a_getter_or_deleter_does_not_make_a_property_writable(repo, accessor):
+    code = f"{CART}\n    @vat.{accessor}\n    def vat(self):\n        return 3\n\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"
+    repo.write({"app/cart.py": code})
+    assert len(findings_for(repo.check(), "WC105")) == 1
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # something makes the write work
+        "    @vat.setter\n    def vat(self, value):\n        pass\n",
+        "    if True:\n        @vat.setter\n        def vat(self, value):\n            pass\n",
+        "    vat = vat.setter(print)\n",
+        "    def __setattr__(self, name, value):\n        pass\n",
+        "\n\nclass Open(Cart):\n    @Cart.vat.setter\n    def vat(self, value):\n        pass\n",
+        "\n\nclass Open(Cart):\n    vat = 3\n",
+        "\n\nclass Open(Cart):\n    def __setattr__(self, name, value):\n        pass\n",
+    ],
+)
+def test_wc105_a_property_that_may_be_writable_is_silent(repo, code):
+    repo.write({"app/cart.py": f"{CART}{code}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # the write fails on purpose, or assigns nothing
+        "def test_read_only(cart: Cart):\n    with pytest.raises(AttributeError):\n        cart.vat = 0\n",
+        "def reset(cart: Cart):\n    with contextlib.suppress(AttributeError):\n        cart.vat = 0\n",
+        "def reset(cart: Cart):\n    try:\n        cart.vat = 0\n    except AttributeError:\n        pass\n",
+        "def declare(cart: Cart):\n    cart.vat: int\n",
+        "def patch():\n    Cart.vat = 0\n",
+    ],
+)
+def test_wc105_an_intended_or_empty_write_is_silent(repo, code):
+    repo.write({"app/cart.py": f"import pytest\n{CART}\n\n{code}"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "class_code",
+    [
+        "from functools import cached_property\n\n\nclass Cart:\n    @cached_property\n    def vat(self):\n        return 2\n",
+        "from ext import Model\n\n\nclass Cart(Model):\n    @property\n    def vat(self):\n        return 2\n",
+        "from typing import Protocol\n\n\nclass Cart(Protocol):\n    @property\n    def vat(self) -> int: ...\n",
+        "from abc import abstractmethod\n\n\nclass Cart:\n    @property\n    @abstractmethod\n    def vat(self): ...\n",
+    ],
+)
+def test_wc105_property_writes_that_cannot_be_judged_are_silent(repo, class_code):
+    repo.write({"app/cart.py": f"{class_code}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_an_old_property_write_is_not_reported(repo):
+    repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"}).commit()
+    repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n\n\nX = 1\n"})
+    assert not findings_for(repo.check(), "WC105")

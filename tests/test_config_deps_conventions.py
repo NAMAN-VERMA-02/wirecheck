@@ -918,3 +918,100 @@ def test_conventions_and_hubs_are_mined_with_evidence(tmp_path):
     hubs = find_hubs(idx, set())
     assert hubs["plugins"].hub_path == "plugins/__init__.py" and len(hubs["plugins"].registered) == 4
     assert conv.to_dict()["conventions"]
+
+
+def _python_project(tmp_path, requires=">=3.9", files=None):
+    pyproject = f'[project]\nname = "x"\nversion = "0"\nrequires-python = "{requires}"\n'
+    base = {"pyproject.toml": pyproject, "app/__init__.py": "", "app/a.py": "import sys\n"}
+    return Repo(tmp_path).write({**base, **(files or {})}).commit()
+
+
+@pytest.mark.parametrize("requires", [">=3.9", ">=3.8,<4", "~=3.10", ">3.8", "==3.10.*"])
+def test_wc102_stdlib_module_newer_than_requires_python(tmp_path, requires):
+    repo = _python_project(tmp_path, requires).write({"app/a.py": "import tomllib\n"})
+    (found,) = findings_for(repo.check(), "WC102")
+    assert found.severity == Severity.ERROR and found.symbol == "tomllib"
+    assert "3.11" in found.message and "tomli" in found.hint
+
+
+@pytest.mark.parametrize("requires", [">=3.11", ">=3.12,<4", "~=3.11", "<4", "!=3.9.*", ""])
+def test_wc102_stdlib_module_allowed_by_requires_python(tmp_path, requires):
+    repo = _python_project(tmp_path, requires).write({"app/a.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "try:\n    import tomllib\nexcept ImportError:\n    tomllib = None\n",
+        "import sys\nif sys.version_info >= (3, 11):\n    import tomllib\n",
+        "import sys\nif sys.version_info < (3, 11):\n    pass\nelse:\n    import tomllib\n",
+        "import sys\nif sys.version_info < (3, 11):\n    raise RuntimeError\nimport tomllib\n",
+        "import sys\nNEW = sys.version_info >= (3, 11)\nif NEW:\n    import tomllib\n",
+        "from .compat import PY311\nif PY311:\n    import tomllib\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import tomllib\n",
+        "import importlib.util\nif importlib.util.find_spec('tomllib'):\n    import tomllib\n",
+    ],
+)
+def test_wc102_guarded_newer_stdlib_import_is_silent(tmp_path, code):
+    repo = _python_project(tmp_path, files={"app/compat.py": "PY311 = True\n"}).write({"app/a.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_a_version_check_covers_only_its_own_block(tmp_path):
+    code = "import sys\nif sys.version_info >= (3, 11):\n    pass\nimport tomllib\n"
+    repo = _python_project(tmp_path).write({"app/a.py": code})
+    assert findings_for(repo.check(), "WC102")
+
+
+def test_wc102_an_early_return_covers_only_its_function(tmp_path):
+    code = "import sys\ndef f():\n    if sys.version_info < (3, 11):\n        return\n    import tomllib\nimport zoneinfo\n"
+    repo = _python_project(tmp_path, ">=3.8").write({"app/a.py": code})
+    assert [f.symbol for f in findings_for(repo.check(), "WC102")] == ["zoneinfo"]
+
+
+def test_wc102_module_that_is_only_imported_after_a_version_check(tmp_path):
+    user = "import sys\nif sys.version_info >= (3, 11):\n    from app import _py311\n"
+    repo = _python_project(tmp_path, files={"app/b.py": user})
+    repo.write({"app/_py311.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_newer_stdlib_import_that_the_project_already_needs(tmp_path):
+    repo = _python_project(tmp_path, files={"app/old.py": "import tomllib\n"})
+    repo.write({"app/a.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_guarded_use_elsewhere_does_not_excuse_an_unguarded_one(tmp_path):
+    old = "try:\n    import tomllib\nexcept ImportError:\n    tomllib = None\n"
+    repo = _python_project(tmp_path, files={"app/old.py": old}).write({"app/a.py": "import tomllib\n"})
+    assert findings_for(repo.check(), "WC102")
+
+
+def test_wc102_lazy_and_test_imports_of_a_newer_module(tmp_path):
+    repo = _python_project(tmp_path)
+    repo.write(
+        {
+            "app/a.py": "def load():\n    import tomllib\n",
+            "tests/test_a.py": "def test_a():\n    import zoneinfo\n",
+            "tests/test_b.py": "import sys\nimport pytest\n"
+            "pytestmark = pytest.mark.skipif(sys.version_info < (3, 11), reason='new')\nimport tomllib\n",
+        }
+    )
+    (found,) = findings_for(repo.check(), "WC102")
+    assert found.path == "app/a.py" and found.severity == Severity.WARNING
+
+
+def test_wc102_requires_python_of_the_nearest_project(tmp_path):
+    inner = '[project]\nname = "new"\nversion = "0"\nrequires-python = ">=3.12"\n'
+    repo = _python_project(tmp_path, files={"packages/new/pyproject.toml": inner})
+    repo.write({"packages/new/new/__init__.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_staged_check_reads_the_staged_requires_python(tmp_path):
+    repo = _python_project(tmp_path).write({"app/a.py": "import tomllib\n"})
+    repo.git("add", "-A")
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.12"\n')
+    assert findings_for(repo.check(staged=True), "WC102")

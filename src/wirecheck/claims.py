@@ -644,6 +644,8 @@ _TEST_DEF = re.compile(
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
+# Python doctest prompts in source files can provide executable examples.
+_PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
 # Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
 _RUST_TEST = re.compile(r"^\s*#\[(?:tokio::)?test\]")
 _DOC_PATH = re.compile(r"(^|/)(docs?|documentation)/|\.(md|rst|adoc|txt)$|(^|/)mkdocs\.ya?ml$", re.IGNORECASE)
@@ -736,7 +738,21 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             and f.path.lower().endswith(".rs")
             and any(_RUST_TEST.search(line) for line in f.added)
         ]
-        defs = sum(1 for f in test_files for line in f.added if _TEST_DEF.search(line))
+        # Doctests can be added to a source file without a test-prefixed path.
+        known = {f.path for f in test_files}
+        test_files += [
+            f
+            for f in files
+            if f.path not in known
+            and f.path.lower().endswith(".py")
+            and any(_PY_DOCTEST.search(line) for line in f.added)
+        ]
+        defs = sum(
+            1
+            for f in test_files
+            for line in f.added
+            if _TEST_DEF.search(line) or (f.path.lower().endswith(".py") and _PY_DOCTEST.search(line))
+        )
         if not test_files:
             if ev.truncated:
                 return Verdict(claim, "unknown", "some patches are missing")

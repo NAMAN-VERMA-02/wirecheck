@@ -26,15 +26,20 @@ from .gitdiff import StagedTree, _git, decode_text, read_blobs
 
 # Top-level standard library modules that newer Python versions added. `sys.stdlib_module_names` only knows
 # those of the Python that runs wirecheck, and the project may target a newer one.
+# Each one: (the version it came with, the package on PyPI that gives it to older versions).
 _NEWER_STDLIB = {
-    "annotationlib",  # 3.14
-    "compression",  # 3.14
-    "profiling",  # 3.15
+    "graphlib": ((3, 9), "graphlib_backport"),
+    "zoneinfo": ((3, 9), "backports.zoneinfo"),
+    "tomllib": ((3, 11), "tomli"),
+    "annotationlib": ((3, 14), ""),
+    "compression": ((3, 14), ""),
+    "profiling": ((3, 15), ""),
 }
 
 # import name -> distribution names that provide it (only where they differ).
 IMPORT_ALIASES: dict[str, set[str]] = {
     "yaml": {"pyyaml"},
+    "graphlib": {"graphlib-backport"},
     "PIL": {"pillow"},
     "cv2": {
         "opencv-python",
@@ -597,6 +602,18 @@ def _setup_py_requirements(text: str) -> list[str]:
     return found
 
 
+def _lowest_python(spec: object) -> tuple[int, int] | None:
+    """The lower limit of a `requires-python` value such as `>=3.9,<4`, or None when it has none."""
+    if not isinstance(spec, str):
+        return None
+    limits = [
+        (int(found[1]), int(found[2] or 0))
+        for clause in spec.split(",")
+        if (found := re.match(r"\s*(?:>=?|~=|===?)\s*(\d+)(?:\.(\d+))?", clause))
+    ]
+    return max(limits, default=None)
+
+
 def declared_distributions(root: Path) -> set[str]:
     return _parse_manifests(_manifest_files(root))
 
@@ -808,6 +825,28 @@ class DependencyOracle:
                     if isinstance(name, str):
                         out.add(normalise(name))
         return out
+
+    def min_python(self, path: str) -> tuple[int, int] | None:
+        """The oldest Python that the project of the file at `path` says it runs on."""
+        for folder in PurePosixPath(path).parents:
+            rel = (folder / "pyproject.toml").as_posix()
+            try:
+                if self.staged_tree is not None:
+                    text = self.staged_tree.read([rel]).get(rel)
+                else:
+                    text = (self.root / rel).read_text(encoding="utf-8-sig")
+                if text is None:
+                    continue
+                data = tomllib.loads(text)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return None
+            if isinstance(data.get("project"), dict):
+                return _lowest_python(data["project"].get("requires-python"))
+            if "poetry" in data.get("tool", {}):
+                return None  # its own project, which states the version elsewhere
+        return None
 
     @cached_property
     def installed_map(self) -> dict[str, list[str]]:

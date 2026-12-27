@@ -9,8 +9,9 @@ import sys
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
+from ..deps import _NEWER_STDLIB
 from ..gitdiff import ChangeSet, decode_text
-from ..model import Finding, HiddenUse, Module, NameUse, Severity
+from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -367,6 +368,57 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
     return tops
 
 
+def _older_than(ctx: CheckContext, path: str, needed: tuple[int, int]) -> bool:
+    lowest = ctx.deps.min_python(path)
+    return lowest is not None and lowest < needed
+
+
+def _needed_before(ctx: CheckContext, top: str, needed: tuple[int, int]) -> bool:
+    """Code outside this change already fails without `top` on the old versions."""
+    for m in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
+        changed = m.path in ctx.changes.changed_files
+        for imp in m.imports:
+            if imp.level or imp.module.split(".")[0] != top or (changed and ctx.is_new_line(m, imp.line)):
+                continue
+            guarded = imp.in_try or imp.type_checking or imp.version_checked or imp.in_function
+            if not (guarded or m.is_test) and _older_than(ctx, m.path, needed):
+                return True
+    return False
+
+
+def _imported_under_a_guard(ctx: CheckContext, m: Module) -> bool:
+    """`m` is itself only imported after a version check or inside `try`, such as a `_py311` module."""
+    return any(
+        (imp.version_checked or imp.in_try) and m.name in (imp.module, f"{imp.module}.{imp.name}")
+        for other in ctx.index.by_path.values()
+        for imp in other.imports
+    )
+
+
+def _too_new_for_project(ctx: CheckContext, m: Module, imp: ImportRef, top: str) -> Finding | None:
+    """A standard library module that the oldest Python in `requires-python` does not have."""
+    needed, backport = _NEWER_STDLIB[top]
+    if imp.version_checked or imp.type_checking or (m.is_test and imp.in_function):
+        return None
+    if not _older_than(ctx, m.path, needed) or ctx.deps.is_declared(top):
+        return None
+    if _imported_under_a_guard(ctx, m) or _needed_before(ctx, top, needed):
+        return None
+    version = "{}.{}".format(*needed)
+    lowest = "{}.{}".format(*ctx.deps.min_python(m.path))
+    fallback = f", with `{backport}` from PyPI as the fallback" if backport else ""
+    return finding(
+        "WC102",
+        Severity.WARNING if imp.in_function or not ctx.is_library(m) else Severity.ERROR,
+        m,
+        imp.line,
+        f"`{top}` is new in Python {version}, but `requires-python` allows Python {lowest}",
+        f"Raise `requires-python` to `>={version}`, or import it under `if sys.version_info >= "
+        f"({needed[0]}, {needed[1]})` or `try` / `except ImportError`{fallback}.",
+        top,
+    )
+
+
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     """WC102: third-party imports that are not installed or not declared."""
     deps = ctx.deps
@@ -375,6 +427,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     for m in ctx.changed_modules():
         is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
+        too_new: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
@@ -386,6 +439,11 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
                 continue  # a module next to (or above) this file, imported by bare name
+            if top in _NEWER_STDLIB:
+                if top not in too_new and (problem := _too_new_for_project(ctx, m, imp, top)):
+                    too_new.add(top)
+                    yield problem
+                continue
             seen.add(top)
             if top in existing_tops:
                 continue  # the project already imports it elsewhere: not new to this change
@@ -514,7 +572,10 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
-    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member."""
+    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member.
+
+    Also `obj.x = ...` where `x` is a property with no setter.
+    """
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():
@@ -531,6 +592,58 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        for acc in m.member_stores:
+            if not ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or (cls, acc.attr) in reported:
+                continue
+            owner = _setterless_property_owner(ctx, cls, acc.attr)
+            if owner is None:
+                continue
+            reported.add((cls, acc.attr))
+            o_mod, info = idx.class_info(owner)  # type: ignore[misc]
+            sym = o_mod.symbols.get(f"{info.name}.{acc.attr}")
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}.{acc.attr}` cannot be assigned: `{info.name}.{acc.attr}` "
+                f"({o_mod.path}:{sym.line if sym else info.line}) is a property with no setter",
+                f"Add `@{acc.attr}.setter` to `{info.name}`, or remove this assignment.",
+                f"{cls}.{acc.attr}",
+            )
+
+
+def _setterless_property_owner(ctx: CheckContext, cls: str, attr: str) -> str | None:
+    """The class whose property makes `obj.attr = ...` fail for a `cls` instance, or None if it may work."""
+    idx = ctx.index
+    # "" is nobody's member, so only a fully known class and ancestry answers False.
+    if idx.class_has_member(cls, "") is not False:
+        return None
+    if idx.lookup_member_owner(cls, "__setattr__") or idx.is_mixin(cls):
+        return None
+    owner = None
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        info = idx.class_info(fq)[1]  # type: ignore[index]
+        if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+            return None  # an implementation may use a plain attribute
+        if attr in info.methods or attr in info.class_attrs:
+            if attr not in info.read_only or attr in info.class_attrs:
+                return None
+            owner = owner or fq
+        todo += [base.fq for base in idx.class_bases(fq) if base is not None and base.kind == "class"]
+    for child in idx.descendants(cls):
+        info = idx.class_info(child)[1]  # type: ignore[index]
+        if attr in info.methods or attr in info.class_attrs or "__setattr__" in info.methods:
+            return None  # a subclass may add a setter
+    return owner
 
 
 def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: str, line: int, cls: str) -> Finding:
