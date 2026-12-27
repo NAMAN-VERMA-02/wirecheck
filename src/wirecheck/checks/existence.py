@@ -33,6 +33,39 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "reveal_locals",
 }
 
+# Modules that Python itself removed: (first version without it, what to use instead).
+_REMOVED_STDLIB = {
+    "aifc": ("3.13", ""),
+    "asynchat": ("3.12", "`asyncio`"),
+    "asyncore": ("3.12", "`asyncio`"),
+    "audioop": ("3.13", ""),
+    "binhex": ("3.11", ""),
+    "cgi": ("3.13", "`urllib.parse` or `email.message`"),
+    "cgitb": ("3.13", ""),
+    "chunk": ("3.13", ""),
+    "crypt": ("3.13", "`hashlib`"),
+    "distutils": ("3.12", "`setuptools`, `shutil` or `packaging`"),
+    "formatter": ("3.10", ""),
+    "imghdr": ("3.13", ""),
+    "imp": ("3.12", "`importlib`"),
+    "lib2to3": ("3.13", ""),
+    "mailcap": ("3.13", ""),
+    "msilib": ("3.13", ""),
+    "nis": ("3.13", ""),
+    "nntplib": ("3.13", ""),
+    "ossaudiodev": ("3.13", ""),
+    "parser": ("3.10", "`ast`"),
+    "pipes": ("3.13", "`subprocess` or `shlex.quote`"),
+    "smtpd": ("3.12", "`aiosmtpd` from PyPI"),
+    "sndhdr": ("3.13", ""),
+    "spwd": ("3.13", ""),
+    "sunau": ("3.13", ""),
+    "symbol": ("3.10", "`ast`"),
+    "telnetlib": ("3.13", ""),
+    "uu": ("3.13", "`base64`"),
+    "xdrlib": ("3.13", ""),
+}
+
 
 def _public_names(m: Module) -> set[str]:
     return {n for n in (set(m.symbols) | m.top_bound) if "." not in n}
@@ -306,16 +339,16 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if kind == "unknown":
                 # A lazy import inside a function, or one in a script, is often an optional extra.
                 relaxed = imp.in_function or not ctx.is_library(m)
-                yield finding(
-                    "WC102",
-                    Severity.WARNING if relaxed else Severity.ERROR,
-                    m,
-                    imp.line,
-                    f"package `{top}` is not installed and not declared as a dependency",
+                message = f"package `{top}` is not installed and not declared as a dependency"
+                hint = (
                     "It may not exist (a hallucinated package, a supply-chain risk). Verify it on PyPI, "
-                    "then declare it in pyproject.toml or requirements.",
-                    top,
+                    "then declare it in pyproject.toml or requirements."
                 )
+                if top in _REMOVED_STDLIB:  # only on a Python that no longer has it: `kind` is "stdlib" before
+                    version, instead = _REMOVED_STDLIB[top]
+                    message = f"`{top}` was removed from the standard library in Python {version}"
+                    hint = f"Use {instead} instead." if instead else "The standard library has no replacement for it."
+                yield finding("WC102", Severity.WARNING if relaxed else Severity.ERROR, m, imp.line, message, hint, top)
             elif kind == "installed-undeclared" and declared_any and not imp.type_checking:
                 yield finding(
                     "WC102",

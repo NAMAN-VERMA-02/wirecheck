@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 
-from .gitdiff import StagedTree, decode_text
+from .gitdiff import StagedTree, _git, decode_text, read_blobs
 
 # Top-level standard library modules that newer Python versions added. `sys.stdlib_module_names` only knows
 # those of the Python that runs wirecheck, and the project may target a newer one.
@@ -691,6 +691,24 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
         if isinstance(reqs, list):
             names |= _names_from_requirements([r for r in reqs if isinstance(r, str)])
     return names
+
+
+def declared_at(root: Path, rev: str) -> set[str]:
+    """Distributions that any manifest in the repository declared at a commit."""
+    groups: dict[str, dict[str, str]] = {}
+    found: dict[str, tuple[str, str]] = {}
+    for raw in filter(None, _git(root, "ls-tree", "-r", "-z", "--name-only", rev).split(b"\0")):
+        path = PurePosixPath(raw.decode("utf-8", "surrogateescape"))
+        for pattern in _MANIFEST_PATTERNS:
+            if path.match(pattern):
+                parent = path.parents[pattern.count("/")]
+                found[f"{rev}:{path}"] = (str(parent), path.relative_to(parent).as_posix())
+                break
+    blobs = read_blobs(root, found)
+    for spec, (parent, name) in found.items():
+        if (data := blobs.get(spec)) is not None:
+            groups.setdefault(parent, {})[name] = decode_text(data)
+    return set().union(*(_parse_manifests(files) for files in groups.values()))
 
 
 @dataclass

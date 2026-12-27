@@ -181,8 +181,8 @@ RULE_DOCS = {
     "abstract. Example: `def refund(order): pass`.",
     "WC402": "New comments or docstrings show the work was left unfinished or faked: TODO, 'in a real "
     "implementation', 'for simplicity', 'placeholder', 'mock data', '... existing code ...'.",
-    "WC403": "The change weakens tests: deletes a test, adds skip/xfail, or removes assertions. "
-    "Example: adding `@pytest.mark.skip` to the failing test.",
+    "WC403": "The change weakens tests: deletes a test, adds skip/xfail, removes assertions, or monkeypatches a "
+    "function and asserts directly on it. Example: adding `@pytest.mark.skip` to the failing test.",
     "WC404": "Library code checks whether it runs under a test, a classic way to fake a passing test. "
     "Example: `if os.environ.get('PYTEST_CURRENT_TEST'): return 42`.",
     "WC501": "A new name breaks the naming style the project consistently uses for that kind of symbol. "

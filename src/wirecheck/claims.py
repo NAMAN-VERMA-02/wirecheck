@@ -27,7 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .deps import normalise
+from .deps import _names_from_requirements, _strip_yaml_comment, normalise
 from .model import Finding, Severity
 
 UNBACKED = "WC601"
@@ -43,6 +43,8 @@ class FileDiff:
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     old_path: str = ""  # renamed: the path before the rename
+    text: str | None = None  # the whole file after the change; read for requirements files only
+    overwritten: bool = False  # written as a whole, and the content before is not known
 
 
 @dataclass
@@ -59,6 +61,7 @@ class Evidence:
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
+    known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
 
     def added_text(self) -> str:
         return "\n".join(line for f in self.files for line in f.added)
@@ -198,6 +201,13 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
             ["bundle", "exec"],
         ):
             args = args[2:]
+        if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
+            args = args[1:]
+        if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] == "-c":
+            inner = _test_command(args[2])  # the quoted command is one word: split it again
+            if inner and inner[1]:
+                return inner
+            maybe, args = inner or maybe, []
         if args and not _DRY_RUN.intersection(args):
             args[0] = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             line = " ".join(args)
@@ -338,6 +348,8 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
             for key in ("new_string", "content", "new_source"):
                 if isinstance(edit.get(key), str):
                     fd.added.extend(edit[key].splitlines())
+            if isinstance(edit.get("content"), str):
+                fd.overwritten = True
             if isinstance(edit.get("old_string"), str):
                 fd.removed.extend(edit["old_string"].splitlines())
     runs = []
@@ -354,7 +366,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat | dependency
+    kind: str  # tests | docs | file | symbol | tests_pass | compat | no_deps | dependency
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -432,6 +444,19 @@ _COMPAT = re.compile(
     r"without breaking (any )?(existing )?(callers|code|api|changes))\b",
     re.IGNORECASE,
 )
+_NO_DEPS = re.compile(
+    r"\b(?:no (?:new|additional|extra) (?:dependencies|deps)|"
+    r"without (?:adding|introducing) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps)|"
+    r"(?:did not|didn't) (?:add|introduce) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps))\b"
+    r"(?!\s+(?:on|between)\b)",  # "no new dependencies on the database layer" is about the design
+    re.IGNORECASE,
+)
+# A plan, or a sentence that names its own exception.
+_NOT_NO_DEPS = re.compile(
+    r"\b(?:should|could|would|will|might|may|must|needs? to|plan(?:ned|s)?|todo|if|"
+    r"except|other than|besides|apart from|aside from|beyond|unless|but)\b",
+    re.IGNORECASE,
+)
 _NEW_CODE = re.compile(r"\b[Aa] new\s+(?:[\w-]+\s+){0,2}?`([^`\n]{1,80})`")
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+(?=[A-Z`*])")
 _DEP_VERB = (
@@ -443,7 +468,7 @@ _DEP_CLAIM = re.compile(
     rf"\b({_DEP_VERB})\s+"
     r"`?(@?[A-Za-z0-9][A-Za-z0-9_./-]*)`?\s+"
     r"(?:from\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?\s+)?"
-    rf"to\s+`?{_DEP_VER}`?(?![\w/-]|\.\w)",
+    rf"to\s+`?{_DEP_VER}`?(?!%|[\w/-]|\.\w)",
     re.IGNORECASE,
 )
 _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
@@ -457,6 +482,7 @@ _NON_PACKAGES = {
     "library",
     "python",
     "node",
+    "temperature",
     "timeout",
     "threshold",
     "limit",
@@ -539,6 +565,8 @@ def _is_package_token(raw: str) -> bool:
         return False
     if _PATH.fullmatch(raw) or raw.lower() in _NON_PACKAGES:
         return False
+    if raw.isupper() and "_" in raw:
+        return False
     if "/" in raw:
         # Allow scoped npm packages (`@types/node`) and domain-prefixed Go modules (`github.com/gin-gonic/gin`).
         head, *rest = raw.split("/")
@@ -609,6 +637,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         # Dependency claims handle negation per match so a negated second claim doesn't drop the first.
         for dep_claim in _dep_claims_in(no, st, negation=negation):
             add(dep_claim)
+        if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
+            add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
         if _TESTS_PASS.search(st):
@@ -747,11 +777,51 @@ def _closest(name: str, text: str) -> str | None:
     return best[0] if best else None
 
 
+_REQUIREMENTS = re.compile(r"(^|/)[^/]*requirements[^/]*\.txt$|(^|/)requirements/[^/]+\.txt$", re.IGNORECASE)
+
+
+_TEST_DATA = re.compile(r"(^|/)(?:(?:__)?fixtures?(?:__)?|test[-_]?data|tests?/data)/", re.IGNORECASE)
+_PACKAGE = re.compile(r"[A-Za-z0-9][\w.-]*(?:\[[^\]]*\])?")
+
+
+def is_requirements(path: str) -> bool:
+    path = path.replace("\\", "/")
+    return bool(_REQUIREMENTS.search(path)) and not _TEST_DATA.search(path)
+
+
+def _brought_along(lines: list[str]) -> set[str]:
+    """Packages that are only there for other packages, by the `# via` comments of pip-compile and uv."""
+    entries: list[tuple[set[str], list[str]]] = []  # names, and who asked for them
+    in_via = False
+    for line in lines:
+        if names := _names_from_requirements([line]):
+            entries.append((names, []))
+            in_via = False
+        elif not line[:1].isspace():  # the comment of an entry is indented
+            in_via = False
+            continue
+        comment = line.partition("#")[2].strip()
+        if m := re.match(r"via\b(.*)", comment):
+            in_via, comment = True, m.group(1)
+        if in_via and entries:
+            sources = [s.strip() for s in comment.split(",")]
+            entries[-1][1].extend(s for s in sources if s and not s.startswith("-c "))  # a constraint asks for nothing
+    along: set[str] = set()
+    asked: set[str] = set()
+    for names, sources in entries:
+        # `-r requirements.in` and `shop (pyproject.toml)` are a person's choice, `requests` is a package.
+        only_packages = bool(sources) and all(_PACKAGE.fullmatch(s) for s in sources)
+        (along if only_packages else asked).update(names)
+    return along - asked
+
+
 _WHOLE_SUITE = re.compile(r"\b(?:all|every|full|entire|whole)\b", re.I)
 _DEP_PATH = re.compile(
     r"(?:^|/)(?:"
     r"pyproject\.toml|setup\.cfg|setup\.py|hatch\.toml|Pipfile|tox\.ini|noxfile\.py|"
-    r"[^/]*requirements[^/]*\.(?:txt|in|lock)|(?:environment|conda)[^/]*\.ya?ml|"
+    r"requirements/.*\.(?:txt|in|lock)|[^/]*requirements[^/]*\.(?:txt|in|lock)|"
+    r"[^/]*constraints[^/]*\.(?:txt|in)|(?:environment|conda)[^/]*\.ya?ml|"
+    r"\.pre-commit-config\.ya?ml|Dockerfile(?:\.[^/]+)?|"
     r"uv\.lock|poetry\.lock|pdm\.lock|Pipfile\.lock|Cargo\.lock|Gemfile\.lock|composer\.lock|"
     r"yarn\.lock|pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|"
     r"mix\.lock|pubspec\.lock|"
@@ -762,6 +832,22 @@ _DEP_PATH = re.compile(
 )
 _TOML_LOCK_PATH = re.compile(r"(?:^|/)(?:uv|poetry|pdm|Cargo)\.lock$", re.IGNORECASE)
 _JSON_LOCK_PATH = re.compile(r"(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|Pipfile\.lock)$", re.IGNORECASE)
+_POM_XML_PATH = re.compile(r"(?:^|/)pom\.xml$", re.IGNORECASE)
+_PRECOMMIT_PATH = re.compile(r"(?:^|/)\.pre-commit-config\.ya?ml$", re.IGNORECASE)
+_PROJECT_TOML_PATH = re.compile(r"(?:^|/)(?:pyproject|Cargo)\.toml$", re.IGNORECASE)
+_PROJECT_JSON_PATH = re.compile(r"(?:^|/)package\.json$", re.IGNORECASE)
+_PY_VERSION_PATH = re.compile(r"(?:^|/)(?:__init__|_?version)\.py$", re.IGNORECASE)
+_PY_VERSION_LINE = re.compile(r"""^\s*(?:__version__|VERSION)\s*=\s*["']([^"']+)["']""")
+_DOCKERFILE_PATH = re.compile(r"(?:^|/)Dockerfile(?:\.[^/]+)?$", re.IGNORECASE)
+_DOCKER_VER_ARG = re.compile(
+    r"""^\s*(?:ARG|ENV)\s+([A-Za-z0-9_]+)_VERSION[=\s]+["']?([^"'\s]+)["']?\s*$""", re.IGNORECASE
+)
+_PROJECT_TOML_SECTIONS = {"", "[project]", "[package]", "[tool.poetry]"}
+_XML_ARTIFACT_RE = re.compile(r"^\s*<artifactId>\s*([^<\s]+)\s*</artifactId>\s*$", re.IGNORECASE)
+_XML_VERSION_RE = re.compile(r"^\s*<version>\s*([^<\s]+)\s*</version>\s*$", re.IGNORECASE)
+_XML_BLOCK_RESET = re.compile(r"^\s*(?:</?(?:dependency|plugin)>)\s*$", re.IGNORECASE)
+_PRECOMMIT_REPO_RE = re.compile(r"""^\s*-\s*repo\s*:\s*["']?([^"'\s#]+)["']?\s*$""")
+_PRECOMMIT_REV_RE = re.compile(r"""^\s*rev\s*:\s*["']?([^"'\s#]+)["']?\s*$""")
 _GOOD_VER_OPS = {"===", "==", ">=", "~=", "=", "~", "^"}
 _VER_OPS = r"===|==|>=|<=|!=|~=|>(?!=)|<(?!=)|=|~|\^"
 _SPEC_SPLIT_RE = re.compile(
@@ -809,20 +895,6 @@ def _same_dep_pkg(candidate: str, target: str) -> bool:
     return normalise(candidate) == normalise(target)
 
 
-def _strip_line_comment(line: str) -> str:
-    """Drop an unquoted `# ...` comment from a single dependency line."""
-    quote = ""
-    for i, ch in enumerate(line):
-        if quote:
-            if ch == quote:
-                quote = ""
-        elif ch in ("'", '"'):
-            quote = ch
-        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
-            return line[:i].strip()
-    return line.strip()
-
-
 def _has_target_version(text: str, ver: str) -> bool:
     """Whether `text` sets or requires `ver` using an accepted immediately preceding comparator."""
     pattern = rf"(?:(?P<op>{_VER_OPS})\s*|(?<![\d.]))v?{re.escape(ver)}(?!\d)"
@@ -842,6 +914,8 @@ def _spec_declares_dep(spec: str, pkg_re: re.Pattern[str], target_pkg: str, ver:
     """Whether `spec` is a real dependency declaration for `target_pkg` at `ver`, not prose."""
     for pm in pkg_re.finditer(spec):
         after = spec[pm.end() :]
+        if (tm := _INLINE_TABLE_VER.match(after)) and _has_target_version(tm.group(1), ver):
+            return True
         if cm := _DIRECT_CONSTRAINT_TAIL.match(after):
             tail = cm.group(1)
             # Strip leading `@` from lockfile headers (`'@types/node@20.11.5':`, `requests@^2.31.0:`).
@@ -850,8 +924,6 @@ def _spec_declares_dep(spec: str, pkg_re: re.Pattern[str], target_pkg: str, ver:
             if _has_target_version(tail.rstrip(":"), ver):
                 return True
             continue
-        if (tm := _INLINE_TABLE_VER.match(after)) and _has_target_version(tm.group(1), ver):
-            return True
         if (km := _KEY_VAL_TAIL.match(after)) and _has_target_version(km.group(1), ver):
             return True
         if (pvm := _PAREN_VER_TAIL.match(after)) and _has_target_version(pvm.group(1), ver):
@@ -875,7 +947,7 @@ def _spec_declares_dep(spec: str, pkg_re: re.Pattern[str], target_pkg: str, ver:
 
 
 def _same_line_dep_match(line: str, pkg_re: re.Pattern[str], target_pkg: str, ver: str) -> bool:
-    cleaned = _strip_line_comment(line)
+    cleaned = _strip_yaml_comment(line)
     if not cleaned:
         return False
     # Reject XML tags other than PackageReference (e.g. `<description>Uses django==5.0</description>`).
@@ -890,6 +962,9 @@ def _same_line_dep_match(line: str, pkg_re: re.Pattern[str], target_pkg: str, ve
         key = um.group(1)
         if not _same_dep_pkg(key, target_pkg) and not _DEP_LIST_KEY.search(key):
             return False
+    # Keep single TOML inline tables intact (`httpx = { optional = true, version = "^0.27.0" }`).
+    if re.match(r"^\s*[A-Za-z0-9_.-]+\s*=\s*\{[^}]*\}\s*$", cleaned):
+        return _spec_declares_dep(cleaned, pkg_re, target_pkg, ver)
     return any(_spec_declares_dep(spec, pkg_re, target_pkg, ver) for spec in _SPEC_SPLIT_RE.split(cleaned))
 
 
@@ -926,7 +1001,7 @@ def _match_toml_lock(lines: list[str], target_pkg: str, target_ver: str) -> tupl
     current_pkg: str | None = None
     orphan = False
     for raw in lines:
-        line = _strip_line_comment(raw)
+        line = _strip_yaml_comment(raw)
         if _TOML_LOCK_RESET.match(line):
             current_pkg = None
             continue
@@ -978,14 +1053,123 @@ def _match_json_lock(lines: list[str], target_pkg: str, target_ver: str) -> tupl
     return False, orphan
 
 
+def _match_pom_xml(lines: list[str], target_pkg: str, target_ver: str) -> tuple[bool, bool]:
+    """Scan added lines of a Maven `pom.xml` for `<artifactId>` / `<version>` entries."""
+    current_pkg: str | None = None
+    orphan = False
+    for line in lines:
+        if not line.strip() or _XML_BLOCK_RESET.match(line):
+            current_pkg = None
+            continue
+        if am := _XML_ARTIFACT_RE.match(line):
+            current_pkg = am.group(1)
+            continue
+        if (vm := _XML_VERSION_RE.match(line)) and _has_target_version(vm.group(1), target_ver):
+            if current_pkg is None:
+                orphan = True
+            elif _same_dep_pkg(current_pkg, target_pkg):
+                return True, False
+    return False, orphan
+
+
+def _match_precommit(lines: list[str], target_pkg: str, target_ver: str) -> tuple[bool, bool]:
+    """Scan added lines of `.pre-commit-config.yaml` for `repo:` / `rev:` pairs."""
+    current_pkg: str | None = None
+    orphan = False
+    for raw in lines:
+        line = _strip_yaml_comment(raw)
+        if not line or (not raw[:1].isspace() and not line.startswith("-")):
+            current_pkg = None
+            continue
+        if rm := _PRECOMMIT_REPO_RE.match(line):
+            current_pkg = rm.group(1).rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            continue
+        if (vm := _PRECOMMIT_REV_RE.match(line)) and _has_target_version(vm.group(1), target_ver):
+            if current_pkg is None:
+                orphan = True
+            elif _same_dep_pkg(current_pkg, target_pkg):
+                return True, False
+    return False, orphan
+
+
+def _is_project_version_bump(path: str, lines: list[str], target_pkg: str, target_ver: str) -> bool:
+    """Whether a manifest adds a top-level project `version` matching `target_ver`."""
+    if _PROJECT_TOML_PATH.search(path):
+        section = ""
+        current_name: str | None = None
+        for raw in lines:
+            line = _strip_yaml_comment(raw)
+            if not line:
+                continue
+            if line.startswith("["):
+                section = line.lower()
+                current_name = None
+                continue
+            if section not in _PROJECT_TOML_SECTIONS:
+                continue
+            if nm := _TOML_NAME_LINE.match(line):
+                current_name = nm.group(1)
+                continue
+            if (vm := _TOML_VER_LINE.match(line)) and _has_target_version(vm.group(1), target_ver):
+                return current_name is None or _same_dep_pkg(current_name, target_pkg)
+    elif _PROJECT_JSON_PATH.search(path):
+        depth = 0
+        current_name = None
+        saw_target = False
+        for line in lines:
+            if depth <= 1:
+                if nm := re.match(r"""^\s*"name"\s*:\s*"([^"]+)"\s*,?\s*$""", line):
+                    current_name = nm.group(1)
+                elif (vm := _JSON_VER_LINE.match(line)) and _has_target_version(vm.group(1), target_ver):
+                    saw_target = True
+            opens, closes = _count_braces(line)
+            depth = max(0, depth + opens - closes)
+        return saw_target and (current_name is None or _same_dep_pkg(current_name, target_pkg))
+    return False
+
+
+def _is_py_version_bump(files: list[FileDiff], target_ver: str) -> str:
+    """Path of a Python version file adding `__version__`/`VERSION` matching `target_ver`, or ''."""
+    for f in files:
+        if not _PY_VERSION_PATH.search(f.path):
+            continue
+        if any(
+            (vm := _PY_VERSION_LINE.match(_strip_yaml_comment(line))) and _has_target_version(vm.group(1), target_ver)
+            for line in f.added
+        ):
+            return f.path
+    return ""
+
+
+def _match_docker_version_arg(lines: list[str], target_pkg: str, target_ver: str) -> bool:
+    """Whether a Dockerfile adds `ARG`/`ENV <PKG>_VERSION=<ver>` matching `target_pkg` and `target_ver`."""
+    for raw in lines:
+        line = _strip_yaml_comment(raw)
+        if (
+            (dm := _DOCKER_VER_ARG.match(line))
+            and _same_dep_pkg(dm.group(1), target_pkg)
+            and _has_target_version(dm.group(2), target_ver)
+        ):
+            return True
+    return False
+
+
 def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
     dep_files = [f for f in ev.files if _DEP_PATH.search(f.path)]
     if not dep_files:
+        if py_ver_file := _is_py_version_bump(ev.files, claim.target2):
+            return Verdict(
+                claim,
+                "unknown",
+                f"added version `{claim.target2}` in `{py_ver_file}` may be the project version",
+            )
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
         return Verdict(claim, "unbacked", "no dependency or lock file changed")
     pkg_re = _dep_pkg_regex(claim.target)
     orphan_file = ""
+    project_ver_file = ""
+    docker_arg_file = ""
     for f in dep_files:
         if any(_same_line_dep_match(line, pkg_re, claim.target, claim.target2) for line in f.added):
             return Verdict(claim, "backed", f"`{claim.target}` `{claim.target2}` in added line of `{f.path}`")
@@ -993,6 +1177,10 @@ def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
             matched, orphan = _match_toml_lock(f.added, claim.target, claim.target2)
         elif _JSON_LOCK_PATH.search(f.path):
             matched, orphan = _match_json_lock(f.added, claim.target, claim.target2)
+        elif _POM_XML_PATH.search(f.path):
+            matched, orphan = _match_pom_xml(f.added, claim.target, claim.target2)
+        elif _PRECOMMIT_PATH.search(f.path):
+            matched, orphan = _match_precommit(f.added, claim.target, claim.target2)
         else:
             matched, orphan = False, False
         if matched:
@@ -1001,13 +1189,39 @@ def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
             )
         if orphan and not orphan_file:
             orphan_file = f.path
+        if not project_ver_file and _is_project_version_bump(f.path, f.added, claim.target, claim.target2):
+            project_ver_file = f.path
+        if (
+            not docker_arg_file
+            and _DOCKERFILE_PATH.search(f.path)
+            and _match_docker_version_arg(f.added, claim.target, claim.target2)
+        ):
+            docker_arg_file = f.path
     if ev.truncated:
         return Verdict(claim, "unknown", "some patches are missing")
+    if project_ver_file:
+        return Verdict(
+            claim,
+            "unknown",
+            f"added `version` `{claim.target2}` in `{project_ver_file}` may be the project version",
+        )
+    if docker_arg_file:
+        return Verdict(
+            claim,
+            "unknown",
+            f"added version variable in `{docker_arg_file}` matches `{claim.target}` `{claim.target2}`",
+        )
     if orphan_file:
         return Verdict(
             claim,
             "unknown",
             f"added target version `{claim.target2}` in `{orphan_file}` has no package name in the diff",
+        )
+    if py_ver_file := _is_py_version_bump(ev.files, claim.target2):
+        return Verdict(
+            claim,
+            "unknown",
+            f"added version `{claim.target2}` in `{py_ver_file}` may be the project version",
         )
     return Verdict(claim, "unbacked", f"no added line in a dependency file sets `{claim.target}` to `{claim.target2}`")
 
@@ -1132,6 +1346,17 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "unknown", "no broken caller found")
     if claim.kind == "dependency":
         return _verify_dependency(claim, ev)
+    if claim.kind == "no_deps":
+        reqs = [f for f in files if is_requirements(f.path)]
+        if any(f.overwritten for f in reqs):
+            return Verdict(claim, "unknown", "a requirements file was rewritten and its old content is not known")
+        # A new version or a move to another file is not a new package.
+        old = ev.known_dependencies.union(*(_names_from_requirements(f.removed) for f in reqs))
+        for f in reqs:
+            along = _brought_along(f.added if f.text is None else f.text.splitlines())
+            if new := sorted(_names_from_requirements(f.added) - old - along):
+                return Verdict(claim, "contradicted", f"`{f.path}` adds {', '.join(f'`{n}`' for n in new[:3])}")
+        return Verdict(claim, "unknown", "no new package in a requirements file; other manifests are not compared")
     return Verdict(claim, "unknown", "")
 
 
@@ -1143,6 +1368,7 @@ _LABEL = {
     "tests_pass": "tests pass",
     "compat": "nothing breaks",
     "dependency": "a dependency version was changed",
+    "no_deps": "no dependency was added",
 }
 
 

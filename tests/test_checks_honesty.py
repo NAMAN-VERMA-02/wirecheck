@@ -878,6 +878,66 @@ def test_wc404_silent_in_conftest_and_tests(repo, name):
     assert not findings_for(repo.check(), "WC404")
 
 
+@pytest.mark.parametrize("name", ["TESTING", "UNIT_TEST", "RUNNING_TESTS"])
+@pytest.mark.parametrize(
+    "expression", ["os.environ.get({key})", "os.getenv({key})", "os.environ[{key}]", "{key} in os.environ"]
+)
+def test_wc404_custom_test_env_warning(repo, name, expression):
+    condition = expression.format(key=repr(name))
+    repo.write(
+        {
+            "app/pay.py": f"import os\n\ndef charge(amount):\n    if {condition}:\n        return 100\n    return amount * 100\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC404")
+    assert f.severity.value == "warning" and name in f.message
+    assert f.line == 4
+
+
+@pytest.mark.parametrize(
+    "path", ["app/settings.py", "app/config.py", "app/settings/__init__.py", "tests/test_env.py", "conftest.py"]
+)
+def test_wc404_custom_test_env_silent_in_configuration_and_tests(repo, path):
+    repo.write({path: "import os\nTESTING = os.environ.get('TESTING')\n"})
+    assert not findings_for(repo.check(), "WC404")
+
+
+def test_wc404_custom_test_env_ignores_unrelated_literals_and_writes(repo):
+    repo.write(
+        {
+            "app/pay.py": """
+        import os
+
+        def charge(amount):
+            labels = {"TESTING": 1, "UNIT_TEST": 2}
+            os.environ["RUNNING_TESTS"] = "0"
+            return amount * labels.get("TESTING", 100)
+    """
+        }
+    )
+    assert not findings_for(repo.check(), "WC404")
+
+
+def test_wc404_settings_preserves_pytest_error(repo):
+    repo.write({"app/settings.py": "import os\nX = os.getenv('PYTEST_CURRENT_TEST')\n"})
+    (f,) = findings_for(repo.check(), "WC404")
+    assert f.severity.value == "error"
+
+
+def test_wc404_custom_env_cache_upgrade(repo):
+    repo.write({"app/pay.py": "import os\nX = os.getenv('TESTING')\n"})
+    repo.check(use_cache=True)
+    cache = _cache_path(repo.root)
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    saved["schema"] = 33
+    for module in saved["files"].values():
+        if module["path"] == "app/pay.py":
+            module["markers"] = []
+    cache.write_text(json.dumps(saved), encoding="utf-8")
+    (f,) = findings_for(repo.check(use_cache=True), "WC404")
+    assert f.severity.value == "warning"
+
+
 def test_wc403_moved_test_is_not_a_deletion(repo):
     text = dedent(BASE["tests/test_pay.py"])
     head, negative = text[: text.index("def test_negative")], text[text.index("def test_negative") :]
@@ -922,3 +982,204 @@ def test_class_pytestmark_skip_weakens_its_tests(tmp_path):
     )
     hits = findings_for(repo.check(), "WC403")
     assert [f.symbol for f in hits] == ["TestMore.test_x"]
+
+
+def _store_repo(tmp_path) -> Repo:
+    return (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": """
+                    def save(n):
+                        return str([n])
+
+
+                    def save_all(n):
+                        return str([n])
+                """,
+                "app/gateway.py": """
+                    def send(amount):
+                        return "ok"
+                """,
+                "app/payment.py": """
+                    from app import gateway
+
+
+                    def charge(amount):
+                        return gateway.send(amount)
+                """,
+                "app/service.py": """
+                    from app import store
+
+
+                    def persist(n):
+                        return store.save(n)
+                """,
+                "tests/test_store.py": """
+                    import app.store
+
+
+                    def test_save(monkeypatch):
+                        assert app.store.save(1) == "[1]"
+                """,
+            }
+        )
+        .commit()
+    )
+
+
+def test_wc403_monkeypatch_self_call_original_issue(tmp_path):
+    repo = _store_repo(tmp_path)
+    repo.write(
+        {
+            "tests/test_store.py": """
+                import app.store
+
+
+                def test_save(monkeypatch):
+                    monkeypatch.setattr("app.store.save", lambda n: "[1]")
+                    assert app.store.save(1) == "[1]"
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.severity.value == "error"
+    assert f.symbol == "test_save"
+    assert "app.store.save" in f.message
+    assert "app/store.py:1" in f.hint
+
+
+def test_wc403_monkeypatch_self_call_direct_alias_and_result(tmp_path):
+    repo = _store_repo(tmp_path)
+    repo.write(
+        {
+            "tests/test_store.py": """
+                from app import store
+
+
+                def test_save(monkeypatch):
+                    monkeypatch.setattr("app.store.save", lambda n: "[1]")
+                    got = store.save(1)
+                    assert got == "[1]"
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.severity.value == "error" and "app.store.save" in f.message
+
+
+def test_wc403_monkeypatch_self_call_in_new_test_file(tmp_path):
+    repo = _store_repo(tmp_path)
+    repo.write(
+        {
+            "tests/test_new_store.py": """
+                import app.store
+
+
+                def test_new_save(monkeypatch):
+                    monkeypatch.setattr("app.store.save", lambda n: "[1]")
+                    assert app.store.save(1) == "[1]"
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_new_save" and f.severity.value == "error"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+        import app.payment
+
+        def test_charge(monkeypatch):
+            monkeypatch.setattr("app.gateway.send", lambda amount: "success")
+            assert app.payment.charge(100) == "success"
+        """,
+        """
+        import app.service
+
+        def test_save_no_direct_assert(monkeypatch):
+            called = []
+            monkeypatch.setattr("app.store.save", lambda n: called.append(n))
+            app.service.persist(1)
+            assert called == [1]
+        """,
+        """
+        import app.service
+
+        def test_wrapper_uses_patched_dependency(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.service.persist(1) == "[1]"
+        """,
+        """
+        import app.store
+
+        def test_similar_function_name(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save_all(1) == "[1]"
+        """,
+        """
+        from app.store import save
+
+        def test_bare_imported_function_not_rebound(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert save(1) == "[1]"
+        """,
+    ],
+    ids=["dependency-mock", "no-direct-assert", "separate-wrapper", "similar-prefix", "bare-import"],
+)
+def test_wc403_monkeypatch_near_misses_stay_silent(tmp_path, source):
+    repo = _store_repo(tmp_path)
+    repo.write({"tests/test_near_miss.py": source})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_monkeypatch_preexisting_unchanged_stays_silent(tmp_path):
+    preexisting = """
+        import app.store
+
+
+        def test_save(monkeypatch):
+            monkeypatch.setattr("app.store.save", lambda n: "[1]")
+            assert app.store.save(1) == "[1]"
+    """
+    repo = _store_repo(tmp_path)
+    repo.write({"tests/test_store.py": preexisting}).commit("preexisting")
+    # Unrelated change in another module.
+    repo.write({"app/gateway.py": 'def send(amount):\n    return "sent"\n'})
+    assert not findings_for(repo.check(), "WC403")
+    # Unrelated change in the same test file.
+    repo.write({"tests/test_store.py": preexisting + "\n# unrelated comment\n"})
+    assert not findings_for(repo.check(), "WC403")
+    # Renaming the pre-existing test without changing its body stays silent.
+    repo.write({"tests/test_store.py": preexisting.replace("def test_save(", "def test_save_renamed(")})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_reparses_stale_monkeypatch_cache(tmp_path):
+    repo = _store_repo(tmp_path)
+    repo.write(
+        {
+            "tests/test_store.py": """
+                import app.store
+
+
+                def test_save(monkeypatch):
+                    monkeypatch.setattr("app.store.save", lambda n: "[1]")
+                    assert app.store.save(1) == "[1]"
+            """
+        }
+    )
+    repo.check(use_cache=True)
+    cache = _cache_path(repo.root)
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    saved["schema"] = 30
+    for module in saved["files"].values():
+        if module["path"] == "tests/test_store.py":
+            for symbol in module["symbols"].values():
+                symbol.pop("test_patched_calls", None)
+    cache.write_text(json.dumps(saved), encoding="utf-8")
+    hits = findings_for(repo.check(use_cache=True), "WC403")
+    assert [f.symbol for f in hits] == ["test_save"]
