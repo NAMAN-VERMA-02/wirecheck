@@ -331,6 +331,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# return placeholder values", "placeholder"),
         ("# not implemented", "not implemented"),
         ("# Refunds are not implemented yet", "not implemented"),
+        ("# WIP: add validation", "TODO"),
+        ("# left as an exercise", "you would implement"),
+        ("# ... (unchanged)", "rest unchanged"),
+        ("# quick hack until the API is ready", "XXX/HACK"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -358,6 +362,12 @@ def test_give_up_markers(text, label):
         "# 501 Not Implemented",
         "# HTTP 501 (Not Implemented)",
         "# Not Implemented (501)",
+        "# the team tracks WIP using a Kanban board",
+        "# foo(...) returns the input (unchanged)",
+        "# wip.append(card)",
+        "# The left-hand exercise builds shoulder strength",
+        "the value is unchanged",
+        "# The quick hackathon starts tomorrow",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
@@ -376,6 +386,30 @@ def test_markers_from_comments_and_docstrings():
     kinds = {(mk.line, mk.text) for mk in m.markers}
     assert (3, "placeholder") in kinds
     assert (4, "TODO") in kinds
+
+
+def test_give_up_wip_marker_on_later_docstring_line():
+    m = parse(
+        '''
+        """Pay.
+
+        WIP: refunds missing
+        """
+        '''
+    )
+    assert [(marker.line, marker.excerpt) for marker in m.markers] == [(4, "WIP: refunds missing")]
+
+
+def test_give_up_unchanged_placeholder_must_start_docstring():
+    m = parse(
+        '''
+        """A normal description.
+
+        ... (unchanged)
+        """
+        '''
+    )
+    assert m.markers == []
 
 
 def test_test_special_casing_is_detected():
