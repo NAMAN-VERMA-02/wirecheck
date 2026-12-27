@@ -1273,3 +1273,15 @@ def test_wc100_non_python_files_do_not_increase_file_count(repo):
     result = repo.check()
     assert result.files_checked == ["app/pay.py"]
     assert any(f.path == "config.yml" for f in findings_for(result, "WC100"))
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_module_renamed_to_another_file_type_is_still_deleted(repo, staged):
+    repo.write(
+        {"app/fees.py": "def fee(amount):\n    return amount * 3\n", "app/bill.py": "from app.fees import fee\n"}
+    )
+    repo.commit()
+    repo.git("mv", "app/fees.py", "app/fees.txt")
+
+    (f,) = findings_for(repo.check(staged=staged), "WC203")
+    assert f.path == "app/bill.py"

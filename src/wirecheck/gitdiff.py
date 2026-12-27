@@ -516,6 +516,12 @@ def collect_at_root(
             old_is_file = new_is_file = e.new is not None
         old = e.old if old_is_file and keep(e.old) else None
         new = e.new if new_is_file and keep(e.new) else None
+        if old is not None and new is not None and old.endswith(".py") != new.endswith(".py"):
+            # `a.py` renamed to `a.txt`: the module is gone, and the new file is not a version of it.
+            if old.endswith(".py"):
+                cs.deleted_files.add(old)
+                cs.base_sources[old] = None  # filled below
+            old = None
         if new is None:
             if old is not None and (e.new != old or not new_is_file):
                 cs.deleted_files.add(old)
