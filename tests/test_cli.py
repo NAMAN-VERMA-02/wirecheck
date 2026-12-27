@@ -562,3 +562,11 @@ def test_check_with_fail_on_never_in_config_reports_and_exits_zero(project, fake
     fake_engine.findings = [ERR]
     assert cli.main(["check", "--root", str(project)]) == 0
     assert "WC201" in capsys.readouterr().out
+
+
+def test_check_paths_resolve_from_the_current_folder(project, fake_engine, monkeypatch):
+    monkeypatch.chdir(project / "app")
+    cli.main(["check", "a.py"])
+    assert fake_engine.calls[-1]["paths"] == ["app/a.py"]
+    cli.main(["check", "app/a.py"])
+    assert fake_engine.calls[-1]["paths"] == ["app/a.py"]

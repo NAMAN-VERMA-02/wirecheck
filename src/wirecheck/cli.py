@@ -133,6 +133,20 @@ def _read_report(arg: str | None) -> str | None:
         raise UsageError(f"--report: cannot read {arg}: {exc}") from exc
 
 
+def _paths(root: Path, paths: list[str], root_arg: str | None) -> list[str]:
+    """Paths are repo-relative; without --root a path that exists under the current folder wins."""
+    out = []
+    for p in paths:
+        q = Path(p)
+        if not root_arg and (Path.cwd() / q).exists():
+            try:
+                q = (Path.cwd() / q).resolve().relative_to(root.resolve())
+            except ValueError:
+                pass
+        out.append(q.as_posix())
+    return out
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     from . import engine, report
 
@@ -162,7 +176,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             root,
             args.base,
             staged=args.staged,
-            paths=[Path(p).as_posix() for p in args.paths] or None,
+            paths=_paths(root, args.paths, args.root) or None,
             files=args.files or None,
             rules=selected,
             config=cfg,
@@ -472,7 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(func=cmd_demo, color=None)
 
     c = sub.add_parser("check", help="check a change against the project's contracts")
-    c.add_argument("paths", nargs="*", help="only check these repo-relative paths")
+    c.add_argument("paths", nargs="*", help="only check these paths (relative to the current folder, else the repo root)")
     c.add_argument("--base", help="git revision to compare against (default: HEAD; merge base is used)")
     c.add_argument(
         "--settings-from-base",
