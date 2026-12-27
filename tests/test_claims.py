@@ -1008,6 +1008,49 @@ def test_mocha_output(tmp_path):
     assert _test_result(tmp_path, "npx mocha", "    \u2714 counts 1 passing and 2 failing\n" + ok) == "backed"
 
 
+def test_bun_test_output(tmp_path):
+    assert _test_result(tmp_path, "bun test", " 5 pass\n 0 fail\nRan 5 tests across 1 file. [14.00ms]\n") == "backed"
+    assert (
+        _test_result(tmp_path, "bun test", " 4 pass\n 1 fail\nRan 5 tests across 1 file. [14.00ms]\n") == "contradicted"
+    )
+    assert _test_result(tmp_path, "bun test", " 0 pass\n 0 fail\n") == "unknown"
+    # Near-miss: a passing test name containing "2 fail" must not look like a failure.
+    assert _test_result(tmp_path, "bun test", "(pass) handles 2 fail cases [1.00ms]\n 1 pass\n 0 fail\n") == "backed"
+
+
+def test_rspec_output(tmp_path):
+    assert _test_result(tmp_path, "rspec", "5 examples, 0 failures\n") == "backed"
+    assert _test_result(tmp_path, "bundle exec rspec", "1 example, 0 failures, 1 pending\n") == "backed"
+    assert _test_result(tmp_path, "rspec", "5 examples, 1 failure\n") == "contradicted"
+    assert (
+        _test_result(tmp_path, "rspec", "5 examples, 0 failures, 1 error occurred outside of examples\n")
+        == "contradicted"
+    )
+    assert _test_result(tmp_path, "rspec", "0 examples, 0 failures\n") == "unknown"
+
+
+def test_ctest_output(tmp_path):
+    assert _test_result(tmp_path, "ctest", "100% tests passed, 0 tests failed out of 5\n") == "backed"
+    assert (
+        _test_result(tmp_path, "ctest --output-on-failure", "80% tests passed, 1 tests failed out of 5\n")
+        == "contradicted"
+    )
+    assert _test_result(tmp_path, "ctest", "100% tests passed, 0 tests failed out of 0\n") == "unknown"
+
+
+def test_swift_test_output(tmp_path):
+    ok = "Executed 5 tests, with 0 failures (0 unexpected) in 0.012 (0.015) seconds\n"
+    one_ok = "Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.002) seconds\n"
+    skipped_ok = "Executed 5 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.012 (0.015) seconds\n"
+    fail = "Executed 5 tests, with 1 failure (0 unexpected) in 0.012 (0.015) seconds\n"
+    zero = "Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds\n"
+    assert _test_result(tmp_path, "swift test", ok) == "backed"
+    assert _test_result(tmp_path, "swift test", one_ok) == "backed"
+    assert _test_result(tmp_path, "swift test", skipped_ok) == "backed"
+    assert _test_result(tmp_path, "swift test", fail) == "contradicted"
+    assert _test_result(tmp_path, "swift test", zero) == "unknown"
+
+
 def test_js_totals_decide_over_an_error_in_the_output(tmp_path):
     noise = "ERROR could not reach the cache, going on\n"
     vitest = " Test Files  9 passed (9)\n      Tests  137 passed (137)"
