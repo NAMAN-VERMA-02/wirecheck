@@ -121,6 +121,7 @@ class ClassInfo:
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
+    read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
 
     def own_members(self) -> set[str]:
         return set(self.methods) | self.class_attrs | self.instance_attrs
@@ -259,6 +260,7 @@ class Module:
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
+    member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
 

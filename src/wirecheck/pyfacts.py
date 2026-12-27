@@ -815,6 +815,10 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 kind = "property"
             info.methods[stmt.name] = param_spec(stmt.args)
             info.method_kinds[stmt.name] = kind
+            if decos == {"property"}:
+                info.read_only.add(stmt.name)
+            elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
+                info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
@@ -854,6 +858,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
@@ -1133,6 +1139,15 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
 
     A test that asserts a call fails with TypeError makes a bad call on purpose.
     """
+    return _expects_raise(node, _CALL_ERRORS)
+
+
+def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(AttributeError):` and friends: a test makes a bad assignment on purpose."""
+    return _expects_raise(node, {"AttributeError", "Exception", "BaseException"})
+
+
+def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     for item in node.items:
         call = item.context_expr
         if not isinstance(call, ast.Call) or not call.args:
@@ -1142,7 +1157,7 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
             continue
         first = call.args[0]
         elts = first.elts if isinstance(first, ast.Tuple) else [first]
-        if any(dotted(e).rsplit(".", 1)[-1] in _CALL_ERRORS for e in elts):
+        if any(dotted(e).rsplit(".", 1)[-1] in errors for e in elts):
             return True
     return False
 

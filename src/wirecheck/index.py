@@ -966,12 +966,14 @@ def _module_from_dict(d: dict) -> Module:
                 "methods": {mk: _spec(mv) for mk, mv in v["methods"].items()},
                 "class_attrs": set(v["class_attrs"]),
                 "instance_attrs": set(v["instance_attrs"]),
+                "read_only": set(v["read_only"]),
             }
         )
         for k, v in d["classes"].items()
     }
     d["name_calls"] = _Deferred(d["name_calls"], _name_call)
     d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
+    d["member_stores"] = _Deferred(d["member_stores"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     for key in _SET_FIELDS:
         d[key] = set(d[key])

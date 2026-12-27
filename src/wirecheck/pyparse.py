@@ -256,6 +256,7 @@ class _Collector(ast.NodeVisitor):
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
+        self.store_error_depth = 0  # inside `with pytest.raises(AttributeError)` and friends
         self.own_name = ""  # the module-level function whose body is being read
         self.module_scope = self.scope = _Scope("module")
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
@@ -376,6 +377,7 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        outer_store_error_depth, self.store_error_depth = self.store_error_depth, 0
         outer_name_error_depth, self.name_error_depth = self.name_error_depth, 0
         if self._at_top:
             self.own_name = node.name
@@ -387,6 +389,7 @@ class _Collector(ast.NodeVisitor):
             self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
+        self.store_error_depth = outer_store_error_depth
         self.name_error_depth = outer_name_error_depth
         self.guards.pop()
         self.envs.pop()
@@ -535,6 +538,8 @@ class _Collector(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._mark_read(node.value, "result", node)
         self._record_assign_targets([node.target], node.lineno, getattr(node, "end_lineno", node.lineno))
+        if node.value is None:
+            self._handled.add(id(node.target))  # `obj.x: int` assigns nothing
         self.visit(node.target)
         self._visit_annotation(node.annotation)
         if node.value is not None:
@@ -657,18 +662,21 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        expects_store = pyfacts.expects_attribute_error(node)
         may_fail = pyfacts.expects_import_error(node)
         probes_name = pyfacts.expects_name_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.store_error_depth += expects_store
         self.name_error_depth += probes_name
         self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.store_error_depth -= expects_store
         self.name_error_depth -= probes_name
         self.try_depth -= may_fail
 
@@ -742,6 +750,10 @@ class _Collector(ast.NodeVisitor):
                 self.mod.member_accesses.append(
                     MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
                 )
+        elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
+            typ = self._receiver_type(node.value)
+            if typ and not self._guarded(node.value, node.attr):
+                self.mod.member_stores.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
             isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
