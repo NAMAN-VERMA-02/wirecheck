@@ -534,6 +534,20 @@ def test_dependency_everyday_manifest_formats():
     assert bad("Upgraded spring-core to 6.1.5", pom_other) == ["WC601"]
 
 
+@pytest.mark.parametrize(
+    "path,line,status",
+    [
+        ("docker-compose.yml", "    image: postgres:16.2", "unknown"),
+        ("gradle/libs.versions.toml", 'postgres = "16.2"', "unknown"),
+        ("docker-compose.yml", "    image: postgres:15.1", "unbacked"),
+        ("CHANGELOG.md", "- Upgraded Postgres to 16.2", "unbacked"),
+    ],
+)
+def test_dependency_version_in_a_file_that_is_no_manifest_is_unknown(path, line, status):
+    (claim,) = C.extract_claims("Upgraded Postgres to 16.2")
+    assert C.verify(claim, C.Evidence(files=[C.FileDiff(path, added=[line])])).status == status
+
+
 def test_dependency_project_version_bump_and_unrelated_versions():
     proj_only = ev(C.FileDiff("pyproject.toml", added=["[project]", 'version = "0.6.0"']))
     proj_named = ev(C.FileDiff("pyproject.toml", added=["[project]", 'name = "wirecheck"', 'version = "0.6.0"']))

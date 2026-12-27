@@ -1155,6 +1155,18 @@ def _match_docker_version_arg(lines: list[str], target_pkg: str, target_ver: str
 
 
 def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
+    verdict = _dependency_verdict(claim, ev)
+    if verdict.status == "unbacked":
+        # A version can live in files that are not read as manifests: a compose file, a Gradle catalog, a workflow.
+        for f in ev.files:
+            if f.path.endswith(".py") or _DEP_PATH.search(f.path) or _DOC_PATH.search(f.path):
+                continue
+            if any(_has_target_version(line, claim.target2) for line in f.added):
+                return Verdict(claim, "unknown", f"`{f.path}` adds `{claim.target2}`, but it is not read as a manifest")
+    return verdict
+
+
+def _dependency_verdict(claim: Claim, ev: Evidence) -> Verdict:
     dep_files = [f for f in ev.files if _DEP_PATH.search(f.path)]
     if not dep_files:
         if py_ver_file := _is_py_version_bump(ev.files, claim.target2):
