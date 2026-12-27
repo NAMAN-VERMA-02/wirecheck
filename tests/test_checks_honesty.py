@@ -383,6 +383,97 @@ def test_wc402_duplicate_and_really_new_todo_are_reported(repo):
     assert "add retries" in f.message
 
 
+@pytest.mark.parametrize(
+    "snippet, expected",
+    [
+        ("breakpoint()", "breakpoint()"),
+        ("import pdb; pdb.set_trace()", "pdb.set_trace()"),
+        ("import ipdb; ipdb.set_trace()", "ipdb.set_trace()"),
+        ("import pudb; pudb.set_trace()", "pudb.set_trace()"),
+        ("import pdb as p; p.set_trace()", "pdb.set_trace()"),
+        ("from pdb import set_trace; set_trace()", "pdb.set_trace()"),
+    ],
+)
+def test_wc402_debugger_calls_reported(repo, snippet, expected):
+    repo.write(_pay(f"def refund(order):\n    {snippet}\n    return order\n"))
+    (f,) = findings_for(repo.check(), "WC402")
+    assert f.severity.value == "warning" and expected in f.message
+
+
+def test_wc402_debugger_calls_silent_in_tests_and_old_lines(repo):
+    repo.write(_pay("def refund(order):\n    breakpoint()\n    return order\n")).commit("old")
+    repo.write(
+        {
+            "app/pay.py": dedent(BASE["app/pay.py"])
+            + "\n\ndef refund(order):\n    if order:\n        breakpoint()\n    return order\n",
+            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + "\n\ndef test_dbg():\n    breakpoint()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_calls_under_debug_guard_stay_silent(repo):
+    repo.write(
+        _pay(
+            """
+            DEBUG = False
+
+
+            def refund(order, settings):
+                if DEBUG:
+                    breakpoint()
+                if settings.DEBUG:
+                    import pdb; pdb.set_trace()
+                if not DEBUG:
+                    return order
+                return order
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_call_under_not_debug_is_reported(repo):
+    repo.write(
+        _pay(
+            """
+            DEBUG = False
+
+
+            def refund(order):
+                if not DEBUG:
+                    breakpoint()
+                return order
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC402")
+    assert "breakpoint()" in f.message
+
+
+def test_wc402_debugger_calls_silent_in_debugger_project(tmp_path):
+    r = Repo(tmp_path / "pdb").write(BASE).commit()
+    r.write({"app/pay.py": dedent(BASE["app/pay.py"]) + "\n\ndef refund(order):\n    breakpoint()\n    return order\n"})
+    assert not findings_for(r.check(), "WC402")
+
+
+def test_wc402_shadowed_breakpoint_and_custom_set_trace_stay_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def breakpoint():
+                return True
+
+
+            def refund(tracer):
+                breakpoint()
+                tracer.set_trace()
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 # WC403 ------------------------------------------------------------------------------
 @pytest.mark.parametrize("exc", ["unittest.SkipTest('later')", "SkipTest('later')", "unittest.SkipTest", "SkipTest"])
 def test_wc403_raised_skip_added(repo, exc):

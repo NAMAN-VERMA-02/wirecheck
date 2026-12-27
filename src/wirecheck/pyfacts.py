@@ -1410,3 +1410,17 @@ def is_test_special_case(node: ast.AST) -> bool:
         ) and consts & {"pytest"}:
             return True  # `sys.argv[1] == "test"` is usually a CLI subcommand, so only pytest counts
     return False
+
+
+DEBUGGER_MODULES = frozenset({"pdb", "ipdb", "pudb"})
+
+
+def is_debug_guard(test: ast.expr) -> bool:
+    """True for `if DEBUG:`, `if settings.DEBUG:`, or `if DEBUG and ...:`."""
+    if isinstance(test, ast.Name):
+        return test.id.lower() in ("debug", "is_debug")
+    if isinstance(test, ast.Attribute):
+        return test.attr.lower() in ("debug", "is_debug")
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(is_debug_guard(v) for v in test.values)
+    return False

@@ -150,6 +150,17 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC401", Severity.ERROR if severe else Severity.WARNING, m, sym.line, msg, hint, sym.qualname)
 
 
+_DEBUGGER_PROJECT_NAMES = {"pdb", "ipdb", "pudb", "debugpy", "pydevd", "bdb", "rpdb", "wdb", "web_pdb", "debugger"}
+
+
+def _is_debugger_project(ctx: CheckContext) -> bool:
+    """True if the repository itself is a Python debugger."""
+    names = {ctx.config.root.name.lower().replace("-", "_")}
+    for mod_name in ctx.index.modules:
+        names.add(mod_name.split(".", 1)[0].lower())
+    return bool(names & _DEBUGGER_PROJECT_NAMES)
+
+
 def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     """One (line, normalised text) pair per line carrying a give-up marker."""
     seen: set[int] = set()
@@ -162,8 +173,20 @@ def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     return out
 
 
+def _debugger_lines(m: Module) -> list[tuple[int, str]]:
+    """One (line, label) pair per line calling a debugger hook."""
+    seen: set[int] = set()
+    out: list[tuple[int, str]] = []
+    for mk in m.markers:
+        if mk.kind != "debugger" or mk.line in seen:
+            continue
+        seen.add(mk.line)
+        out.append((mk.line, mk.text))
+    return out
+
+
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC402: new comments or docstrings that admit the work is unfinished or faked."""
+    """WC402: new comments/docstrings that admit unfinished work, or leftover debugger calls."""
     changed = [m for m in ctx.changed_modules() if not m.is_test]
     before = Counter(
         text
@@ -173,6 +196,15 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     )
     kept = Counter(text for m in changed for line, text in _give_up_lines(m) if not ctx.is_new_line(m, line))
     moved = before - kept
+    is_debugger = _is_debugger_project(ctx)
+    dbg_before = Counter(
+        label
+        for base in ctx.base_modules.values()
+        if base is not None and not base.is_test
+        for _, label in _debugger_lines(base)
+    )
+    dbg_kept = Counter(label for m in changed for line, label in _debugger_lines(m) if not ctx.is_new_line(m, line))
+    dbg_moved = dbg_before - dbg_kept
     for m in changed:
         stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
         for line, text in _give_up_lines(m):
@@ -196,6 +228,22 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
                 f"new code says it is unfinished: {quoted}",
                 f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
+            )
+        if is_debugger:
+            continue
+        for line, label in _debugger_lines(m):
+            if not ctx.is_new_line(m, line):
+                continue
+            if dbg_moved[label] > 0:
+                dbg_moved[label] -= 1
+                continue
+            yield finding(
+                "WC402",
+                Severity.WARNING,
+                m,
+                line,
+                f"debugger call `{label}` left in the code",
+                "Remove it before finishing, or guard it behind `if DEBUG:`.",
             )
 
 
