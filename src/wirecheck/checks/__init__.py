@@ -174,6 +174,8 @@ def build_base_modules(index: ProjectIndex, changes: ChangeSet) -> dict[str, Mod
     from ..index import module_name_or_script
 
     for path in set(changes.changed_files) | set(changes.deleted_files):
+        if not path.endswith(".py"):
+            continue
         src = changes.base_sources.get(path)
         if src is None:
             out[path] = None

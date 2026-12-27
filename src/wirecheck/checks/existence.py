@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import builtins
 import os
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
+from ..gitdiff import ChangeSet, decode_text
 from ..model import Finding, HiddenUse, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
@@ -95,6 +97,60 @@ def _missing_module_hint(ctx: CheckContext, module: str, name: str | None) -> st
         listed = ", ".join(f"`{c}`" for c in sorted(siblings)[:8])
         hint = f"Modules in {where}: {listed}." if listed else "Run `wirecheck map` to see the modules."
     return hint
+
+
+def merge_conflicts(changes: ChangeSet) -> Iterator[Finding]:
+    """Detect complete merge conflict sequences in added text lines."""
+    for path in changes.changed_files:
+        if path.endswith(".py"):
+            continue
+
+        if changes.staged:
+            source = changes.current_sources.get(path)
+            if source is None:
+                continue
+        else:
+            file = changes.root / path
+            try:
+                if file.is_symlink():
+                    continue
+                raw = file.read_bytes()
+            except OSError:
+                continue
+
+            if b"\0" in raw[:8000]:
+                continue
+
+            source = decode_text(raw)
+
+        start = None
+        separator = False
+        added = changes.added_lines.get(path, set())
+
+        for number, line in enumerate(source.splitlines(), 1):
+            if number not in added:
+                continue
+
+            if re.fullmatch(r"<{7}(?:\s+.*)?", line):
+                start = number
+                separator = False
+
+            elif start is not None and line.rstrip() == "=======":
+                separator = True
+
+            elif re.fullmatch(r">{7}(?:\s+.*)?", line):
+                if start is not None and separator:
+                    yield finding(
+                        "WC100",
+                        Severity.ERROR,
+                        path,
+                        start,
+                        "Unresolved merge conflict markers",
+                        "Resolve the merge conflict and remove the markers.",
+                    )
+
+                start = None
+                separator = False
 
 
 def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:

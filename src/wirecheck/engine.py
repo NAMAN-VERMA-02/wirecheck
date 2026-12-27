@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import claims, gitdiff
 from .checks import CheckContext, build_base_modules, run_checks
+from .checks.existence import merge_conflicts
 from .config import Config, load_config
 from .conventions import Conventions, find_hubs, mine
 from .deps import DependencyOracle, declared_at
@@ -76,7 +77,7 @@ def _collect(
             listed = [p for p in listed if gitdiff._selected(p, wanted)]
         return gitdiff.changes_for_files(root, listed), False
     resolved = gitdiff.resolve_base(root, base) if base is not None else "HEAD"
-    changes = gitdiff.collect_at_root(root, resolved, staged=staged, paths=paths)
+    changes = gitdiff.collect_at_root(root, resolved, only_python=False, staged=staged, paths=paths)
     if paths is not None:
         missing = _missing_paths(root, paths, changes.touched)
         if missing:
@@ -267,9 +268,16 @@ def run_check(
         raise ValueError("--files cannot be combined with --staged, --base or path filters")
     cfg = config or load_config(root, staged=staged)
     changes, has_git = _collect(root, cfg, base, staged, paths, files)
+    conflict_findings = []
+    if cfg.rule_enabled("WC100") and (rules is None or "WC100" in rules):
+        conflict_findings = list(merge_conflicts(changes))
+        for f in conflict_findings:
+            f.severity = cfg.severity.get(f.rule, f.severity)
+
+    has_python_changes = any(path.endswith(".py") for path in set(changes.added_lines) | changes.deleted_files)
     # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
-    if not include_contracts and not changes.added_lines and not changes.deleted_files:
-        result = CheckResult(root, changes.base, [], [], 0.0)
+    if not include_contracts and not has_python_changes:
+        result = CheckResult(root, changes.base, conflict_findings, [], 0.0)
         if report is not None or transcript is not None:
             result.claim_verdicts = _check_claims(
                 root, cfg, changes, has_git, result.findings, report, transcript, rules, report_path
@@ -294,6 +302,8 @@ def run_check(
     )
     contracts.hubs = ctx.hubs
     findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    findings.extend(conflict_findings)
+    findings.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
     verdicts = None
     if report is not None or transcript is not None:
         verdicts = _check_claims(root, cfg, changes, has_git, findings, report, transcript, rules, report_path)

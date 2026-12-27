@@ -1183,3 +1183,65 @@ def test_wc403_reparses_stale_monkeypatch_cache(tmp_path):
     cache.write_text(json.dumps(saved), encoding="utf-8")
     hits = findings_for(repo.check(use_cache=True), "WC403")
     assert [f.symbol for f in hits] == ["test_save"]
+
+    # WC100: merge conflict markers in non-Python files
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["config.yaml", "README.md", "settings.json", "config.txt"],
+)
+def test_wc100_non_python_merge_conflict(repo, path):
+    repo.write({path: ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    (f,) = findings_for(repo.check(), "WC100")
+
+    assert f.path == path
+    assert f.line == 1
+    assert f.severity.value == "error"
+    assert "merge conflict" in f.message.lower()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Heading\n=======\n",
+        "<<<<<<< HEAD\n",
+        ">>>>>>> feature\n",
+        "<<<<<<< HEAD\n=======\n",
+        "=======\n>>>>>>> feature\n",
+        ">>>>>>> feature\n=======\n<<<<<<< HEAD\n",
+    ],
+)
+def test_wc100_ignores_incomplete_merge_conflicts(repo, content):
+    repo.write({"README.rst": content})
+
+    assert not findings_for(repo.check(), "WC100")
+
+
+def test_wc100_ignores_existing_merge_conflicts(repo):
+    content = "<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n"
+    repo.write({"config.yaml": content}).commit()
+    repo.write({"config.yaml": content + "\n# Updated\n"})
+
+    assert not findings_for(repo.check(), "WC100")
+
+
+def test_wc100_non_python_conflict_without_contracts(repo):
+    repo.write({"config.yaml": ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    (f,) = findings_for(repo.check(include_contracts=False), "WC100")
+    assert f.path == "config.yaml"
+    assert f.severity.value == "error"
+
+
+def test_wc100_staged_non_python_merge_conflict(repo):
+    repo.write({"config.yaml": ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    repo.git("add", "config.yaml")
+    repo.write({"config.yaml": "timeout: 60\n"})
+
+    (f,) = findings_for(repo.check(staged=True), "WC100")
+    assert f.path == "config.yaml"
+    assert f.line == 1
+    assert f.severity.value == "error"
