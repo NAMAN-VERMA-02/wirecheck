@@ -366,7 +366,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat | no_deps | dependency
+    kind: str  # tests | docs | file | symbol | tests_pass | compat | no_deps | dependency | cli_option
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -550,6 +550,12 @@ def _code_objects(clause: str) -> list[str]:
     return [m.group(1).strip() for m in _CODE.finditer(head)]
 
 
+def _cli_option(token: str) -> str | None:
+    """Extract a long CLI option, optionally followed by a value."""
+    match = re.fullmatch(r"(--[A-Za-z0-9][\w-]*)(?:[=\s]+.+)?", token.strip())
+    return match.group(1) if match else None
+
+
 def _symbol_name(token: str) -> str | None:
     tok = re.sub(r"\(.*\)$", "", token.strip()).strip()
     if not tok or " " in tok or tok.startswith(("-", ".", "@")) or "/" in tok or _PATH.fullmatch(tok):
@@ -720,6 +726,9 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(Claim("file", no, st, verb=verb, target=p))
         if verb in ("add", "remove"):
             for tok in _code_objects(rest):
+                if verb == "add" and (option := _cli_option(tok)):
+                    add(Claim("cli_option", no, st, verb=verb, target=option))
+                    continue
                 name = _symbol_name(tok)
                 if name:
                     add(Claim("symbol", no, st, verb=verb, target=name))
@@ -1324,6 +1333,14 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
         return Verdict(claim, "unbacked", f"`{claim.target}` is not part of the change")
+    if claim.kind == "cli_option":
+        pattern = re.compile(rf"(?<![\w-]){re.escape(claim.target)}(?![\w-])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
         paths = "\n".join(f.path for f in files)
@@ -1389,6 +1406,7 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
 
 
 _LABEL = {
+    "cli_option": "CLI option claim",
     "tests": "tests were added",
     "docs": "documentation was updated",
     "file": "a file was changed",
@@ -1418,6 +1436,8 @@ def _claim_subject(claim: Claim) -> str:
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
         return f"symbol:{claim.verb}:{claim.target}"
+    if claim.kind == "cli_option":
+        return f"cli_option:{claim.verb}:{claim.target}"
     if claim.kind == "dependency":
         pkg = claim.target if _is_go_module(claim.target) else normalise(claim.target)
         return f"dependency:{pkg}@{claim.target2}"

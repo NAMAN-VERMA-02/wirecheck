@@ -1403,3 +1403,75 @@ def test_a_wrapped_full_run_stays_full(command):
 
 def test_uvx_with_options_is_still_only_a_possible_test_run():
     assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
+
+
+# CLI option claims (issue #277)
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Added a `--verbose` flag", "--verbose"),
+        ("Added `--dry-run` option", "--dry-run"),
+        ("Added `--timeout=30`", "--timeout"),
+        ("Added `--timeout 30`", "--timeout"),
+        ("Added a `--verbose` flag with a value", "--verbose"),
+    ],
+)
+def test_cli_option_claim_extraction(message, target):
+    assert ("cli_option", "add", target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose")',
+        'program.option("--verbose")',
+        "tool --verbose",
+        "tool --verbose=true",
+    ],
+)
+def test_cli_option_claim_backed(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    verdicts, findings = C.check_report("Added a `--verbose` flag", evidence)
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose-log")',
+        'parser.add_argument("--verbose_extra")',
+        'parser.add_argument("--no-verbose")',
+        'parser.add_argument("--verbosity")',
+    ],
+)
+def test_cli_option_claim_requires_exact_match(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    assert bad("Added a `--verbose` flag", evidence) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Run it with `--verbose`",
+        "Use `--verbose` for debugging",
+        "Will add `--verbose`",
+        "Did not add `--verbose`",
+        "Added logging with `--verbose`",
+    ],
+)
+def test_cli_option_usage_is_not_a_claim(message):
+    assert not any(c.kind == "cli_option" for c in C.extract_claims(message))
+
+
+def test_cli_option_removed_line_is_not_evidence():
+    evidence = ev(C.FileDiff("cli.py", removed=['"--verbose"']))
+    assert bad("Added `--verbose`", evidence) == ["WC601"]
+
+
+def test_cli_option_truncated_evidence_is_unknown():
+    verdicts, findings = C.check_report(
+        "Added `--verbose`", ev(truncated=True)
+    )
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
