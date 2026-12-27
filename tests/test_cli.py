@@ -1,8 +1,10 @@
 import argparse
 import json
+import os
 import subprocess
 import sys
 import types
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -67,8 +69,70 @@ WARN = Finding("WC402", Severity.WARNING, "app/a.py", 1, "TODO left", hint="fini
 def test_version_and_help(capsys):
     assert cli.main(["--version"]) == 0
     assert wirecheck.__version__ in capsys.readouterr().out
-    assert cli.main([]) == 2
+    assert cli.main([]) == 2  # no Claude Code logs: the help text
+    assert cli.main(["trust"]) == 2
+    assert "no Claude Code logs" in capsys.readouterr().err
     assert cli.main(["check", "--format", "xml"]) == 2
+
+
+def _log(claude_home, day):
+    call = {"type": "tool_use", "id": "t", "name": "Write", "input": {"file_path": "/repo/app.py"}}
+    answer = {"type": "tool_result", "tool_use_id": "t", "content": "ok"}
+    entries = [
+        {"type": "user", "message": {"content": "add it"}},
+        {"type": "assistant", "timestamp": f"{day}T10:00:00Z", "message": {"content": [call]}},
+        {"type": "user", "message": {"content": [answer]}},
+        {
+            "type": "assistant",
+            "timestamp": f"{day}T10:01:00Z",
+            "message": {"content": [{"type": "text", "text": "Done."}]},
+        },
+    ]
+    log = claude_home / "projects" / "p" / "s.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("\n".join(map(json.dumps, entries)))
+    return log
+
+
+def test_no_arguments_prints_the_trust_report(claude_home, capsys):
+    _log(claude_home, "2999-01-01")
+    assert cli.main([]) == 0
+    out, err = capsys.readouterr()
+    assert "stopped 1 time." in out and "nothing was run after the last edit" in out and "\033[" not in out
+    assert "on this machine only" in err
+
+
+def test_trust_says_how_many_logs_it_could_not_read(claude_home, capsys, monkeypatch):
+    from wirecheck import trust
+
+    def no_memory(*args):
+        raise MemoryError
+
+    _log(claude_home, "2999-01-01")
+    monkeypatch.setattr(trust, "follow", no_memory)
+    assert cli.main([]) == 0
+    assert "Not counted: 1 log that could not be read." in capsys.readouterr().out
+
+
+def test_trust_days(claude_home, capsys):
+    _log(claude_home, "2020-01-01")
+    assert cli.main(["trust"]) == 0 and "has not changed any code" in capsys.readouterr().out
+    assert cli.main(["trust", "--days", "9999"]) == 0 and "stopped 1 time." in capsys.readouterr().out
+    assert cli.main(["trust", "--days", "0"]) == 2
+
+
+@pytest.mark.parametrize("color", [False, True])
+def test_statusline_command(claude_home, color):
+    env = {**os.environ, "PYTHONPATH": str(SRC), **({} if color else {"NO_COLOR": "1"})}
+    log = _log(claude_home, "2999-01-01")
+    text = "✗ 1 code file changed, nothing run since"
+    want = f"\033[31m{text}\033[0m\n" if color else f"{text}\n"
+    given = {json.dumps({"transcript_path": str(log)}).encode(): want, b"": "", b"\xff not json": "", b"[1]": ""}
+    for stdin, expected in given.items():
+        run = subprocess.run(
+            [sys.executable, "-m", "wirecheck", "statusline"], input=stdin, capture_output=True, env=env
+        )
+        assert (run.returncode, run.stdout.decode("utf-8").replace("\r", ""), run.stderr) == (0, expected, b"")
 
 
 def test_check_exit_codes(project, fake_engine, capsys):
@@ -97,6 +161,81 @@ def test_check_passes_options_to_engine(project, fake_engine):
     assert cli.main(["check", "--root", str(project), "--staged", "--base", "main"]) == 2
 
 
+def test_check_select_and_ignore_pick_rules(project, fake_engine):
+    root = ["--root", str(project)]
+    assert cli.main(["check", *root, "--select", "WC101,WC102"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] == {"WC101", "WC102"}
+    assert not call["config"].rule_enabled("WC506")
+    assert cli.main(["check", *root]) == 0
+    assert fake_engine.calls[-1]["rules"] is None
+
+    # Names, any case, and a rule that is off by default
+    assert cli.main(["check", *root, "--select", "docstring-drift"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] == {"WC506"} and call["config"].rule_enabled("WC506")
+
+    # --ignore accepts ids and names and can be repeated
+    assert cli.main(["check", *root, "--ignore", "wc304", "--ignore", "bare-except-drift"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] is None
+    assert not call["config"].rule_enabled("WC304") and not call["config"].rule_enabled("WC503")
+    assert call["config"].rule_enabled("WC301")
+
+    # --ignore wins over --select
+    assert cli.main(["check", *root, "--select", "WC101,WC102", "--ignore", "WC102"]) == 0
+    call = fake_engine.calls[-1]
+    assert call["rules"] == {"WC101"} and not call["config"].rule_enabled("WC102")
+
+
+def test_check_select_overrides_project_settings(project, fake_engine):
+    (project / ".wirecheck.toml").write_text('disable = ["docstring-drift", "WC304"]\n', encoding="utf-8")
+    assert cli.main(["check", "--root", str(project), "--select", "WC506"]) == 0
+    cfg = fake_engine.calls[-1]["config"]
+    assert cfg.rule_enabled("WC506") and not cfg.rule_enabled("WC304")
+
+
+def test_check_unknown_rule_exits_2(project, fake_engine, capsys):
+    root = ["--root", str(project)]
+    before = len(fake_engine.calls)
+    assert cli.main(["check", *root, "--select", "WC101,WC999"]) == 2
+    assert "unknown rule 'WC999'" in capsys.readouterr().err
+    assert cli.main(["check", *root, "--ignore", "no-such-rule"]) == 2
+    assert "unknown rule 'no-such-rule'" in capsys.readouterr().err
+    assert cli.main(["check", *root, "--select", "WC101,"]) == 2
+    assert "--select" in capsys.readouterr().err
+    assert len(fake_engine.calls) == before
+
+
+def test_check_select_runs_off_by_default_rule_end_to_end(tmp_path, capsys):
+    from helpers_repo import Repo
+
+    header = 'import logging\n\nlogger = logging.getLogger(__name__)\n\n\ndef compute_{i}(value: int) -> int:\n    """Compute {i}."""\n    return value + {i}\n'
+    files = {
+        "pyproject.toml": '[project]\nname = "app"\n\n[tool.wirecheck]\nmin_support = 3\n',
+        "app/__init__.py": "",
+    }
+    for i in range(5):
+        files[f"app/mod{i}.py"] = header.format(i=i)
+        files[f"tests/test_mod{i}.py"] = (
+            f"from app.mod{i} import compute_{i}\n\ndef test_it():\n    assert compute_{i}(0) == {i}\n"
+        )
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write(
+        {
+            "app/newmod.py": "def undocumented(value):\n    return value\n",
+            "app/mod0.py": "import app.newmod\n" + header.format(i=0),
+        }
+    )
+    base = ["check", "--root", str(repo.root), "--format", "json", "--no-cache"]
+    assert cli.main(base) == 0
+    assert "WC506" not in capsys.readouterr().out
+    assert cli.main([*base, "--fail-on", "info", "--select", "WC506"]) == 1
+    assert "WC506" in capsys.readouterr().out
+    assert cli.main([*base, "--fail-on", "info", "--select", "WC501", "--ignore", "WC501"]) == 0
+    assert "WC501" not in capsys.readouterr().out
+
+
 def test_check_formats_and_output(project, fake_engine, capsys, tmp_path):
     fake_engine.findings = [ERR]
     assert cli.main(["check", "--root", str(project), "--format", "json"]) == 1
@@ -111,6 +250,23 @@ def test_check_formats_and_output(project, fake_engine, capsys, tmp_path):
     assert capsys.readouterr().out.startswith("::error file=app/a.py,line=2,")
     cli.main(["check", "--root", str(project), "--color"])
     assert "\033[31m" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("output", ["app", "app/a.py/report.json"])
+@pytest.mark.parametrize("debug", [False, True])
+def test_check_output_path_errors(project, fake_engine, capsys, monkeypatch, output, debug):
+    out_file = project / output
+    if debug:
+        monkeypatch.setenv("WIRECHECK_DEBUG", "1")
+    else:
+        monkeypatch.delenv("WIRECHECK_DEBUG", raising=False)
+    assert cli.main(["check", "--root", str(project), "--output", str(out_file)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"wirecheck: --output: cannot write {out_file}:")
+    assert len(captured.err.splitlines()) == 1
+    assert (project / "app").is_dir()
+    assert (project / "app" / "a.py").read_text() == "def run(x):\n    return x\n"
 
 
 def test_check_errors_exit_2(project, fake_engine, capsys):
@@ -135,7 +291,10 @@ def test_explain_lists_rules_with_defaults(capsys):
     assert cli.main(["explain", "--list"]) == 0
     assert capsys.readouterr() == listing
 
-    header, *lines = listing.out.splitlines()
+    table = listing.out.splitlines()
+    if "" in table:
+        table = table[: table.index("")]
+    header, *lines = table
     assert "Default severity" in header and "Enabled by default" in header
     rows = [line.split() for line in lines]
     assert [(rid, name) for rid, name, _, _ in rows] == sorted(ALL_RULES.items())
@@ -178,12 +337,44 @@ def test_install_commands(project, capsys):
     assert cli.main(["install", "claude", "--root", str(project)]) == 0
     settings = json.loads((project / ".claude" / "settings.json").read_text())
     assert "Stop" in settings["hooks"] and "PostToolUse" in settings["hooks"]
+    assert cli.main(["install", "gemini", "--root", str(project)]) == 0
+    settings = json.loads((project / ".gemini" / "settings.json").read_text())
+    assert "AfterAgent" in settings["hooks"] and "AfterTool" in settings["hooks"]
     assert cli.main(["install", "git", "--root", str(project)]) == 0
     hook = project / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\nmine\n")
     assert cli.main(["install", "git", "--root", str(project)]) == 2
     assert "--force" in capsys.readouterr().err
     assert cli.main(["install", "git", "--root", str(project), "--force"]) == 0
+
+
+@pytest.mark.parametrize("fmt", ["text", "github", "markdown", "json", "sarif", "gitlab", "junit"])
+def test_a_report_never_fails_on_letters_the_console_lacks(project, fmt):
+    (project / "app" / "a.py").write_text("def run(x):\n    café = 1\n    return नाम\n", encoding="utf-8")
+    cmd = [sys.executable, "-m", "wirecheck", "check", "--root", str(project), "--format", fmt, "--files", "app/a.py"]
+
+    def run(encoding):
+        env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONIOENCODING": encoding}
+        proc = subprocess.run(cmd, capture_output=True, env=env, cwd=project)
+        assert (proc.returncode, proc.stderr) == (1, b""), proc.stderr
+        return proc.stdout
+
+    out, utf8 = run("cp1252"), run("utf-8")
+    run("cp1252:surrogateescape")  # what Python uses for a pipe on Windows when nothing is set
+    if fmt in ("json", "sarif", "gitlab"):
+        assert out.isascii() and "नाम" in str(json.loads(out))
+    elif fmt == "junit":
+        assert out.isascii() and "नाम" in "".join(ElementTree.fromstring(out).itertext())
+    else:
+        assert rb"\u0928\u093e\u092e" in out and "नाम" in utf8.decode("utf-8")
+
+
+def test_an_error_handler_chosen_by_the_user_stays(project):
+    (project / "app" / "a.py").write_text("def run(x):\n    return नाम\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(SRC), "PYTHONIOENCODING": "cp1252:replace"}
+    cmd = [sys.executable, "-m", "wirecheck", "check", "--root", str(project), "--files", "app/a.py"]
+    proc = subprocess.run(cmd, capture_output=True, env=env, cwd=project)
+    assert proc.returncode == 1 and b"`???` is used but never defined" in proc.stdout
 
 
 def test_module_entry_point(project):
@@ -268,3 +459,106 @@ def test_staged_cli_ignores_unstaged_relaxations(project, capsys):
     (project / ".wirecheck.toml").write_text('disable = ["WC100"]\n')
     assert cli.main(["check", "--staged", "--root", str(project)]) == 1
     assert "WC100" in capsys.readouterr().out
+
+
+def test_check_path_validation(project, capsys, tmp_path_factory):
+    (project / "old_dir").mkdir()
+    (project / "old_dir" / "gone.py").write_text("VALUE = 1\n")
+    subprocess.run(["git", "-C", str(project), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(project), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"],
+        check=True,
+    )
+    (project / "old_dir" / "gone.py").unlink()
+    (project / "old_dir").rmdir()
+
+    assert cli.main(["check", "--root", str(project), "srcc/"]) == 2
+    assert "srcc" in capsys.readouterr().err
+
+    outside_dir = tmp_path_factory.mktemp("outside")
+    outside = outside_dir / "other.py"
+    outside.write_text("X = 1\n")
+    assert cli.main(["check", "--root", str(project), str(outside)]) == 2
+    assert "other.py" in capsys.readouterr().err
+
+    repo_dir = outside_dir / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "p.py").write_text("def broken(:\n")
+    assert cli.main(["check", "--root", str(repo_dir), "../other.py"]) == 2
+    assert "other.py" in capsys.readouterr().err
+    assert cli.main(["check", "--root", str(repo_dir), "missing.py"]) == 2
+    assert "missing.py" in capsys.readouterr().err
+    for valid in ("p.py", "./p.py", ".", str(repo_dir / "p.py")):
+        assert cli.main(["check", "--root", str(repo_dir), valid]) == 1
+        assert "WC100" in capsys.readouterr().out
+
+    assert cli.main(["check", "--root", str(project), "app/a.py"]) == 0
+    captured = capsys.readouterr()
+    assert "no findings" in captured.out and captured.err == ""
+
+    assert cli.main(["check", "--root", str(project), "old_dir/gone.py"]) == 0
+    captured = capsys.readouterr()
+    assert "no findings" in captured.out and captured.err == ""
+
+    assert cli.main(["check", "--root", str(project), "old_dir/"]) == 0
+    captured = capsys.readouterr()
+    assert "no findings" in captured.out and captured.err == ""
+
+
+def test_settings_from_base(tmp_path, capsys):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path / "r").write({"app.py": "X = 1\n"}).commit()
+    base = repo.git("rev-parse", "HEAD").strip()
+    repo.write({"app.py": "print(undefined_thing)\n", ".wirecheck.toml": 'exclude = ["*"]\n'}).commit("pull request")
+    args = ["check", "--root", str(repo.root), "--base", base, "--no-cache"]
+    assert cli.main(args) == 0  # by hand, the new settings count
+    capsys.readouterr()
+    assert cli.main([*args, "--settings-from-base"]) == 1
+    out = capsys.readouterr()
+    assert "undefined_thing" in out.out and "the ones from before are used" in out.err
+
+
+def test_the_action_never_runs_code_of_the_checkout():
+    text = (Path(__file__).parents[1] / "action.yml").read_text(encoding="utf-8")
+    install = text.split("- name: Install wirecheck")[1].split("- name:")[0]
+    assert "working-directory: ${{ runner.temp }}" in install
+    assert "BASE_ARGS=(--settings-from-base)" in text
+
+
+def test_files_rejects_paths_outside_project(tmp_path, capsys):
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("print(undefined_name)\n")
+    for path in ("../outside.py", str(outside)):
+        assert cli.main(["check", "--root", str(root), "--files", path]) == 2
+        err = capsys.readouterr().err
+        assert path in err and "outside the project" in err
+
+
+def test_files_checks_normalized_project_path(tmp_path, capsys):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.py").write_text("print(undefined_name)\n")
+    assert cli.main(["check", "--root", str(tmp_path), "--files", "sub/../a.py"]) == 1
+    assert "WC104" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [[], ["--files", "link.py"]])
+def test_a_link_to_a_file_outside_the_project_is_checked(tmp_path, capsys, args):
+    root = tmp_path / "project"
+    root.mkdir()
+    (tmp_path / "outside.py").write_text("print(undefined_name)\n")
+    try:
+        (root / "link.py").symlink_to(tmp_path / "outside.py")
+    except OSError:
+        pytest.skip("links need a privilege on Windows")
+    assert cli.main(["check", "--root", str(root), *args]) == 1
+    assert "link.py" in capsys.readouterr().out
+
+
+def test_check_with_fail_on_never_in_config_reports_and_exits_zero(project, fake_engine, capsys):
+    (project / ".wirecheck.toml").write_text('fail_on = "never"\n')
+    fake_engine.findings = [ERR]
+    assert cli.main(["check", "--root", str(project)]) == 0
+    assert "WC201" in capsys.readouterr().out

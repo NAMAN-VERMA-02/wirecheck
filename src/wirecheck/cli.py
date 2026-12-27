@@ -7,14 +7,15 @@ Exit codes: 0 no findings at or above --fail-on, 1 findings at or above --fail-o
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
 from .model import Severity
-from .report import FORMATS
 
 EXIT_OK = 0
 EXIT_FINDINGS = 1
@@ -48,6 +49,18 @@ def _load_config(root: Path, *, staged: bool = False):
         raise UsageError(str(exc).removeprefix("wirecheck: ")) from exc
 
 
+def _settings_from_base(root: Path, base: str | None):
+    from .config import config_before
+
+    try:
+        cfg, changed = config_before(root, base)
+    except SystemExit as exc:
+        raise UsageError(str(exc).removeprefix("wirecheck: ")) from exc
+    if changed:
+        print("wirecheck: this change edits wirecheck's own settings; the ones from before are used", file=sys.stderr)
+    return cfg
+
+
 def _use_color(args: argparse.Namespace, stream) -> bool:
     if args.color is not None:
         return args.color
@@ -74,13 +87,46 @@ def positive_int(text: str) -> int:
     return value
 
 
+def resolve_rule(token: str) -> str:
+    """Rule id for a rule id or name (case-insensitive); UsageError if unknown."""
+    from .config import ALL_RULES
+
+    key = token.strip()
+    if key.upper() in ALL_RULES:
+        return key.upper()
+    by_name = {name.lower(): rule_id for rule_id, name in ALL_RULES.items()}
+    rule_id = by_name.get(key.lower())
+    if rule_id is None:
+        known = ", ".join(sorted(ALL_RULES)) or "none"
+        raise UsageError(f"unknown rule {token!r}; known rules: {known}")
+    return rule_id
+
+
+def _rule_set(values: list[str] | None, option: str) -> set[str]:
+    """Rule ids from repeated, comma-separated `--select` or `--ignore` values."""
+    rules: set[str] = set()
+    for value in values or []:
+        tokens = [token.strip() for token in value.split(",")]
+        if any(not token for token in tokens):
+            raise UsageError(f"{option}: expected rule ids or names, got {value!r}")
+        rules.update(resolve_rule(token) for token in tokens)
+    return rules
+
+
+def _rule_keys(rules: set[str]) -> set[str]:
+    """Rule ids and their names, since project settings accept either."""
+    from .config import ALL_RULES
+
+    return rules | {ALL_RULES[rule] for rule in rules if rule in ALL_RULES}
+
+
 # ------------------------------------------------------------------ commands
 def _read_report(arg: str | None) -> str | None:
     """The agent's report from a file, or stdin for `-`."""
     if arg is None:
         return None
     if arg == "-":
-        return sys.stdin.read()
+        return sys.stdin.buffer.read().decode("utf-8", "replace")
     try:
         return Path(arg).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -98,14 +144,27 @@ def cmd_check(args: argparse.Namespace) -> int:
     if args.transcript and not Path(args.transcript).is_file():
         raise UsageError(f"--transcript: no such file: {args.transcript}")
     try:
-        cfg = _load_config(root, staged=args.staged)
+        cfg = (
+            _settings_from_base(root, args.base) if args.settings_from_base else _load_config(root, staged=args.staged)
+        )
         fail_on = args.fail_on or str(cfg.fail_on)
+        select = _rule_set(args.select, "--select")
+        ignore = _rule_set(args.ignore, "--ignore")
+        if select or ignore:
+            known = _rule_keys(select)
+            cfg = replace(
+                cfg,
+                enable=cfg.enable | known,
+                disable=(cfg.disable - known) | _rule_keys(ignore),
+            )
+        selected = select - ignore if args.select is not None else None
         result = engine.run_check(
             root,
             args.base,
             staged=args.staged,
             paths=[Path(p).as_posix() for p in args.paths] or None,
             files=args.files or None,
+            rules=selected,
             config=cfg,
             use_cache=not args.no_cache,
             report=_read_report(args.report),
@@ -122,8 +181,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     if args.output:
         text = report.render(result, args.format, color=False)
         out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8")
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise UsageError(f"--output: cannot write {out}: {exc}") from exc
         print(report.summary_line(result), file=sys.stderr)
     else:
         text = report.render(result, args.format, color=args.format == "text" and _use_color(args, sys.stdout))
@@ -227,6 +289,19 @@ def cmd_contracts(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _typescript_skip_note() -> str:
+    """The one place a missing optional extra is mentioned, per the design.
+
+    ``wirecheck check`` stays silent on TypeScript and JavaScript files when
+    the extra is absent; ``wirecheck explain`` says they were skipped.
+    """
+    from .tsparse import parser_available
+
+    if parser_available():
+        return ""
+    return "TypeScript and JavaScript files were skipped: install wirecheck[typescript] to parse them."
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     from .report import rule_docs, rule_names
 
@@ -239,6 +314,10 @@ def cmd_explain(args: argparse.Namespace) -> int:
         for rid, name in sorted(names.items()):
             enabled = "no" if rid in DEFAULT_OFF else "yes"
             print(f"{rid:5} {name:{width}}  {DEFAULT_SEVERITY[rid]:16}  {enabled}")
+        note = _typescript_skip_note()
+        if note:
+            print()
+            print(note)
         return EXIT_OK
 
     docs = rule_docs()
@@ -254,24 +333,103 @@ def cmd_explain(args: argparse.Namespace) -> int:
     print(title)
     print("-" * len(title))
     print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    note = _typescript_skip_note()
+    if note:
+        print()
+        print(note)
+    return EXIT_OK
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    from . import trust
+
+    root = trust.log_root()
+    if not root.is_dir():
+        raise UsageError(f"no Claude Code logs in {root}; use Claude Code for a while, then come back")
+    print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
+    stops, sessions, skipped = trust.read_logs(root, args.days)
+    waiting = trust.waiting_here(root, _root(None))
+    try:
+        "█✓".encode(sys.stdout.encoding or "ascii")
+        fill = "█"
+    except UnicodeEncodeError:
+        fill = "#"
+    sys.stdout.write(trust.render(stops, sessions, waiting, color=_use_color(args, sys.stdout), fill=fill))
+    if skipped:
+        print(f"  Not counted: {skipped} log{'s' if skipped != 1 else ''} that could not be read.")
+    return EXIT_OK
+
+
+def cmd_trend(args: argparse.Namespace) -> int:
+    from . import trend, trust
+
+    root = trust.log_root()
+    if not root.is_dir():
+        raise UsageError(f"no Claude Code logs in {root}; use Claude Code for a while, then come back")
+    print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
+    days, read, skipped = trend.read_logs(root)
+    sys.stdout.write(trend.render(days, read, skipped, color=_use_color(args, sys.stdout)))
+    return EXIT_OK
+
+
+def cmd_statusline(args: argparse.Namespace | None = None) -> int:
+    from . import trust
+
+    try:  # a status line must never break the bar it lives in
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
+        line = trust.status_line(data if isinstance(data, dict) else {}, color="NO_COLOR" not in os.environ)
+        sys.stdout.buffer.write((line + "\n").encode("utf-8") if line else b"")
+    except Exception:  # noqa: BLE001
+        if os.environ.get("WIRECHECK_DEBUG"):
+            raise
     return EXIT_OK
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    from .hooks import install_claude, install_git
+    from .hooks import install_claude, install_cursor, install_gemini, install_git, install_statusline
 
     root = _root(args.root)
     try:
         if args.target == "claude":
             res = install_claude(root)
+        elif args.target == "gemini":
+            res = install_gemini(root)
+        elif args.target == "cursor":
+            res = install_cursor(root)
+        elif args.target == "statusline":
+            res = install_statusline()
         else:
             res = install_git(root, force=args.force)
     except (ValueError, FileExistsError) as exc:
         raise UsageError(str(exc)) from exc
+    return _print_result(res)
+
+
+def _print_result(res) -> int:
     print(f"wirecheck: {res.message}")
     if res.backup:
         print(f"wirecheck: previous version saved to {res.backup}")
     return EXIT_OK
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from .hooks import uninstall_claude, uninstall_cursor, uninstall_gemini, uninstall_git, uninstall_statusline
+
+    root = _root(args.root)
+    try:
+        if args.target == "claude":
+            res = uninstall_claude(root)
+        elif args.target == "gemini":
+            res = uninstall_gemini(root)
+        elif args.target == "cursor":
+            res = uninstall_cursor(root)
+        elif args.target == "statusline":
+            res = uninstall_statusline()
+        else:
+            res = uninstall_git(root)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
+    return _print_result(res)
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -286,8 +444,20 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return mcp_main()
 
 
+def _escape_unprintable(stream) -> None:
+    """Print `\\u0928` for a letter the stream's encoding lacks, instead of failing.
+
+    A pipe on Windows uses a legacy code page such as cp1252. JSON, SARIF, GitLab and JUnit reports are pure ASCII
+    already. An error handler that the user chose (`PYTHONIOENCODING=cp1252:replace`) stays.
+    """
+    if isinstance(stream, io.TextIOWrapper) and stream.errors in ("strict", "surrogateescape"):  # Windows pipes: either
+        stream.reconfigure(errors="backslashreplace")
+
+
 # ------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
+    from .report import FORMATS
+
     p = argparse.ArgumentParser(
         prog="wirecheck",
         description="Hold an AI agent's change to the unwritten contracts of a Python repository.",
@@ -304,11 +474,28 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("check", help="check a change against the project's contracts")
     c.add_argument("paths", nargs="*", help="only check these repo-relative paths")
     c.add_argument("--base", help="git revision to compare against (default: HEAD; merge base is used)")
+    c.add_argument(
+        "--settings-from-base",
+        action="store_true",
+        help="use wirecheck's settings from before the change, so that the change cannot loosen them (for CI)",
+    )
     c.add_argument("--staged", action="store_true", help="check staged changes (for pre-commit)")
     c.add_argument("--files", nargs="+", metavar="FILE", help="no git: treat these files as entirely new")
     c.add_argument("--format", choices=FORMATS, default="text")
     c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
     c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
+    c.add_argument(
+        "--select",
+        action="append",
+        metavar="RULES",
+        help="only run these rules (ids or names, comma-separated; repeatable), including rules that are off by default",
+    )
+    c.add_argument(
+        "--ignore",
+        action="append",
+        metavar="RULES",
+        help="do not run these rules (ids or names, comma-separated; repeatable)",
+    )
     c.add_argument("--no-cache", action="store_true", help="do not read or write the parse cache")
     c.add_argument(
         "--report", metavar="FILE", help="the agent's summary or PR description (`-` for stdin): check its claims"
@@ -344,14 +531,39 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--list", dest="list_rules", action="store_true", help="list all rules and their defaults")
     e.set_defaults(func=cmd_explain)
 
-    i = sub.add_parser("install", help="install the Claude Code hooks or the git pre-commit hook")
-    i.add_argument("target", choices=("claude", "git"))
+    t = sub.add_parser("trust", help='can you trust "done"? answered from your Claude Code logs (the default command)')
+    t.add_argument("--days", type=positive_int, default=30, help="how far back to look (default 30)")
+    t.set_defaults(func=cmd_trust, color=None)
+
+    g = sub.add_parser("trend", help="has your agent changed? its habits by week and model, from the same logs")
+    g.set_defaults(func=cmd_trend, color=None)
+
+    b = sub.add_parser("statusline", help="run as Claude Code's status line (reads its JSON on stdin)")
+    b.set_defaults(func=cmd_statusline)
+
+    i = sub.add_parser("install", help="install the Claude Code, Gemini CLI, Cursor or git hooks, or the status line")
+    i.add_argument("target", choices=("claude", "gemini", "cursor", "statusline", "git"))
     i.add_argument("--force", action="store_true", help="git: replace an existing pre-commit hook")
     add_root(i)
     i.set_defaults(func=cmd_install)
 
-    h = sub.add_parser("hook", help="run as a Claude Code hook (reads the hook JSON on stdin)")
-    h.add_argument("kind", choices=("claude-stop", "claude-post-tool"))
+    u = sub.add_parser("uninstall", help="remove what `install` wrote")
+    u.add_argument("target", choices=("claude", "gemini", "cursor", "statusline", "git"))
+    add_root(u)
+    u.set_defaults(func=cmd_uninstall)
+
+    h = sub.add_parser("hook", help="run as an agent hook (reads the hook JSON on stdin)")
+    h.add_argument(
+        "kind",
+        choices=(
+            "claude-stop",
+            "claude-post-tool",
+            "gemini-after-agent",
+            "gemini-after-tool",
+            "cursor-stop",
+            "cursor-after-file-edit",
+        ),
+    )
     h.set_defaults(func=cmd_hook)
 
     s = sub.add_parser("mcp", help="start the MCP server on stdio")
@@ -360,14 +572,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["statusline"]:
+        return cmd_statusline()  # runs on every update of the status bar, so it skips what the parser loads
+    _escape_unprintable(sys.stdout)
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:  # argparse: --help/--version exit 0, usage errors exit 2
         return int(exc.code or 0) if isinstance(exc.code, int) else EXIT_ERROR
     if not getattr(args, "func", None):
-        parser.print_help(sys.stderr)
-        return EXIT_ERROR
+        from .trust import log_root
+
+        if not log_root().is_dir():
+            parser.print_help(sys.stderr)
+            return EXIT_ERROR
+        args = parser.parse_args(["trust"])
     try:
         return args.func(args)
     except UsageError as exc:

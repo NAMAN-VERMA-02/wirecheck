@@ -59,8 +59,19 @@ class CheckContext:
         """Changed files that parsed; scripts that cannot be imported are left out on request."""
         for path in self.changes.changed_files:
             m = self.index.module_at(path)
-            if m is not None and not m.parse_error and (m.importable or not importable_only):
+            if m is None or m.parse_error or self.is_test_data(path):
+                continue
+            if m.importable or not importable_only:
                 yield m
+
+    def is_test_data(self, path: str) -> bool:
+        """Input for a test, such as the cases of a formatter: Python in form, but not code of the project."""
+        folder, _, _ = path.rpartition("/")
+        parts = folder.split("/")
+        tests = next((i for i, part in enumerate(parts) if part in ("test", "tests")), len(parts))
+        if not {"data", "testdata", "test_data"} & set(parts[tests + 1 :]):
+            return False
+        return self.index.module_at(f"{folder}/__init__.py") is None
 
     def is_new_line(self, m: Module, line: int) -> bool:
         return self.changes.is_new_line(m.path, line)
@@ -163,6 +174,8 @@ def build_base_modules(index: ProjectIndex, changes: ChangeSet) -> dict[str, Mod
     from ..index import module_name_or_script
 
     for path in set(changes.changed_files) | set(changes.deleted_files):
+        if not path.endswith(".py"):
+            continue
         src = changes.base_sources.get(path)
         if src is None:
             out[path] = None
@@ -209,7 +222,7 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
         mod = ctx.index.module_at(f.path)
         if mod is not None:
             sup = mod.suppressions.get(f.line, set())
-            if "*" in sup or f.rule in sup:
+            if "*" in sup or f.rule in sup or "*" in mod.file_suppressions or f.rule in mod.file_suppressions:
                 continue
         if f.rule in cfg.severity:
             f.severity = cfg.severity[f.rule]

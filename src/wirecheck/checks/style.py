@@ -5,9 +5,18 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
-from ..conventions import OTHER, naming_style
-from ..model import Finding, Severity
+from ..conventions import OTHER, naming_style, test_name_candidates
+from ..model import Finding, Module, Severity, Symbol
 from . import CheckContext, finding
+
+
+def _name_from_a_base(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """True when a base class gives the method its name, or may give it: renaming would break it."""
+    owner = sym.qualname.rpartition(".")[0]
+    return any(
+        base is None or (base.kind == "class" and ctx.index.class_has_member(base.fq, sym.name) is not False)
+        for base in ctx.index.class_bases(f"{m.name}.{owner}")
+    )
 
 
 def naming_drift(ctx: CheckContext) -> Iterator[Finding]:
@@ -22,13 +31,13 @@ def naming_drift(ctx: CheckContext) -> Iterator[Finding]:
             if not conv:
                 continue
             style = naming_style(sym.name)
-            if style not in (OTHER, conv.value):
+            if style not in (OTHER, conv.value) and not _name_from_a_base(ctx, m, sym):
                 yield finding(
                     "WC501",
                     Severity.WARNING,
                     m,
                     sym.line,
-                    f"{sym.kind} `{sym.name}` is {style}, but this project names {sym.kind}s in {conv.value} "
+                    f"{sym.kind} `{sym.name}` is {style}, but this project writes {sym.kind} names in {conv.value} "
                     f"({conv.confidence:.0%} of {conv.support})",
                     "Rename it to match the project's style.",
                     sym.qualname,
@@ -106,6 +115,12 @@ def import_style_drift(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+def _tests_import(ctx: CheckContext, m: Module) -> bool:
+    """Some test file imports the module, whatever the file is called; fixtures alone are not a test."""
+    importers = (ctx.index.modules[name] for name in ctx.index.importers_of(m.name))
+    return any(t.is_test and PurePosixPath(t.path).name != "conftest.py" for t in importers)
+
+
 def missing_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC505: a new module without its paired test where the project pairs them."""
     conv = ctx.trusted("tests.per_module")
@@ -118,7 +133,7 @@ def missing_tests(ctx: CheckContext) -> Iterator[Finding]:
         stem = PurePosixPath(m.path).stem
         if stem.startswith("_") or not any(not s.is_private for s in m.top_level()):
             continue
-        if {f"test_{stem}.py", f"{stem}_test.py"} & test_names:
+        if test_name_candidates(m.path) & test_names or _tests_import(ctx, m):
             continue
         yield finding(
             "WC505",

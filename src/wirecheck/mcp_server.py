@@ -405,18 +405,17 @@ def _error(rid: Any, code: int, message: str, data: Any = None) -> dict:
 
 
 def serve(stdin: IO[str] | None = None, stdout: IO[str] | None = None) -> int:
-    stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     server = Server()
     log(f"wirecheck {__version__} MCP server on stdio")
     while True:
-        line = stdin.readline()
+        line = stdin.readline() if stdin is not None else sys.stdin.buffer.readline()
         if not line:
             return 0
         if not line.strip():
             continue
         try:
-            msg = json.loads(line)
+            msg = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
         except ValueError:
             reply: dict | None = _error(None, PARSE_ERROR, "Parse error")
         else:

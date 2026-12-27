@@ -9,7 +9,7 @@ reformatting, vendoring, big moves) are dropped, as ROSE does.
 Renames are followed: a file's older commits are counted under its current name, so a
 contract survives ``git mv``. Only files that still exist in ``HEAD`` take part.
 
-The result is cached in ``.wirecheck/history.json`` keyed by the ``HEAD`` commit and the
+The result is cached in the user's cache folder, keyed by the ``HEAD`` commit and the
 mining parameters. The cache is plain JSON (never pickle), written atomically, and a
 corrupt or foreign cache is ignored and rebuilt.
 """
@@ -24,9 +24,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .config import cache_dir
 from .gitdiff import GitError, _git, _path, _run, has_commits, toplevel
 
-CACHE_DIR = ".wirecheck"
 CACHE_FILE = "history.json"
 CACHE_VERSION = 1
 # Pairs seen together only once are never a contract; not storing them keeps the cache
@@ -295,11 +295,7 @@ def _load_cache(path: Path, key: dict) -> History | None:
 
 def _save_cache(path: Path, key: dict, hist: History) -> None:
     try:
-        created = not path.parent.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
-        ignore = path.parent / ".gitignore"
-        if created and not ignore.exists():
-            ignore.write_text("*\n", encoding="utf-8")
         fd, tmp = tempfile.mkstemp(prefix=".history-", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -310,7 +306,7 @@ def _save_cache(path: Path, key: dict, hist: History) -> None:
                 os.unlink(tmp)
             raise
     except OSError:
-        pass  # a read-only checkout simply goes without a cache
+        pass  # a read-only home simply goes without a cache
 
 
 def mine_history(
@@ -333,7 +329,7 @@ def mine_history(
     if not has_commits(top):
         return History(commits_used=0, rules={})
     head = _run(top, "rev-parse", "HEAD").strip()
-    cache_path = top / CACHE_DIR / CACHE_FILE
+    cache_path = cache_dir(top) / CACHE_FILE
     cacheable = use_cache and include is None
     key = _cache_key(head, max_commits, max_files_per_commit)
     if cacheable:

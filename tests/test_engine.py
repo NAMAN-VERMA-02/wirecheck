@@ -1,11 +1,13 @@
 """Engine behaviour: modes of operation, robustness, cache, result helpers."""
 
+import json
 import subprocess
 
 import pytest
 
 from helpers_repo import Repo, findings_for
 from wirecheck.engine import FAST_RULES, run_check
+from wirecheck.index import _cache_path
 from wirecheck.model import Severity
 
 BASE = {
@@ -97,12 +99,12 @@ def test_cache_reuse_gives_identical_results(repo):
     warm = run_check(repo.root, use_cache=True)
     assert [f.to_dict() for f in cold.findings] == [f.to_dict() for f in warm.findings]
     assert warm.stats["parsed"] == 0 and warm.stats["cache_hits"] > 0
-    assert (repo.root / ".wirecheck" / ".gitignore").read_text() == "*\n"
+    assert not (repo.root / ".wirecheck").exists()  # nothing in the project, so a pull request cannot bring a cache
 
 
 def test_corrupt_cache_is_ignored(repo):
     run_check(repo.root, use_cache=True)
-    (repo.root / ".wirecheck" / "cache.json").write_text("{not json")
+    _cache_path(repo.root).write_text("{not json")
     assert run_check(repo.root, use_cache=True).findings == []
 
 
@@ -206,3 +208,27 @@ def test_staged_manifest_in_nested_project(repo):
     repo.delete("libs/p/pyproject.toml")
     assert "WC102" not in repo.rules(staged=True)
     assert "WC102" in repo.rules()
+
+
+def test_a_cache_inside_the_project_is_never_read(repo, monkeypatch):
+    repo.write({"app/api.py": "from app.core import fake\n"})
+    run_check(repo.root, use_cache=True)
+    forged = json.loads(_cache_path(repo.root).read_text(encoding="utf-8"))
+    for module in forged["files"].values():
+        module["imports"] = []
+    _cache_path(repo.root).unlink()
+    for name in ("cache.json", "parse.json"):
+        repo.write({f".wirecheck/{name}": json.dumps(forged)})
+    assert findings_for(run_check(repo.root, use_cache=True), "WC101")
+
+
+@pytest.mark.parametrize("value", ["", "somewhere/relative"])
+def test_no_home_folder_means_no_cache(repo, monkeypatch, value):
+    """MCP clients can start us with almost no environment variables."""
+    for name in ("LOCALAPPDATA", "XDG_CACHE_HOME"):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("os.path.expanduser", lambda path: path)
+    monkeypatch.chdir(repo.root)
+    repo.write({"app/api.py": "from app.core import fake\n"})
+    assert findings_for(run_check(repo.root, use_cache=True), "WC101")
+    assert not (repo.root / "somewhere").exists() and not (repo.root / "~").exists()

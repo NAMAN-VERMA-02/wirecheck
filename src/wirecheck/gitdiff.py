@@ -331,6 +331,13 @@ def read_blobs(root: Path, specs: Iterable[str]) -> dict[str, bytes | None]:
     return result
 
 
+def decode_text(raw: bytes) -> str:
+    """UTF-8, or UTF-16 when the file starts with its byte order mark (`pip freeze >` in PowerShell 5.1)."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace")
+    return raw.decode("utf-8-sig", "replace")
+
+
 @dataclass
 class StagedTree:
     """Regular files in the index, addressed by blob ID, independent of local edits."""
@@ -377,7 +384,7 @@ class StagedTree:
                 raw = data[self.blobs[p]]
                 if raw is None:
                     raise GitError(f"could not read staged file {p}")
-                texts[p] = decode_source(raw) if p.endswith(".py") else raw.decode("utf-8-sig", "replace")
+                texts[p] = decode_source(raw) if p.endswith(".py") else decode_text(raw)
         return texts
 
 
@@ -509,6 +516,12 @@ def collect_at_root(
             old_is_file = new_is_file = e.new is not None
         old = e.old if old_is_file and keep(e.old) else None
         new = e.new if new_is_file and keep(e.new) else None
+        if old is not None and new is not None and old.endswith(".py") != new.endswith(".py"):
+            # `a.py` renamed to `a.txt`: the module is gone, and the new file is not a version of it.
+            if old.endswith(".py"):
+                cs.deleted_files.add(old)
+                cs.base_sources[old] = None  # filled below
+            old = None
         if new is None:
             if old is not None and (e.new != old or not new_is_file):
                 cs.deleted_files.add(old)
@@ -594,7 +607,12 @@ def changes_for_files(root: Path, files: list[str]) -> ChangeSet:
     """Without git: treat the given files as entirely new code."""
     cs = ChangeSet(base=None, root=root.resolve())
     for f in files:
-        rel = Path(f).resolve().relative_to(root.resolve()).as_posix() if Path(f).is_absolute() else Path(f).as_posix()
+        path = cs.root / f
+        try:
+            # Only the folder is resolved: a link in the project that points outside keeps its own name.
+            rel = (path.parent.resolve() / path.name).relative_to(cs.root).as_posix()
+        except ValueError as exc:
+            raise ValueError(f"--files: {f} is outside the project") from exc
         cs.added_lines[rel] = _file_lines(root, rel)
         cs.new_files.add(rel)
         cs.base_sources[rel] = None

@@ -38,6 +38,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
+      # The other jobs prove that everything works without the optional extra.
+      - if: matrix.python-version == '3.13'
+        run: pip install -e ".[typescript]"
       - run: git config --global user.name ci && git config --global user.email ci@example.com
       - run: pytest -q
 

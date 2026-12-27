@@ -1,5 +1,5 @@
-"""Reporters: turn a check result into text, JSON, SARIF, GitHub annotations, GitLab Code Quality, Markdown,
-or the JSON a Claude Code hook prints.
+"""Reporters: turn a check result into text, JSON, SARIF, GitHub annotations, GitLab Code Quality, JUnit XML,
+Markdown, or the JSON a Claude Code hook prints.
 
 Every reporter only reads the result; none of them decides pass or fail. The result
 object is duck-typed (``root``, ``base``, ``findings``, ``files_checked``,
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
@@ -18,9 +20,10 @@ from typing import Any
 from urllib.parse import quote
 
 from . import __version__
+from .claims import MESSAGE_PATH
 from .model import Finding, Severity
 
-FORMATS = ("text", "json", "sarif", "github", "markdown", "gitlab")
+FORMATS = ("text", "json", "sarif", "github", "markdown", "gitlab", "junit")
 JSON_SCHEMA_VERSION = 1
 TOOL_NAME = "wirecheck"
 INFORMATION_URI = "https://github.com/Naman-verma-02/wirecheck"
@@ -86,6 +89,8 @@ def summary_line(result: Any) -> str:
     dur = float(getattr(result, "duration_s", 0.0) or 0.0)
     where = f"{files} file{'s' if files != 1 else ''} checked in {dur:.2f}s"
     if not any(c.values()):
+        if not files and not getattr(result, "claim_verdicts", None) and not result.stats.get("deleted_files"):
+            return "wirecheck: no findings, because no Python file changed (to check commits, use --base)"
         return f"wirecheck: no findings ({where})"
     parts = ", ".join(_plural(c[s.value], s.value) for s in _SEVERITY_ORDER)
     return f"wirecheck: {parts} ({where})"
@@ -226,6 +231,7 @@ def to_sarif_obj(result: Any) -> dict:
             "ruleIndex": index_of[f.rule],
             "level": _SARIF_LEVEL[_severity(f).value],
             "message": {"text": text},
+            # GitHub rejects the whole upload when one result has no location, so MESSAGE_PATH stays here.
             "locations": [
                 {
                     "physicalLocation": {
@@ -286,6 +292,54 @@ def render_gitlab(result: Any) -> str:
     return json.dumps(entries, indent=2) + "\n"
 
 
+# -------------------------------------------------------------------- junit
+# XML 1.0 has no way to write these characters, not even escaped.
+_NOT_XML_RE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def render_junit(result: Any) -> str:
+    """Render the findings as JUnit XML for CI systems that show test results."""
+    root = getattr(result, "root", None)
+    findings = _findings(result)
+    failures = sum(1 for f in findings if _severity(f) is Severity.ERROR)
+    suites = ET.Element("testsuites")
+    suite = ET.SubElement(
+        suites,
+        "testsuite",
+        name=TOOL_NAME,
+        tests=str(len(findings) or 1),
+        failures=str(failures),
+        errors="0",
+        skipped="0",
+    )
+    if not findings:
+        # Some CI systems reject an empty report, so keep one passing case.
+        ET.SubElement(suite, "testcase", classname=TOOL_NAME, name="no findings")
+    for f in findings:
+        path = _relpath(f.path, root)
+        line = max(1, int(f.line or 1))
+        case = ET.SubElement(
+            suite,
+            "testcase",
+            classname=path or TOOL_NAME,
+            name=f"{f.rule} {path}:{line}",
+            file=path,
+            line=str(line),
+        )
+        detail = f.message + (f"\nFix: {f.hint}" if f.hint else "")
+        if _severity(f) is Severity.ERROR:
+            failure = ET.SubElement(case, "failure", message=f.message, type=f.rule)
+            failure.text = detail
+        else:
+            # Warnings and info stay visible in the report without failing the build.
+            out = ET.SubElement(case, "system-out")
+            out.text = f"{_severity(f).value}: {detail}"
+    ET.indent(suites, space="  ")
+    text = _NOT_XML_RE.sub("\ufffd", ET.tostring(suites, encoding="unicode", xml_declaration=True))
+    # Pure ASCII with character references, like the JSON formats: valid whatever encoding the output gets.
+    return text.encode("ascii", "xmlcharrefreplace").decode("ascii") + "\n"
+
+
 # ------------------------------------------------------------------- github
 _GH_LEVEL = {"error": "error", "warning": "warning", "info": "notice"}
 
@@ -302,13 +356,11 @@ def render_github(result: Any) -> str:
     root = getattr(result, "root", None)
     lines = []
     for f in _findings(result):
-        props = ",".join(
-            [
-                f"file={gh_escape_property(_relpath(f.path, root))}",
-                f"line={max(1, int(f.line or 1))}",
-                f"title={gh_escape_property(_rule_label(f.rule))}",
-            ]
-        )
+        title = f"title={gh_escape_property(_rule_label(f.rule))}"
+        if f.path == MESSAGE_PATH:  # no file in the repository; without one, GitHub shows it on the run
+            props = title
+        else:
+            props = f"file={gh_escape_property(_relpath(f.path, root))},line={max(1, int(f.line or 1))},{title}"
         msg = f.message + (f"\nFix: {f.hint}" if f.hint else "")
         lines.append(f"::{_GH_LEVEL[_severity(f).value]} {props}::{gh_escape_data(msg)}")
     lines.append(summary_line(result))
@@ -385,14 +437,18 @@ def render(result: Any, fmt: str = "text", *, color: bool = False) -> str:
         return render_markdown(result)
     if fmt == "gitlab":
         return render_gitlab(result)
+    if fmt == "junit":
+        return render_junit(result)
     raise ValueError(f"unknown format {fmt!r}; choose one of {', '.join(FORMATS)}")
 
 
-# ------------------------------------------------------------- claude hooks
+# ------------------------------------------------------------- agent hooks
 # Field names follow the Claude Code hooks reference (https://code.claude.com/docs/en/hooks):
 #   Stop:        {"decision": "block", "reason": "..."}  (reason required when blocking)
 #   PostToolUse: {"decision": "block", "reason": "...",
 #                 "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "..."}}
+# Gemini CLI (https://geminicli.com/docs/hooks/reference/) uses the same fields with
+# "deny" instead of "block" on AfterAgent and AfterTool, and no hookEventName.
 _MAX_LISTED = 25
 
 
@@ -421,8 +477,8 @@ def _at_or_above(result: Any, threshold: Severity) -> list[Finding]:
     return [f for f in _findings(result) if _severity(f).rank >= threshold.rank]
 
 
-def claude_stop_payload(result: Any, fail_on: Severity | str = Severity.ERROR) -> dict | None:
-    """None lets Claude stop; otherwise the Stop-hook JSON that blocks with a reason."""
+def _stop_payload(result: Any, fail_on: Severity | str, decision: str) -> dict | None:
+    """None lets the agent finish; otherwise the hook JSON that blocks it with a reason."""
     if str(fail_on) == "never":
         return None
     threshold = fail_on if isinstance(fail_on, Severity) else Severity(str(fail_on))
@@ -433,7 +489,7 @@ def claude_stop_payload(result: Any, fail_on: Severity | str = Severity.ERROR) -
     n = len(blocking)
     intro = (
         f"Do not finish yet. wirecheck checked your change against this repository's own code and found "
-        f"{n} problem{'s' if n != 1 else ''} that break its contracts (code that does not exist, wrong "
+        f"{n} problem{'s' if n != 1 else ''} that break{'s' if n == 1 else ''} its contracts (code that does not exist, wrong "
         f"signatures, unwired or placeholder code). Each item states what is wrong and the ground truth "
         f"taken from the repository:"
     )
@@ -446,12 +502,27 @@ def claude_stop_payload(result: Any, fail_on: Severity | str = Severity.ERROR) -
     ]
     if others > 0:
         outro.append(f"({others} lower-severity finding{'s' if others != 1 else ''} not listed.)")
-    return {"decision": "block", "reason": _agent_reason(blocking, getattr(result, "root", None), intro, outro)}
+    return {"decision": decision, "reason": _agent_reason(blocking, getattr(result, "root", None), intro, outro)}
 
 
-def claude_post_tool_payload(result: Any) -> dict | None:
-    """Feedback right after an Edit/Write: blocks (adds the reason next to the tool
-    result) on errors, and only adds context for warnings and info."""
+def claude_stop_payload(result: Any, fail_on: Severity | str = Severity.ERROR) -> dict | None:
+    """None lets Claude stop; otherwise the Stop-hook JSON that blocks with a reason."""
+    return _stop_payload(result, fail_on, "block")
+
+
+def gemini_after_agent_payload(result: Any, fail_on: Severity | str = Severity.ERROR) -> dict | None:
+    """None lets Gemini finish; otherwise the AfterAgent JSON that denies with a reason."""
+    return _stop_payload(result, fail_on, "deny")
+
+
+def _post_tool_payload(result: Any, decision: str, event_name: str | None) -> dict | None:
+    """Feedback right after a file write: blocks (adds the reason next to the tool
+    result) on errors, and only adds context for warnings and info.
+
+    `event_name` is the hookEventName Claude Code expects inside hookSpecificOutput;
+    Gemini CLI does not use it, and its deny replaces the tool result, so lower
+    severity notes are folded into the reason there instead of additionalContext.
+    """
     findings = _findings(result)
     if not findings:
         return None
@@ -464,11 +535,15 @@ def claude_post_tool_payload(result: Any) -> dict | None:
             f"real code. Ground truth for each:"
         )
         reason = _agent_reason(errors, root, intro, ["Fix these in your next edit before continuing."])
-        payload: dict[str, Any] = {"decision": "block", "reason": reason}
         rest = [f for f in findings if _severity(f) is not Severity.ERROR]
-        if rest:
+        if rest and event_name is None:
+            reason += "\n\n" + _agent_reason(
+                rest, root, "wirecheck also noted (not blocking):", ["Address these if they apply."]
+            )
+        payload: dict[str, Any] = {"decision": decision, "reason": reason}
+        if rest and event_name is not None:
             payload["hookSpecificOutput"] = {
-                "hookEventName": "PostToolUse",
+                "hookEventName": event_name,
                 "additionalContext": _agent_reason(
                     rest, root, "wirecheck also noted (not blocking):", ["Address these if they apply."]
                 ),
@@ -480,4 +555,43 @@ def claude_post_tool_payload(result: Any) -> dict | None:
         "wirecheck notes on the edit you just made (not blocking, but likely to fail the final check):",
         ["Address these now if they apply."],
     )
-    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}}
+    specific: dict[str, Any] = {"additionalContext": context}
+    if event_name is not None:
+        specific = {"hookEventName": event_name, **specific}
+    return {"hookSpecificOutput": specific}
+
+
+def cursor_stop_payload(result: Any, fail_on: Severity | str = Severity.ERROR) -> dict | None:
+    """None lets Cursor stop; otherwise the stop JSON that submits a followup message."""
+    payload = _stop_payload(result, fail_on, "block")
+    return {"followup_message": payload["reason"]} if payload else None
+
+
+def claude_post_tool_payload(result: Any) -> dict | None:
+    """Feedback right after a Claude Code Edit/Write/MultiEdit."""
+    return _post_tool_payload(result, "block", "PostToolUse")
+
+
+def gemini_after_tool_payload(result: Any) -> dict | None:
+    """Feedback right after a Gemini CLI write_file/replace."""
+    return _post_tool_payload(result, "deny", None)
+
+
+def cursor_after_file_edit_payload(result: Any) -> dict | None:
+    """Context after an edit. Cursor may only log this, so stop remains the gate."""
+    findings = _findings(result)
+    if not findings:
+        return None
+    errors = [f for f in findings if _severity(f) is Severity.ERROR]
+    if errors:
+        n = len(errors)
+        intro = (
+            f"wirecheck: the edit you just made has {n} error{'s' if n != 1 else ''} against this repository "
+            f"code. Ground truth for each:"
+        )
+        outro = ["Fix these in your next edit before continuing."]
+    else:
+        intro = "wirecheck notes on the edit you just made. These may fail the final check:"
+        outro = ["Address these now if they apply."]
+    context = _agent_reason(findings, getattr(result, "root", None), intro, outro)
+    return {"additional_context": context}

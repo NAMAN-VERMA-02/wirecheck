@@ -31,7 +31,12 @@ class Repo:
     def git(self, *args: str) -> str:
         env = {**os.environ, **_ENV}
         return subprocess.run(
-            ["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True, env=env
+            ["git", "-C", str(self.root), *args],
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
         ).stdout
 
     def write(self, files: dict[str, str]) -> Repo:

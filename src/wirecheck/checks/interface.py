@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import chain
+from pathlib import PurePosixPath
 
-from ..index import ProjectIndex, Ref, _signature_trusted
+from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 
 
@@ -20,6 +24,8 @@ class Target:
     mode: str  # "call" | "fields" | "dict" | "none"
     sym: Symbol | None
     fq: str  # identity used to match changed definitions
+    via_instance: bool = False
+    is_method: bool = False
 
 
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
@@ -46,6 +52,10 @@ def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     return Target(info.name, spec, False, mode, mod.symbols.get(info.name), ref.fq)
 
 
+def _skip_first(kind: str, via_instance: bool) -> bool:
+    return kind == "class" or (kind == "instance" and via_instance)
+
+
 def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bool) -> Target | None:
     got = idx.method_spec(class_fq, name)
     if got is None:
@@ -53,9 +63,9 @@ def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bo
     owner, spec, kind, sym = got
     if kind == "property":
         return None
-    skip = kind == "class" or (kind == "instance" and via_instance)
+    skip = _skip_first(kind, via_instance)
     owner_name = owner.rsplit(".", 1)[-1]
-    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}")
+    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}", via_instance, True)
 
 
 def resolve_name_call(idx: ProjectIndex, m: Module, callee: str) -> Target | None:
@@ -130,27 +140,362 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
 
 
+def _is_dataclasses_replace(m: Module, callee: str) -> bool:
+    """`callee` names `dataclasses.replace` through this module's imports."""
+    head, _, rest = callee.partition(".")
+    for imp in m.imports:
+        if imp.alias != head or imp.level:
+            continue
+        if imp.name is None:
+            return f"{imp.module}.{rest}" == "dataclasses.replace"
+        return not rest and (imp.module, imp.name) == ("dataclasses", "replace")
+    return False
+
+
+def _replace_calls(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, str, str]]:
+    """(call, class fq, label) for `dataclasses.replace(obj, ...)` and `obj._replace(...)` on a typed `obj`."""
+    idx = ctx.index
+    for nc in m.name_calls:
+        if nc.arg_type and nc.call.checkable and _is_dataclasses_replace(m, nc.callee):
+            cls = idx.resolve_type(m, nc.arg_type)
+            if cls is not None:
+                yield nc.call, cls, f"dataclasses.replace({cls.rsplit('.', 1)[-1]}, ...)"
+    for acc in m.member_accesses:
+        if acc.attr == "_replace" and acc.call is not None and acc.call.checkable:
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is not None and idx.lookup_member_owner(cls, "_replace") is None:  # not the class's own method
+                yield acc.call, cls, f"{cls.rsplit('.', 1)[-1]}._replace(...)"
+
+
+def bad_replace_calls(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `replace`/`_replace` with keywords that are not fields of a project dataclass or NamedTuple."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        for call, cls, label in _replace_calls(ctx, m):
+            got = idx.constructor_spec(cls)
+            if got is None or got[1] != "fields" or not ctx.is_new_line(m, call.line):
+                continue
+            names = got[0].positional + got[0].kwonly
+            # `obj` may be a subclass here (`isinstance` in a branch), so its fields count too.
+            unknown = [
+                k
+                for k in call.kwnames
+                if k not in names and all(idx.class_has_member(d, k) is False for d in idx.descendants(cls))
+            ]
+            if not unknown:
+                continue
+            hint = f"Fields: {', '.join(names)}."
+            if close := did_you_mean(unknown[0], names):
+                hint = f"{close} {hint}"
+            yield finding("WC201", Severity.ERROR, m, call.line, f"`{label}` has no field `{unknown[0]}`", hint, cls)
+
+
 def _display_spec(target: Target) -> ParamSpec:
     return bound_spec(target.spec, target.skip_first)
 
 
-def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol]]:
-    """fq of every callable whose parameters changed -> (old spec, new symbol)."""
-    out: dict[str, tuple[ParamSpec, Symbol]] = {}
+def _method_kind(module: Module, qual: str) -> str:
+    cls_name, sep, name = qual.partition(".")
+    if not sep:
+        return ""
+    info = module.classes.get(cls_name)
+    return info.method_kinds.get(name, "") if info is not None else ""
+
+
+def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol, str]]:
+    """fq of every callable whose parameters or method kind changed -> (old spec, new symbol, old kind)."""
+    out: dict[str, tuple[ParamSpec, Symbol, str]] = {}
+    method_kinds = {"instance", "class", "static"}
     for m in ctx.changed_modules():
         base = ctx.base_modules.get(m.path)
         if base is None:
             continue
         for qual, sym in m.symbols.items():
             old = base.symbols.get(qual)
-            if old is None or old.params is None or sym.params is None or old.params == sym.params:
+            if old is None or old.params is None or sym.params is None:
                 continue
-            out[f"{m.name}.{qual}"] = (old.params, sym)
+            old_kind, new_kind = _method_kind(base, qual), _method_kind(m, qual)
+            kind_changed = old_kind in method_kinds and new_kind in method_kinds and old_kind != new_kind
+            if old.params == sym.params and not kind_changed:
+                continue
+            out[f"{m.name}.{qual}"] = (old.params, sym, old_kind)
     return out
 
 
+def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec | None, str]]:
+    """Only methods converted into a known non-callable property."""
+    changed: dict[str, tuple[Symbol, ParamSpec | None, str]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if (base and base.parse_error) or "property" in m.top_bound or m.has_star_import:
+            continue
+        for cls, info in m.classes.items():
+            if info.dynamic or "property" in info.own_members():
+                continue
+            old_info = base.classes.get(cls) if base else None
+            for name, kind in info.method_kinds.items():
+                if kind != "property":
+                    continue
+                old_kind = old_info.method_kinds.get(name, "") if old_info else ""
+                # Newly introduced properties are a separate WC201 concern; WC202
+                # detects changed method contracts, not pre-existing or new properties.
+                if old_kind not in ("instance", "class", "static"):
+                    continue
+                sym = m.symbols.get(f"{cls}.{name}")
+                if sym is None or not sym.property_value or name in info.class_attrs or name in info.instance_attrs:
+                    continue
+                if sym.property_value != "literal" and (
+                    sym.property_value in m.top_bound or sym.property_value in info.own_members()
+                ):
+                    continue
+                old_spec = old_info.methods.get(name) if old_info else None
+                old_sym = base.symbols.get(f"{cls}.{name}")
+                if old_spec is None or old_sym is None or not _signature_trusted(old_sym):
+                    continue
+                changed[f"{m.name}.{cls}.{name}"] = sym, old_spec, old_kind
+    return changed
+
+
+def _static_member_owner(idx: ProjectIndex, cls: str, name: str, kinds: tuple[str, ...]) -> str | None:
+    """Resolve a member only through known, non-dynamic single inheritance."""
+    seen: set[str] = set()
+    owner = None
+    while cls not in seen:
+        seen.add(cls)
+        entry = idx.class_info(cls)
+        if entry is None:
+            return None
+        _, info = entry
+        bases = idx.class_bases(cls)
+        if info.dynamic or len(bases) > 1:
+            return None
+        if owner is None and name in info.own_members():
+            if info.method_kinds.get(name) not in kinds or name in info.class_attrs or name in info.instance_attrs:
+                return None
+            owner = cls
+        if not bases:
+            return owner
+        parent = bases[0]
+        if parent is None or parent.kind != "class":
+            return None
+        cls = parent.fq
+    return None
+
+
+def _known_dispatch_owner(idx: ProjectIndex, cls: str, name: str, kinds: tuple[str, ...]) -> str | None:
+    owner = _static_member_owner(idx, cls, name, kinds)
+    if owner and all(_static_member_owner(idx, d, name, kinds) == owner for d in idx.descendants(cls)):
+        return owner
+    return None
+
+
+def _property_calls(ctx: CheckContext) -> Iterator[Finding]:
+    """Report calls to newly non-callable properties, leaving unknown dispatch alone."""
+    changed = _changed_properties(ctx)
+    if not changed:
+        return
+    idx = ctx.index
+    wanted = {fq.rsplit(".", 1)[-1] for fq in changed}
+    owners: dict[tuple[str, str], str | None] = {}
+    for m in idx.every_module():
+        if m.parse_error:
+            continue
+        for acc in m.member_accesses:
+            if acc.attr not in wanted or acc.call is None or not acc.call.checkable:
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None:
+                continue
+            # A typed receiver can be a subclass; only report where dispatch is known.
+            key = (cls, acc.attr)
+            if key not in owners:
+                owners[key] = _known_dispatch_owner(idx, cls, acc.attr, ("property",))
+            owner = owners[key]
+            fq = f"{owner}.{acc.attr}"
+            if fq not in changed:
+                continue
+            sym, old_spec, old_kind = changed[fq]
+            if not ctx.is_new_line(m, acc.call.line) and (
+                old_spec is None
+                or old_spec.bind_error(acc.call.nargs, acc.call.kwnames, skip_first=old_kind in ("instance", "class"))
+                is not None
+            ):
+                continue
+            label = sym.qualname
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                acc.call.line,
+                f"`{label}` is now a property, not a callable method",
+                f"Access `{label}` without parentheses (defined at {sym.path}:{sym.line}).",
+                fq,
+            )
+
+
+_METHOD_KINDS = ("instance", "static", "class")
+
+
+def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
+    """Methods which were definitely ordinary properties in the base revision."""
+    out: dict[str, tuple[Symbol, bool]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if not base or base.parse_error or base.has_star_import or "property" in base.top_bound:
+            continue
+        for cls, info in m.classes.items():
+            old_info = base.classes.get(cls)
+            if not old_info or old_info.dynamic or info.dynamic or "property" in old_info.own_members():
+                continue
+            for name, kind in info.method_kinds.items():
+                if kind not in _METHOD_KINDS or old_info.method_kinds.get(name) != "property":
+                    continue
+                old, sym = base.symbols.get(f"{cls}.{name}"), m.symbols.get(f"{cls}.{name}")
+                if not old or old.decorators != ["property"] or not sym or not sym.params:
+                    continue
+                if (
+                    not old.params
+                    or old.params.bind_error(1, [])
+                    or sym.decorators not in ([], ["classmethod"], ["staticmethod"])
+                ):
+                    continue
+                if any(d in m.top_bound or d in info.own_members() or m.has_star_import for d in sym.decorators):
+                    continue
+                if (
+                    name in old_info.class_attrs
+                    or name in old_info.instance_attrs
+                    or name in ctx.index.foreign_attr_stores
+                ):
+                    continue
+                value = old.property_value
+                non_callable = bool(value) and (
+                    value == "literal" or value not in base.top_bound | old_info.own_members()
+                )
+                out[f"{m.name}.{cls}.{name}"] = sym, non_callable
+    return out
+
+
+def _before_property_change(ctx: CheckContext) -> ProjectIndex:
+    """Resolve old receivers against the old classes/imports, reusing the modules already parsed."""
+    idx = ctx.index
+    before = ProjectIndex(root=idx.root, config=idx.config, source_roots=idx.source_roots)
+    modules = {m.path: m for m in idx.every_module() if m.path not in ctx.base_modules}
+    modules.update((m.path, m) for m in ctx.base_modules.values() if m is not None)
+    for path, mod in sorted(modules.items()):
+        if not mod.importable:
+            before.scripts[path] = mod
+        else:
+            before.by_path[path] = mod
+            existing = before.modules.get(mod.name)
+            if existing is None or (existing.is_test and not mod.is_test):
+                before.modules[mod.name] = mod
+    return before
+
+
+def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
+    changed = _former_properties(ctx)
+    if not changed:
+        return
+    idx = ctx.index
+    names = {fq.rsplit(".", 1)[-1] for fq in changed}
+    owners: dict[tuple[str, str], str | None] = {}
+    old_owners: dict[tuple[str, str], str | None] = {}
+    before = _before_property_change(ctx)
+
+    def old_owner(module: Module, typ: str, name: str) -> str | None:
+        cls = before.resolve_type(module, typ)
+        if cls is None:
+            return None
+        key = (cls, name)
+        if key not in old_owners:
+            old_owners[key] = _known_dispatch_owner(before, cls, name, ("property",))
+        return old_owners[key]
+
+    for m in idx.every_module():
+        old = ctx.base_modules.get(m.path, m)
+        if m.parse_error or not old or old.parse_error:
+            continue
+        # A read line can be unchanged even when a parameter annotation or import changed.
+        # Ambiguous old receivers are safe only if *all* dispatch to the same old property.
+        old_types: dict[tuple[str, str, str], set[str]] = {}
+        if old is not m:
+            for previous in old.member_accesses:
+                if previous.attr in names and previous.value_use:
+                    key = (previous.receiver, previous.attr, previous.value_use[0])
+                    old_types.setdefault(key, set()).add(previous.type_expr)
+        for acc in m.member_accesses:
+            if acc.attr not in names or not acc.value_use:
+                continue
+            kind, start, end = acc.value_use
+            if ctx.changes.touches(m.path, start, end):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None:
+                continue
+            if acc.type_expr.startswith("@class:") and any(
+                "classmethod" in s.decorators and s.line <= acc.line <= s.end_line for s in m.symbols.values()
+            ):
+                continue  # cls.member accesses the class, not a property value on an instance
+            key = (cls, acc.attr)
+            if key not in owners:
+                owners[key] = _known_dispatch_owner(idx, cls, acc.attr, _METHOD_KINDS)
+            fq = f"{owners[key]}.{acc.attr}"
+            if fq not in changed:
+                continue
+            types = old_types.get((acc.receiver, acc.attr, kind), set()) if old is not m else {acc.type_expr}
+            if not types:
+                continue
+            if any(old_owner(old, typ, acc.attr) != owners[key] for typ in types):
+                continue
+            sym, non_callable = changed[fq]
+            if kind == "result" and not non_callable:
+                continue  # forwarding a callable (or an unknown value) can still be correct
+            spec = bound_spec(sym.params, "staticmethod" not in sym.decorators)
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{sym.qualname}` changed from a property to a method; this reads the method instead of its value",
+                f"Call the method to obtain its value. New signature: {signature_hint(sym.qualname, spec, sym)}.",
+                fq,
+            )
+
+
+def _swapped_arguments(target: Target, call: CallSite, old: ParamSpec) -> list[tuple[str, str]]:
+    """(meant for, now goes to) for positional arguments that reordered parameters send elsewhere."""
+    new = target.spec.positional
+    common = set(old.positional) & set(new)
+    if [n for n in old.positional if n in common] == [n for n in new if n in common]:
+        return []  # same order: parameters were only renamed, added or removed
+    start = 1 if target.skip_first else 0
+    passed = zip(old.positional[start : start + call.nargs], new[start:], strict=False)
+    moved = [(was, now) for was, now in passed if was != now and was in common]
+    return moved if len(moved) >= 2 else []
+
+
+def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[str, str]], new_sym: Symbol) -> Finding:
+    keywords = target.spec.positional[target.spec.posonly :]
+    if all(was in keywords for was, _ in moved):
+        fix = f"Pass them by keyword ({', '.join(f'`{was}=`' for was, _ in moved)}), or reorder the arguments."
+    else:
+        fix = "Reorder the arguments."
+    return finding(
+        "WC202",
+        Severity.WARNING,
+        m,
+        call.line,
+        f"this call to `{target.label}` passes arguments in the old order: "
+        + ", ".join(f"the one for `{was}` now goes to `{now}`" for was, now in moved),
+        f"{fix} New signature: {signature_hint(target.label, _display_spec(target), new_sym)}",
+        target.fq,
+    )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: existing call sites that no longer fit a signature the change edited."""
+    """WC202: callers broken by a change of signature or a property/method conversion."""
+    yield from _property_calls(ctx)
+    yield from _former_property_reads(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
@@ -164,9 +509,17 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
         for call, target in _call_targets_filtered(ctx, m, wanted):
             if target.fq not in changed or ctx.is_new_line(m, call.line):
                 continue
-            old_spec, new_sym = changed[target.fq]
+            old_spec, new_sym, old_kind = changed[target.fq]
+            old_skip = _skip_first(old_kind, target.via_instance) if target.is_method else target.skip_first
+            old_target = replace(target, spec=old_spec, skip_first=old_skip)
+            if bind_problem(old_target, call) is not None:
+                continue
             new_problem = bind_problem(target, call)
-            if new_problem is None or bind_problem(target, call, old_spec) is not None:
+            if new_problem is None:
+                # The call still fits. Unless its arguments were edited too, it may now mean something else.
+                edited = any(ctx.is_new_line(m, n) for n in range(call.line + 1, call.end_line + 1))
+                if not edited and (moved := _swapped_arguments(target, call, old_spec)):
+                    yield _swap_finding(m, call, target, moved, new_sym)
                 continue
             yield finding(
                 "WC202",
@@ -196,8 +549,38 @@ def _call_targets_filtered(ctx: CheckContext, m: Module, names: set[str]) -> Ite
                     yield acc.call, target
 
 
+# Code that uses these can define a name without spelling it out: `globals()[name] = ...`, `sys.modules[__name__]`.
+_BINDS_BY_STRING = {"globals", "locals", "vars", "exec", "eval", "modules"}
+
+
+def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
+    """Names a change takes out of a module whose `__all__` still lists them: `import *` fails."""
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or m.dunder_all_partial or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for name, line in m.dunder_all_lines.items():
+            old = base.symbols.get(name)
+            if (old is None and name not in base.top_bound) or ctx.index.module_binds(m, name) is not False:
+                continue
+            new_name = ctx.renamed_to(m.path, old) if old else ""
+            what = f"renamed to `{new_name}`" if new_name else "removes"
+            fix = f"List `{new_name}` instead" if new_name else f"Take `{name}` out of `__all__`, or put `{name}` back"
+            yield finding(
+                "WC203",
+                Severity.ERROR,
+                m,
+                line,
+                f"`__all__` lists `{name}`, which this change {what}",
+                f"{fix}. `from {m.name} import *` fails until then.",
+                f"{m.name}.{name}",
+            )
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols and modules that other code still uses."""
+    yield from _removed_from_module_but_in_all(ctx)
+    yield from _still_started(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
@@ -316,6 +699,141 @@ def _dangling_in_module(
                 yield _dangling(m, use.line, m.name, use.name, own[use.name])
 
 
+# Files that start programs. Other settings also name files and modules (coverage, linters), which starts nothing.
+_START_FILE_RE = re.compile(
+    r"(^|/)(Dockerfile|Procfile|Makefile|tox\.ini|\.gitlab-ci\.yml|(docker-)?compose[\w.-]*\.ya?ml)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+_ENTRY_POINT_FILES = ("pyproject.toml", "setup.cfg")  # only their `module:function` values start something
+_GAP = r"[\"',\s]+"  # between two words of a command, also in the form `["python", "x.py"]`
+_PYTHON = rf"\bpython[\d.]*(?:{_GAP}-[A-Za-z]+)*{_GAP}"
+
+
+@dataclass
+class RemovedFile:
+    """A Python file the change removes, as far as a command can still name it."""
+
+    path: str
+    path_gone: bool  # no file is left at this path, or deeper under another folder
+    module: str  # its module name when that no longer resolves, else ""
+    main_of: str  # the package that `python -m` started through this `__main__.py`, else ""
+    new_path: str
+    new_module: str
+
+
+def _removed_files(ctx: CheckContext) -> list[RemovedFile]:
+    idx = ctx.index
+    new_path_of = {old: new for new, old in ctx.changes.renamed_from.items()}
+    removed = [p for p in sorted(ctx.changes.removed_paths()) if p.endswith(".py")]
+    if not removed:
+        return []
+    # Built once: a change may remove hundreds of files from a large project.
+    tails: set[str] = set()  # every path of a file, and every end of it that starts at a folder
+    for path in (*idx.by_path, *idx.scripts):
+        parts = path.split("/")
+        tails.update("/".join(parts[i:]) for i in range(len(parts)))
+    packages = {name[:i] for name in idx.modules for i, char in enumerate(name) if char == "."}
+
+    def resolves(name: str) -> bool:
+        rel = name.replace(".", "/")
+        return (
+            name in idx.modules
+            or name in packages  # a namespace package
+            or f"{rel}.py" in tails
+            or f"{rel}/__init__.py" in tails
+            or ctx.deps.is_stdlib(name.split(".")[0])
+            or ctx.deps.is_external(name.split(".")[0])
+        )
+
+    out = []
+    for old in removed:
+        new = new_path_of.get(old, "")
+        base = ctx.base_modules.get(new or old)
+        if base is None:
+            continue
+        name = base.name if base.importable else ""
+        package = name.removesuffix(".__main__") if name.endswith(".__main__") else ""
+        new_mod = idx.module_at(new) if new else None
+        out.append(
+            RemovedFile(
+                path=old,
+                path_gone=not idx.has_file(old) and old not in tails,
+                module="" if package or not name or resolves(name) else name,
+                main_of=package if package and not resolves(name) else "",
+                new_path=new,
+                new_module=new_mod.name if new_mod is not None and new_mod.importable else "",
+            )
+        )
+    return out
+
+
+def _started(idx: ProjectIndex, code: str, gone: RemovedFile, config: str) -> tuple[str, str] | None:
+    """(what `code` starts, its new name or "") when that is the removed file."""
+    entry_points = PurePosixPath(config).name in _ENTRY_POINT_FILES
+    if (name := gone.module) and name in code:
+        escaped = re.escape(name)
+        if entry_points:
+            if re.search(rf"=\s*[\"']?{escaped}:[A-Za-z_]", code):
+                return name, gone.new_module
+        else:
+            if re.search(rf"{_PYTHON}-m{_GAP}{escaped}(?![\w.-])", code):
+                return name, gone.new_module
+            # A dotted name is unmistakable: `gunicorn app.web:app`, `celery -A app.worker`.
+            for found in re.finditer(rf"(?<![\w./-]){escaped}(?![\w-])", code) if "." in name else ():
+                after = re.match(r"\.(\w+)", code[found.end() :])
+                if not after or not (after[1] in _NON_SYMBOL_EXTS or f"{name}.{after[1]}" in idx.modules):
+                    return name, gone.new_module
+    if entry_points:
+        return None
+    if gone.main_of and re.search(rf"{_PYTHON}-m{_GAP}{re.escape(gone.main_of)}(?![\w.-])", code):
+        return gone.main_of, ""
+    if not gone.path_gone or gone.path not in code:
+        return None
+    path = re.escape(gone.path)
+    launched = rf"(?:{_PYTHON}|\b(?:uv|poetry){_GAP}run{_GAP})(?:\./)?{path}(?![\w./-])"
+    if not (re.search(launched, code) or re.search(rf"(?<![\w./-])\./{path}(?![\w./-])", code)):
+        return None
+    # A command may run next to its config file, where a file of this path still exists.
+    if idx.has_file((PurePosixPath(config).parent / gone.path).as_posix()):
+        return None
+    return gone.path, gone.new_path
+
+
+def _config_lines(idx: ProjectIndex, rel: str) -> list[str]:
+    try:
+        if idx.staged_tree is not None:
+            return idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel, "").splitlines()
+        if (idx.root / rel).stat().st_size > idx.config.max_file_bytes:
+            return []
+        return (idx.root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _still_started(ctx: CheckContext) -> Iterator[Finding]:
+    """A Dockerfile, workflow or entry point that still starts a removed file or module."""
+    removed = _removed_files(ctx)
+    if not removed:
+        return
+    for rel in ctx.index.text_files:
+        if not (PurePosixPath(rel).name in _ENTRY_POINT_FILES or _START_FILE_RE.search(rel)):
+            continue
+        for number, line in enumerate(_config_lines(ctx.index, rel), 1):
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            code = re.sub(r"(^\s*;|(^|\s)#).*", "", line)
+            started = [(gone, *found) for gone in removed if (found := _started(ctx.index, code, gone, rel))]
+            for gone, name, new in started:
+                if any(other.startswith(name + ".") for _, other, _ in started):
+                    continue  # the line starts `a.b.c`: not also a finding for the package `a.b`
+                what = f"renames to `{new}`" if new else f"deletes ({gone.path})"
+                hint = f"Change `{name}` to `{new}` here." if new else "Remove this command, or keep the file."
+                yield finding(
+                    "WC203", Severity.ERROR, rel, number, f"still starts `{name}`, which this change {what}", hint, name
+                )
+
+
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:
     if new_name:
         msg = f"uses `{module}.{name}`, which this change renamed to `{new_name}`"
@@ -326,4 +844,8 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
-RULES = {"WC201": bad_calls, "WC202": broken_callers, "WC203": dangling_references}
+RULES = {
+    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx)),
+    "WC202": broken_callers,
+    "WC203": dangling_references,
+}

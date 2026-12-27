@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wirecheck"
-version = "0.2.0"
+version = "0.5.0"
 description = "A deterministic gate that catches AI-written code that is hallucinated, unwired, duplicated or off-style for your codebase."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,12 +27,17 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
+typescript = ["tree-sitter>=0.23", "tree-sitter-typescript>=0.23", "tree-sitter-javascript>=0.23"]
 
 [project.scripts]
 wirecheck = "wirecheck.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wirecheck"]
+
+[tool.hatch.build.targets.sdist]
+# Only these, so that a build in a working folder never packs private or untracked files.
+only-include = ["src", "tests", "bench", "docs", "CHANGELOG.md", "CONTRIBUTING.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

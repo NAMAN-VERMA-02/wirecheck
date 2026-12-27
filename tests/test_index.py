@@ -1,12 +1,15 @@
 """Part B: project index, class table, name and callee resolution, cache."""
 
+import json
 from textwrap import dedent
 
 import pytest
 
+from wirecheck import __version__
 from wirecheck import index as index_mod
 from wirecheck.config import Config
 from wirecheck.index import build_index, module_name_for
+from wirecheck.model import Module
 
 
 def make(tmp_path, files: dict[str, str], use_cache: bool = False):
@@ -125,6 +128,94 @@ def test_cache_round_trip_preserves_every_fact(tmp_path):
         assert second.modules[name] == mod
 
 
+def test_cache_keeps_modules_not_serialized_copies(tmp_path):
+    first = make(tmp_path, FILES, use_cache=True)
+    assert first._parse_used
+    assert all(isinstance(mod, Module) for mod in first._parse_used.values())
+    first.save_cache()
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    # Every loaded entry was consumed into a module; no serialized copy remains.
+    assert second._parse_cache == {}
+    assert all(isinstance(mod, Module) for mod in second._parse_used.values())
+    for name, mod in first.modules.items():
+        assert second.modules[name] == mod
+
+
+def test_save_cache_streams_one_module_at_a_time(tmp_path, monkeypatch):
+    first = make(tmp_path, FILES, use_cache=True)
+    real_dumps = json.dumps
+    seen = []
+
+    def guard(obj, *args, **kwargs):
+        seen.append(obj)
+        assert not (isinstance(obj, dict) and "files" in obj), "whole cache serialized at once"
+        return real_dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(index_mod.json, "dumps", guard)
+    first.save_cache()
+    monkeypatch.setattr(index_mod.json, "dumps", real_dumps)
+    # One dump per module plus its key, never one dump for the whole cache.
+    assert sum(isinstance(obj, dict) for obj in seen) == len(first._parse_used)
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert second.modules[name] == mod
+
+
+def test_parse_cached_returns_an_independent_copy(tmp_path):
+    first = make(tmp_path, {"a.py": "X = 1\n"}, use_cache=True)
+    first.save_cache()
+    base = first.parse_cached("X = 1\n", "a.py", "a", False)
+    base.importable = False
+    base.symbols.clear()
+    assert first.modules["a"].importable
+    assert "X" in first.modules["a"].symbols
+    again = first.parse_cached("X = 1\n", "a.py", "a", False)
+    assert again.importable and "X" in again.symbols
+
+
+def test_parse_cached_copy_after_a_miss_does_not_reach_the_cache(tmp_path):
+    first = make(tmp_path, {"a.py": "Y = 2\n"}, use_cache=True)
+    base = first.parse_cached("X = 1\n", "a.py", "a", False)  # never indexed, so not in the cache
+    base.importable = False
+    base.symbols.clear()
+    first.save_cache()
+    (tmp_path / "a.py").write_bytes(b"X = 1\n")
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["cache_hits"] == 1
+    assert second.modules["a"].importable and "X" in second.modules["a"].symbols
+
+
+def test_corrupt_cache_entry_is_reparsed_and_rewritten(tmp_path):
+    (tmp_path / "a.py").write_text("X = 1\n")
+    key = index_mod._cache_key("X = 1\n", "a.py", "a", False)
+    cache = index_mod._cache_path(tmp_path)
+    cache.parent.mkdir(parents=True)
+    cache.write_text(
+        json.dumps({"schema": index_mod._CACHE_SCHEMA, "version": __version__, "files": {key: {"bogus": 1}}})
+    )
+    first = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert first.stats["parsed"] == 1 and "X" in first.modules["a"].symbols
+    first.save_cache()
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0 and second.modules["a"] == first.modules["a"]
+
+
+def test_parallel_pool_failure_falls_back_to_serial(tmp_path, monkeypatch):
+    files = {f"pkg/m{i}.py": f"VALUE_{i} = {i}\n" for i in range(12)}
+    files["pkg/__init__.py"] = ""
+    serial = make(tmp_path, files)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("no pool")
+
+    monkeypatch.setattr(index_mod, "_PARALLEL_THRESHOLD", 2)
+    monkeypatch.setattr(index_mod.concurrent.futures, "ProcessPoolExecutor", boom)
+    fallback = build_index(tmp_path, Config(root=tmp_path), use_cache=False)
+    assert serial.modules == fallback.modules
+
+
 def test_parallel_parse_matches_serial(tmp_path, monkeypatch):
     files = {f"pkg/m{i}.py": f"class C{i}:\n    def f(self, a, b=1):\n        return self.g(a)\n" for i in range(12)}
     files["pkg/__init__.py"] = ""
@@ -180,3 +271,60 @@ def test_int_and_str_enums_have_builtin_members():
     has = index_mod.ProjectIndex._builtin_has
     assert has("enum.IntEnum", "bit_length") and has("IntFlag", "bit_length") and has("StrEnum", "upper")
     assert not has("Enum", "upper") and has("Enum", "value")
+
+
+def test_cache_deferred_fields_are_positional_rows(tmp_path):
+    files = {"a.py": "def f(x):\n    return x\n\n\nVALUE = f(1)\n"}
+    first = make(tmp_path, files, use_cache=True)
+    first.save_cache()
+    raw = json.loads(index_mod._cache_path(tmp_path).read_text(encoding="utf-8"))
+    for entry in raw["files"].values():
+        for field_name in ("attr_refs", "name_loads", "name_calls", "member_accesses", "member_stores"):
+            assert all(isinstance(row, list) for row in entry[field_name])
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert second.modules[name] == mod
+    # Reading a deferred list after a warm load gives the same records, and
+    # saving again without touching the rest keeps every fact.
+    assert [call.callee for call in second.modules["a"].name_calls] == ["f"]
+    second._cache_dirty = True
+    second.save_cache()
+    third = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert third.stats["parsed"] == 0
+    for name, mod in first.modules.items():
+        assert third.modules[name] == mod
+
+
+def test_is_ignored_detects_gitignored_paths_across_multiple_candidates(tmp_path):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path).write({".gitignore": "pkg/generated.py\n*_pb2.py\n", "pkg/__init__.py": ""}).commit()
+    idx = build_index(repo.root, repo.config(), use_cache=False)
+
+    assert idx.is_ignored([]) is False
+    # Multiple candidates (as passed by _candidate_paths): must not fail due to Windows CRLF translation.
+    assert idx.is_ignored(["pkg/generated.py", "pkg/generated/__init__.py", "pkg/generated.pyi", "pkg/generated.pyx"])
+    assert idx.is_ignored(["pkg/other.py", "pkg/schema_pb2.py"])
+    assert idx.is_ignored(["pkg/other.py", "pkg/another.py"]) is False
+
+
+def test_is_ignored_avoids_newline_delimited_stdin(tmp_path, monkeypatch):
+    from helpers_repo import Repo
+
+    repo = Repo(tmp_path).write({".gitignore": "pkg/ignored.py\n", "pkg/__init__.py": ""}).commit()
+    idx = build_index(repo.root, repo.config(), use_cache=False)
+    captured: list[tuple[list[str], str]] = []
+    real_run = index_mod.subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        captured.append((list(cmd), kwargs.get("input", "")))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(index_mod.subprocess, "run", spy_run)
+    assert idx.is_ignored(["pkg/ignored.py", "pkg/other.py"]) is True
+    assert len(captured) == 1
+    cmd, stdin_data = captured[0]
+    assert "-z" in cmd
+    assert "\n" not in stdin_data
+    assert stdin_data == "pkg/ignored.py\0pkg/other.py"

@@ -84,6 +84,43 @@ def test_style_rules_fire_on_drift(repo):
     assert not findings_for(result, "WC506") and not findings_for(result, "WC507")  # off by default
 
 
+BARE_EXCEPT = """
+def store(order):
+    try:
+        order.save()
+    except:
+{handler}
+"""
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        "        raise",
+        "        order.rollback()\n        raise",
+        "        if order.open:\n            order.rollback()\n        raise",
+    ],
+)
+def test_bare_except_that_raises_again_is_not_reported(repo, handler):
+    repo.write({"app/store.py": BARE_EXCEPT.format(handler=handler), "app/mod0.py": "import app.store\n" + _module(0)})
+    assert not findings_for(repo.check(), "WC503")
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        "        order.rollback()",
+        "        if order.open:\n            raise",
+        "        def retry():\n            raise",
+        "        raise ValueError(order)",
+    ],
+)
+def test_bare_except_that_may_hide_the_error_is_reported(repo, handler):
+    repo.write({"app/store.py": BARE_EXCEPT.format(handler=handler), "app/mod0.py": "import app.store\n" + _module(0)})
+    (f,) = findings_for(repo.check(), "WC503")
+    assert (f.path, f.line) == ("app/store.py", 4)
+
+
 def test_docstring_and_type_rules_can_be_enabled(tmp_path):
     repo = _repo(tmp_path, 'enable = ["WC506", "type-hint-drift"]')
     repo.write({"app/newmod.py": NEW_MODULE, "app/mod0.py": "import app.newmod\n" + _module(0)})
@@ -102,6 +139,39 @@ def test_style_rules_silent_when_code_matches(repo):
     result = repo.check()
     for rule in ("WC501", "WC502", "WC503", "WC504", "WC505"):
         assert not findings_for(result, rule), rule
+
+
+LIBRARY_CLASS = """
+import logging
+
+
+class Clock(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        return ""
+
+
+class UtcClock(Clock):
+    def formatException(self, info):
+        return ""
+
+
+class Plain:
+    def readTime(self):
+        return ""
+
+
+class Loud(Plain):
+    def readTime(self):
+        return "!"
+
+    def shoutTime(self):
+        return "!"
+"""
+
+
+def test_method_names_that_a_base_class_prescribes_are_not_reported(repo):
+    repo.write({"app/clock.py": LIBRARY_CLASS, "app/mod0.py": "import app.clock\n" + _module(0)})
+    assert [f.symbol for f in findings_for(repo.check(), "WC501")] == ["Plain.readTime", "Loud.shoutTime"]
 
 
 def test_import_style_drift(repo):
@@ -128,3 +198,76 @@ def test_inline_suppression(repo):
         }
     )
     assert not findings_for(repo.check(), "WC502")
+
+
+@pytest.mark.parametrize("header", ["# wirecheck: ignore-file", "# wirecheck: ignore-file[WC502]"])
+def test_file_suppression(repo, header):
+    repo.write(
+        {
+            "app/newmod.py": header + "\n" + NEW_MODULE,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert not findings_for(repo.check(), "WC502")
+
+
+def test_file_suppression_after_first_statement_has_no_effect(repo):
+    repo.write(
+        {
+            "app/newmod.py": NEW_MODULE.replace("import logging", "import logging\n# wirecheck: ignore-file"),
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+    assert findings_for(repo.check(), "WC502")
+
+
+@pytest.mark.parametrize(
+    ("call", "reported"),
+    [
+        ('print("debug", value)', True),
+        ('print("debug", value, file=None)', True),
+        ('print("debug", value, file=sys.stdout)', True),
+        ('print("debug", value, file=sys.stderr)', False),
+        ('print("debug", value, file=handle)', False),
+    ],
+)
+def test_print_to_a_file_is_not_reported_as_wc502(repo, call, reported):
+    source = "import sys\nhandle = None\n" + NEW_MODULE.replace('print("debug", value)', call)
+    repo.write({"app/newmod.py": source, "app/mod0.py": "import app.newmod\n" + _module(0)})
+    assert bool(findings_for(repo.check(), "WC502")) is reported
+
+
+# WC505 ------------------------------------------------------------------------------
+CART = {"app/cart.py": "def total(items: list) -> int:\n    return sum(items)\n"}
+
+
+@pytest.mark.parametrize(
+    "path, code",
+    [
+        ("tests/test_app_cart.py", "from app.cart import total\n"),
+        ("tests/test_cart_api.py", "from app import cart\n"),
+        ("tests/cart/test_all.py", "import app.cart\n"),
+        ("tests/tests_cart.py", "import subprocess\n"),  # the name is enough
+        ("tests/cart_test.py", "import subprocess\n"),
+    ],
+)
+def test_wc505_silent_for_a_test_under_another_name(repo, path, code):
+    repo.write({**CART, path: code + "\n\ndef test_it():\n    assert True\n"})
+    assert not findings_for(repo.check(), "WC505")
+
+
+@pytest.mark.parametrize(
+    "path, code",
+    [
+        (
+            "tests/test_app_cart.py",
+            "from app.mod1 import compute_1\n\n\ndef test_it():\n    assert compute_1(1) == 2\n",
+        ),
+        ("tests/conftest.py", "from app.cart import total\n"),
+        ("app/main.py", "from app.cart import total\n\nprint(total([1]))\n"),
+    ],
+    ids=["test of another module", "conftest", "application code"],
+)
+def test_wc505_still_reports_a_module_without_a_test(repo, path, code):
+    repo.write({**CART, path: code})
+    assert "app.cart" in {f.symbol for f in findings_for(repo.check(), "WC505")}

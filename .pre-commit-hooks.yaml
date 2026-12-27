@@ -1,0 +1,8 @@
+- id: wirecheck
+  name: wirecheck
+  description: Check staged changes against the contracts of the project.
+  entry: wirecheck check --staged
+  language: python
+  pass_filenames: false
+  always_run: true
+  require_serial: true

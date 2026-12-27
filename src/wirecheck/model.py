@@ -87,9 +87,12 @@ class Symbol:
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
     params: ParamSpec | None = None
-    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" when the body is a placeholder
+    stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
+    test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
+    test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
+    property_value: str = ""  # definite literal or simple return annotation for a property getter
 
     @property
     def is_dunder(self) -> bool:
@@ -119,6 +122,7 @@ class ClassInfo:
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
+    read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
 
     def own_members(self) -> set[str]:
         return set(self.methods) | self.class_attrs | self.instance_attrs
@@ -132,6 +136,7 @@ class CallSite:
     star: bool = False  # *args at the call
     kwstar: bool = False  # **kwargs at the call
     expects_error: bool = False  # inside `with pytest.raises(TypeError)` and friends: a bad call on purpose
+    end_line: int = 0  # last line of a call written over several lines
 
     @property
     def checkable(self) -> bool:
@@ -144,6 +149,7 @@ class NameCall:
 
     callee: str
     call: CallSite
+    arg_type: str = ""  # type of a plain-name first argument when known (kept for `replace` calls only)
 
 
 @dataclass
@@ -155,12 +161,13 @@ class MemberAccess:
     attr: str
     line: int
     call: CallSite | None = None
+    value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
 
 
 @dataclass
 class Marker:
     line: int
-    kind: str  # "give-up" | "test-special-case"
+    kind: str  # "give-up" | "debugger" | "test-special-case" | "custom-test-env"
     text: str
     excerpt: str = ""  # the source text the marker was found in, trimmed
 
@@ -178,6 +185,16 @@ class ImportRef:
     in_try: bool = False  # inside try/except (optional dependency)
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
+    version_checked: bool = False  # only reached after the code looked at the Python version
+
+
+@dataclass
+class DynamicImport:
+    """A literal module name passed to importlib.import_module()."""
+
+    module: str
+    line: int
+    in_try: bool = False
 
 
 @dataclass
@@ -194,9 +211,25 @@ class NameUse:
 
 
 @dataclass
+class HiddenUse:
+    """A load of a name that the module binds, but only in a scope the load cannot see."""
+
+    name: str
+    line: int
+    bound_line: int
+
+
+@dataclass
 class Module:
     path: str
-    name: str  # dotted module name
+    name: str  # dotted module name; the repo relative path for TypeScript and JavaScript
+    language: str = "python"  # "python" | "typescript" | "javascript"
+    # Exported name -> (source path, source name). Local exports name this
+    # module; reexports name the module they forward to. Empty for Python,
+    # where `dunder_all` and imports carry the same facts.
+    exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    has_star_reexport: bool = False  # `export * from "./x"`: lookups are unknown
+    export_unknown: bool = False  # ambient blocks, `export =`, dynamic CommonJS
     is_package: bool = False  # __init__.py
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`
@@ -208,24 +241,33 @@ class Module:
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
+    hidden_loads: list[HiddenUse] = field(default_factory=list)
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
-    referenced_names: set[str] = field(default_factory=set)  # every identifier read (names and attrs)
+    # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
+    referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
     dunder_all: list[str] | None = None
+    dunder_all_lines: dict[str, int] = field(default_factory=dict)  # name in `__all__` -> its line
+    dunder_all_partial: bool = False  # `__all__` also uses `other.__all__`, `__all__.remove(name)` or the like
     has_star_import: bool = False
     has_module_getattr: bool = False
     dynamic_imports: bool = False  # importlib / pkgutil / __import__ usage
+    dynamic_import_calls: list[DynamicImport] = field(default_factory=list)
     uses_logging: bool = False
     print_calls: list[int] = field(default_factory=list)
-    bare_excepts: list[int] = field(default_factory=list)
+    bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
+    file_suppressions: set[str] = field(default_factory=set)  # whole-file rule ids ("*" = all)
     lines: int = 0
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
+    member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
-    nameerror_guarded: set[tuple[str, int]] = field(default_factory=set)  # (name, line) refs guarded by except NameError
+    nameerror_guarded: set[tuple[str, int]] = field(
+        default_factory=set
+    )  # (name, line) refs guarded by except NameError
 
     def top_level(self) -> list[Symbol]:
         return [s for s in self.symbols.values() if "." not in s.qualname]
