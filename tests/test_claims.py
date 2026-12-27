@@ -1470,8 +1470,6 @@ def test_cli_option_removed_line_is_not_evidence():
 
 
 def test_cli_option_truncated_evidence_is_unknown():
-    verdicts, findings = C.check_report(
-        "Added `--verbose`", ev(truncated=True)
-    )
+    verdicts, findings = C.check_report("Added `--verbose`", ev(truncated=True))
     assert [v.status for v in verdicts] == ["unknown"]
     assert findings == []
