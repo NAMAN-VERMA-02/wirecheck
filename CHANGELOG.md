@@ -3,6 +3,8 @@
 ## Unreleased
 
 **New**
+- WC102 warns when the program imports a package that only a development group declares, such as
+  `[dependency-groups]`. Tests, `conftest.py`, `noxfile.py`, `docs/` and scripts may use it (#325).
 - WC202 warns about an old call that passes parameters by position after they changed places (#260).
 - `# wirecheck: ignore-file` before the first statement silences a whole file, `# wirecheck: ignore-file[WC104]` only
   the named rules (#213).

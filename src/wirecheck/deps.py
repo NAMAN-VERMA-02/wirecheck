@@ -618,7 +618,8 @@ def declared_distributions(root: Path) -> set[str]:
     return _parse_manifests(_manifest_files(root))
 
 
-def _parse_manifests(files: dict[str, str]) -> set[str]:
+def _parse_manifests(files: dict[str, str], dev: bool = True) -> set[str]:
+    """Names declared in the manifests. With `dev=False`, leave out what only a development group holds."""
     names: set[str] = set()
     hatch_envs: object = None
     dynamic_files: list[str] = []  # requirements files whatever their extension
@@ -632,18 +633,19 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
         names |= _walk_dep_tables(project.get("dependencies", []))
         for group in project.get("optional-dependencies", {}).values():
             names |= _walk_dep_tables(group)
-        for group in data.get("dependency-groups", {}).values():
-            names |= _walk_dep_tables(group)
         poetry = data.get("tool", {}).get("poetry", {})
-        for key in ("dependencies", "dev-dependencies"):
-            names |= {normalise(k) for k in poetry.get(key, {})}
-        for group in poetry.get("group", {}).values():
-            names |= {normalise(k) for k in group.get("dependencies", {})}
-        pdm = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
-        for group in pdm.values():
-            names |= _walk_dep_tables(group)
-        uv = data.get("tool", {}).get("uv", {}).get("dev-dependencies", [])
-        names |= _walk_dep_tables(uv)
+        names |= {normalise(k) for k in poetry.get("dependencies", {})}
+        if dev:
+            for group in data.get("dependency-groups", {}).values():
+                names |= _walk_dep_tables(group)
+            names |= {normalise(k) for k in poetry.get("dev-dependencies", {})}
+            for group in poetry.get("group", {}).values():
+                names |= {normalise(k) for k in group.get("dependencies", {})}
+            pdm = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
+            for group in pdm.values():
+                names |= _walk_dep_tables(group)
+            uv = data.get("tool", {}).get("uv", {}).get("dev-dependencies", [])
+            names |= _walk_dep_tables(uv)
         hatch = data.get("tool", {}).get("hatch", {})
         if isinstance(hatch, dict):
             hatch_envs = hatch.get("envs")
@@ -815,6 +817,15 @@ class DependencyOracle:
         return names
 
     @cached_property
+    def dev_only(self) -> set[str]:
+        """Names that only a development group declares (`[dependency-groups]`, Poetry dev groups, PDM, uv)."""
+        runtime: set[str] = set()
+        for files in self._manifests:
+            with contextlib.suppress(ValueError):
+                runtime |= _parse_manifests(files, dev=False)
+        return self.declared - runtime
+
+    @cached_property
     def own_distributions(self) -> set[str]:
         """Names this repository itself publishes (`[project] name`, Poetry `name`)."""
         out: set[str] = set()
@@ -919,18 +930,25 @@ class DependencyOracle:
                 return True
         return False
 
+    def is_dev_only(self, top: str) -> bool:
+        """True when `top` is declared, but only in a development group that users do not install."""
+        return self._matches(top, self.dev_only) and not self._matches(top, self.declared - self.dev_only)
+
     def is_declared(self, top: str) -> bool:
-        if not self.declared:
+        return self._matches(top, self.declared)
+
+    def _matches(self, top: str, declared: set[str]) -> bool:
+        if not declared:
             return False
         n = normalise(top)
         candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
         candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
-        if candidates & self.declared or any(
-            d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in self.declared
+        if candidates & declared or any(
+            d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in declared
         ):
             return True  # `mem0` from `mem0ai`, `requests_oauthlib` from `requests-oauthlib`
         # Fall back to installed distribution metadata (slow, so only when needed).
-        return bool({normalise(d) for d in self.installed_map.get(top, [])} & self.declared)
+        return bool({normalise(d) for d in self.installed_map.get(top, [])} & declared)
 
     def classify(self, top: str) -> str:
         """Return one of: stdlib, project, known, declared, installed-undeclared, unknown."""

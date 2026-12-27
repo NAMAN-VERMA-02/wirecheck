@@ -718,3 +718,38 @@ def test_wc105_an_old_property_write_is_not_reported(repo):
     repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"}).commit()
     repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n\n\nX = 1\n"})
     assert not findings_for(repo.check(), "WC105")
+
+
+# WC102: a package declared only for development ---------------------------------------
+DEV_GROUP = {
+    "pyproject.toml": """
+        [project]
+        name = "app"
+        dependencies = []
+
+        [dependency-groups]
+        dev = ["pytest"]
+    """,
+    "app/__init__.py": "",
+}
+
+
+def test_wc102_dev_only_package_imported_by_the_program(repo):
+    repo.write({**DEV_GROUP, "app/pay.py": "import pytest\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity == "warning" and "development group" in f.message
+
+
+def test_wc102_dev_only_package_is_fine_in_tests_docs_and_extras(repo):
+    repo.write(
+        {
+            **DEV_GROUP,
+            "tests/test_pay.py": "import pytest\n",
+            "conftest.py": "import pytest\n",
+            "docs/conf.py": "import pytest\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC102")
+    repo.write({"pyproject.toml": DEV_GROUP["pyproject.toml"] + '\n[project.optional-dependencies]\nx = ["pytest"]\n'})
+    repo.write({"app/pay.py": "import pytest\n"})
+    assert not findings_for(repo.check(), "WC102")
