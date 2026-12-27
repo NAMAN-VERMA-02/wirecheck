@@ -165,6 +165,17 @@ def test_backed_claims_are_silent():
     assert bad(msg, ev(SRC, TEST)) == []
 
 
+def test_python_doctest_backs_a_tests_claim():
+    src = C.FileDiff("src/save.py", added=["    >>> save(1)", "    [1]"])
+    assert bad("Added tests for `save`.", ev(src)) == []
+
+
+@pytest.mark.parametrize("path,line", [("README.md", ">>> save(1)"), ("src/save.py", "    x = 1")])
+def test_non_python_prompts_and_ordinary_code_do_not_back_tests(path, line):
+    src = C.FileDiff(path, added=[line])
+    assert bad("Added tests for `save`.", ev(src)) == ["WC601"]
+
+
 def test_tests_claimed_but_no_test_file_changed():
     assert bad("Added comprehensive unit tests.", ev(SRC)) == ["WC601"]
 
