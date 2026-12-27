@@ -1245,3 +1245,31 @@ def test_wc100_staged_non_python_merge_conflict(repo):
     assert f.path == "config.yaml"
     assert f.line == 1
     assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize("path", ["vendor/x.yml", "node_modules/x.yml"])
+def test_wc100_ignores_excluded_merge_conflicts(repo, path):
+    repo.write(
+        {
+            ".wirecheck.toml": 'exclude = ["vendor/*", "node_modules/*"]\n',
+            path: "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+            "config.yml": "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+        }
+    )
+
+    found = findings_for(repo.check(), "WC100")
+    assert {f.path for f in found} == {"config.yml"}
+
+
+def test_wc100_non_python_files_do_not_increase_file_count(repo):
+    repo.write(
+        {
+            "app/pay.py": "def charge(amount):\n    return amount * 200\n",
+            "config.yml": "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+            "README.md": "# Documentation\n",
+        }
+    )
+
+    result = repo.check()
+    assert result.files_checked == ["app/pay.py"]
+    assert any(f.path == "config.yml" for f in findings_for(result, "WC100"))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import claims, gitdiff
@@ -270,11 +270,28 @@ def run_check(
     changes, has_git = _collect(root, cfg, base, staged, paths, files)
     conflict_findings = []
     if cfg.rule_enabled("WC100") and (rules is None or "WC100" in rules):
-        conflict_findings = list(merge_conflicts(changes))
+        conflict_changes = replace(
+            changes,
+            added_lines={
+                path: lines
+                for path, lines in changes.added_lines.items()
+                if not path.endswith(".py") and not cfg.is_excluded(path)
+            },
+        )
+        conflict_findings = list(merge_conflicts(conflict_changes))
         for f in conflict_findings:
             f.severity = cfg.severity.get(f.rule, f.severity)
 
-    has_python_changes = any(path.endswith(".py") for path in set(changes.added_lines) | changes.deleted_files)
+    changes = replace(
+        changes,
+        added_lines={p: v for p, v in changes.added_lines.items() if p.endswith(".py")},
+        new_files={p for p in changes.new_files if p.endswith(".py")},
+        deleted_files={p for p in changes.deleted_files if p.endswith(".py")},
+        renamed_from={p: v for p, v in changes.renamed_from.items() if p.endswith(".py")},
+        base_sources={p: v for p, v in changes.base_sources.items() if p.endswith(".py")},
+        current_sources={p: v for p, v in changes.current_sources.items() if p.endswith(".py")},
+    )
+    has_python_changes = bool(changes.added_lines or changes.deleted_files)
     # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
     if not include_contracts and not has_python_changes:
         result = CheckResult(root, changes.base, conflict_findings, [], 0.0)
