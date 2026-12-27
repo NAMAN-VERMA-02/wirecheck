@@ -1488,3 +1488,21 @@ def test_cli_option_truncated_evidence_is_unknown():
     verdicts, findings = C.check_report("Added `--verbose`", ev(truncated=True))
     assert [v.status for v in verdicts] == ["unknown"]
     assert findings == []
+def test_absolute_path_matches_changed_file():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad("Updated `/home/me/shop/app/pay.py`.", evidence) == []
+
+
+def test_absolute_path_rejects_different_file():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad("Updated `/home/me/shop/app/other_pay.py`.", evidence) == ["WC601"]
+
+
+def test_absolute_path_rejects_partial_directory_match():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad("Updated `/home/me/shop/myapp/pay.py`.", evidence) == ["WC601"]
+
+
+def test_windows_absolute_path_matches_changed_file():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad(r"Updated `C:\shop\app\pay.py`.", evidence) == []
