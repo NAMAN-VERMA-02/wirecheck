@@ -458,7 +458,10 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
-    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member."""
+    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member.
+
+    Also `obj.x = ...` where `x` is a property with no setter.
+    """
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():
@@ -475,6 +478,58 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        for acc in m.member_stores:
+            if not ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or (cls, acc.attr) in reported:
+                continue
+            owner = _setterless_property_owner(ctx, cls, acc.attr)
+            if owner is None:
+                continue
+            reported.add((cls, acc.attr))
+            o_mod, info = idx.class_info(owner)  # type: ignore[misc]
+            sym = o_mod.symbols.get(f"{info.name}.{acc.attr}")
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}.{acc.attr}` cannot be assigned: `{info.name}.{acc.attr}` "
+                f"({o_mod.path}:{sym.line if sym else info.line}) is a property with no setter",
+                f"Add `@{acc.attr}.setter` to `{info.name}`, or remove this assignment.",
+                f"{cls}.{acc.attr}",
+            )
+
+
+def _setterless_property_owner(ctx: CheckContext, cls: str, attr: str) -> str | None:
+    """The class whose property makes `obj.attr = ...` fail for a `cls` instance, or None if it may work."""
+    idx = ctx.index
+    # "" is nobody's member, so only a fully known class and ancestry answers False.
+    if idx.class_has_member(cls, "") is not False:
+        return None
+    if idx.lookup_member_owner(cls, "__setattr__") or idx.is_mixin(cls):
+        return None
+    owner = None
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        info = idx.class_info(fq)[1]  # type: ignore[index]
+        if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+            return None  # an implementation may use a plain attribute
+        if attr in info.methods or attr in info.class_attrs:
+            if attr not in info.read_only or attr in info.class_attrs:
+                return None
+            owner = owner or fq
+        todo += [base.fq for base in idx.class_bases(fq) if base is not None and base.kind == "class"]
+    for child in idx.descendants(cls):
+        info = idx.class_info(child)[1]  # type: ignore[index]
+        if attr in info.methods or attr in info.class_attrs or "__setattr__" in info.methods:
+            return None  # a subclass may add a setter
+    return owner
 
 
 def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: str, line: int, cls: str) -> Finding:
