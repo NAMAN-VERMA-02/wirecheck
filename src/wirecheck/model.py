@@ -225,6 +225,7 @@ class Module:
     member_accesses: list[MemberAccess] = field(default_factory=list)
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
+    nameerror_guarded: set[tuple[str, int]] = field(default_factory=set)  # (name, line) refs guarded by except NameError
 
     def top_level(self) -> list[Symbol]:
         return [s for s in self.symbols.values() if "." not in s.qualname]

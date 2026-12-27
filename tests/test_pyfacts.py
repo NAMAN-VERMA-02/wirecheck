@@ -429,6 +429,27 @@ def test_attribute_error_probes():
     assert [pyfacts.suppresses_attribute_error(w) for w in withs] == [True, False]
 
 
+@pytest.mark.parametrize(
+    "src, expected",
+    [
+        ("AttributeError", True),
+        ("builtins.AttributeError", True),
+        ("mymodule.AttributeError", False),
+        ("other.Error", False),
+        ("(KeyError, AttributeError)", True),
+        ("(AttributeError, KeyError)", True),
+        ("(build.AttributeError, KeyError)", False),
+        ("(AttributeError, other.Error)", True),
+        ("(mymodule.AttributeError, KeyError)", False),
+        ("None", False),
+    ],
+)
+def test_names_attribute_error(src, expected):
+    """Verify _names_attribute_error correctly distinguishes builtin AttributeError."""
+    node = ast.parse(src, mode="eval").body
+    assert pyfacts._names_attribute_error(node) == expected
+
+
 def test_pytestmark_skips_and_shared_marks_reach_every_test():
     body = ast.parse("pytestmark = [pytest.mark.anyio, pytest.mark.skipif(x, reason='y')]\n").body
     assert pyfacts.pytestmark_skips(body) == ["pytestmark: pytest.mark.skipif"]

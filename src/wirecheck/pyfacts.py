@@ -586,8 +586,14 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
 
 
 def _names_attribute_error(node: ast.expr | None) -> bool:
+    """Check if an exception type or tuple contains AttributeError.
+
+    Matches the bare built-in ``AttributeError`` and the fully-qualified
+    ``builtins.AttributeError``. A custom exception named ``AttributeError`` from
+    another module is NOT treated as the built-in exception.
+    """
     elts = node.elts if isinstance(node, ast.Tuple) else [node]
-    return any(dotted(e).rsplit(".", 1)[-1] == "AttributeError" for e in elts if e is not None)
+    return any(dotted(e) in ("AttributeError", "builtins.AttributeError") for e in elts if e is not None)
 
 
 def catches_attribute_error(node: ast.Try) -> bool:

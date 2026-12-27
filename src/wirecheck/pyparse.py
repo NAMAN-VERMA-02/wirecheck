@@ -20,6 +20,20 @@ from .model import AttrRef, ImportRef, Marker, MemberAccess, Module, NameCall, N
 _SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?:\[([A-Za-z0-9_,\s]+)\])?")
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
+
+
+def _names_name_error(node: ast.expr | None) -> bool:
+    """Check if an exception type or tuple contains NameError.
+
+    Matches the bare built-in ``NameError`` and the fully-qualified
+    ``builtins.NameError``. A custom exception named ``NameError`` from
+    another module (e.g. ``mymodule.NameError``) is NOT treated as the
+    built-in exception.
+    """
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(pyfacts.dotted(e) in ("NameError", "builtins.NameError") for e in elts if e is not None)
+
+
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _DYNAMIC_IMPORT_CALLS = {
@@ -315,6 +329,42 @@ class _Collector(ast.NodeVisitor):
             self.visit(stmt)
         self.class_stack.pop()
 
+    _NESTED_SCOPE_TYPES = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.Lambda,
+        ast.ListComp,
+        ast.SetComp,
+        ast.GeneratorExp,
+        ast.DictComp,
+    )
+
+    def _mark_nameerror_guarded(self, node: ast.AST) -> None:
+        """Mark names at the current scope level that are protected by except NameError.
+
+        Skips names inside nested scopes (functions, classes, lambdas, comprehensions)
+        because those execute later when the nested scope runs, and an outer
+        except NameError does NOT catch NameErrors from within nested scopes.
+
+        Also skips nested try blocks - each try block has its own scope for NameError
+        catching, so an outer except NameError does not protect names inside nested
+        try blocks.
+        """
+        # Don't process nested scopes - their names are checked separately
+        if isinstance(node, self._NESTED_SCOPE_TYPES):
+            return
+        # Don't traverse into nested try blocks - each has its own NameError guard scope
+        if isinstance(node, ast.Try):
+            return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                # Mark this name as guarded by its name and line number
+                self.mod.nameerror_guarded.add((child.id, child.lineno))
+            else:
+                # Recursively process other nodes
+                self._mark_nameerror_guarded(child)
+
     def _record_assign_targets(self, targets: list[ast.expr], line: int, end: int) -> None:
         if self.func_depth or self.class_stack:
             return
@@ -435,9 +485,23 @@ class _Collector(ast.NodeVisitor):
             & {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
             for h in node.handlers
         )
+        # Check if any handler explicitly catches NameError (directly or in a tuple).
+        # Broad `except Exception` / `except BaseException` do NOT count, even though
+        # NameError is a subclass of them at runtime.
+        nameerror_guard = any(
+            h.type is not None and _names_name_error(h.type)
+            for h in node.handlers
+        )
         probes = pyfacts.catches_attribute_error(node)
         self.try_depth += 1
         self.attr_error_depth += probes
+        # Mark top-level (name, line) references in the try body as NameError-guarded.
+        # References inside nested functions, classes, lambdas, comprehensions, or
+        # generator expressions are NOT protected by an outer except NameError -
+        # those execute later when the nested scope runs.
+        if nameerror_guard:
+            for stmt in node.body:
+                self._mark_nameerror_guarded(stmt)
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes

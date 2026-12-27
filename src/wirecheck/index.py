@@ -889,7 +889,10 @@ def _module_from_dict(d: dict) -> Module:
     d["name_calls"] = _Deferred(d["name_calls"], _name_call)
     d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
-    for key in _SET_FIELDS:
+    # Tuple-based set fields need special handling: JSON converts tuples to lists,
+    # so we must convert lists back to tuples before making the set.
+    d["nameerror_guarded"] = {tuple(x) for x in d.get("nameerror_guarded", [])}
+    for key in ("bound_names", "top_bound", "referenced_names", "string_refs", "foreign_attr_stores"):
         d[key] = set(d[key])
     d["suppressions"] = {int(k): set(v) for k, v in d["suppressions"].items()}
     return Module(**d)
@@ -903,6 +906,8 @@ def _module_to_dict(m: Module) -> dict:
     d = asdict(m)
     for key in _SET_FIELDS:
         d[key] = sorted(d[key])
+    # nameerror_guarded is set[tuple[str, int]] - sort by first element (name), then line
+    d["nameerror_guarded"] = sorted(d["nameerror_guarded"])
     for c in d["classes"].values():
         c["class_attrs"] = sorted(c["class_attrs"])
         c["instance_attrs"] = sorted(c["instance_attrs"])

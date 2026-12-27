@@ -334,6 +334,8 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
         for use in m.name_loads:
             if use.name in known or use.name in reported or not ctx.is_new_line(m, use.line):
                 continue
+            if (use.name, use.line) in m.nameerror_guarded:
+                continue
             reported.add(use.name)
             if all_names is None:
                 all_names = {s.name for s in ctx.index.all_symbols()}
