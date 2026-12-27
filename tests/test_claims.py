@@ -46,6 +46,25 @@ All tests pass.
     assert ("tests_pass", "", "") in got
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The test suite is green.",
+        "All tests are now green.",
+        "Tests are all passing.",
+        "Tests: 12 passed, 0 failed.",
+        "I ran the tests and they all pass.",
+    ],
+)
+def test_extracts_additional_test_pass_claims(message):
+    assert ("tests_pass", "", "") in kinds(message)
+
+
+@pytest.mark.parametrize("message", ["The tests should pass.", "2 of 12 tests pass."])
+def test_does_not_extract_hypothetical_or_partial_test_pass_claims(message):
+    assert ("tests_pass", "", "") not in kinds(message)
+
+
 def test_only_the_object_of_the_verb_is_a_claim():
     # `fetch_data` already exists: adding retries *to* it says nothing about it being new.
     assert kinds("Added retries to `fetch_data`") == []

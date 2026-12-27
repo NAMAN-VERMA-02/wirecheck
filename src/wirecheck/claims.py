@@ -436,9 +436,14 @@ _STOP_WORDS = re.compile(
 )
 _TESTS_PASS = re.compile(
     r"\b(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+(now\s+)?(pass(es|ed|ing)?|are\s+passing|succeed\w*|"
-    r"(are\s+)?green)\b|\btest suite pass\w*|\bpytest pass\w*|\ball checks pass\w*",
+    r"(are\s+)?green)\b|\btest suite (?:is\s+)?(?:green|pass\w*)|\bpytest pass\w*|\ball checks pass\w*|"
+    r"\ball tests?\s+(?:are\s+)?(?:now\s+)?(?:pass\w*|green)\b|"
+    r"\btests?:\s*\d+\s+passed(?:\s*,\s*0\s+failed)?\b|"
+    r"\btests?\s+(?:are\s+)?all\s+(?:pass\w*|(?:are\s+)?green)\b|"
+    r"\btests?\s+and\s+they\s+all\s+(?:pass\w*|(?:are\s+)?green)\b",
     re.IGNORECASE,
 )
+_PARTIAL_TESTS_PASS = re.compile(r"\b\d+\s+of\s+\d+\s+tests?\s+pass", re.IGNORECASE)
 _COMPAT = re.compile(
     r"\b(no breaking changes?|non[- ]breaking|backwards?[- ]compatib(le|ility)|fully compatible|"
     r"without breaking (any )?(existing )?(callers|code|api|changes))\b",
@@ -647,7 +652,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
-        if _TESTS_PASS.search(st):
+        if _TESTS_PASS.search(st) and not _PARTIAL_TESTS_PASS.search(st):
             add(Claim("tests_pass", no, st))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:
