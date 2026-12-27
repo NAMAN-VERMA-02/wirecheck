@@ -404,6 +404,38 @@ def test_wc202_method_signature_change(repo):
     assert f.path == "app/api.py" and "strict" in f.message
 
 
+def test_wc202_classmethod_becomes_instance_method(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(self, n):\n        return n\n"
+    caller = "from models import Cart\n\nCart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert (f.path, f.line, f.symbol) == ("use.py", 3, "models.Cart.create")
+    assert "no longer fits" in f.message
+    assert "Cart.create(self, n)" in f.hint and "models.py:2" in f.hint
+
+
+def test_wc202_classmethod_to_instance_keeps_instance_calls(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(self, n):\n        return n\n"
+    caller = "from models import Cart\n\ndef build(cart: Cart):\n    return cart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(cls, n):\n        return n\n"
+    caller = "from models import Cart\n\nCart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "use.py" and "no longer fits" in f.message
+    assert "Cart.create(cls, n)" in f.hint
+
+
 # A property can be accessed as a value, but a converted method must not still be called.
 @pytest.mark.parametrize("new_call", [False, True])
 def test_wc202_method_converted_to_property(tmp_path, new_call):
