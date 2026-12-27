@@ -1464,6 +1464,21 @@ def test_cli_option_usage_is_not_a_claim(message):
     assert not any(c.kind == "cli_option" for c in C.extract_claims(message))
 
 
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("cli.py", "def main(dry_run: bool = False):"),  # Typer
+        ("main.go", 'dry := flag.Bool("dry-run", false, "only print")'),
+        ("main.rs", "    dry_run: bool,"),  # clap
+        ("cli.js", '.option("dry-run", {type: "boolean"})'),  # yargs
+    ],
+)
+def test_cli_option_built_from_a_name_is_unknown(path, line):
+    verdicts, findings = C.check_report("Added a `--dry-run` flag", ev(C.FileDiff(path, added=[line])))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
 def test_cli_option_removed_line_is_not_evidence():
     evidence = ev(C.FileDiff("cli.py", removed=['"--verbose"']))
     assert bad("Added `--verbose`", evidence) == ["WC601"]

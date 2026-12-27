@@ -1340,6 +1340,10 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                 return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
+        # Typer, clap and Go's flag package build the option from a name without the dashes.
+        name = re.escape(claim.target[2:]).replace(r"\-", "[-_]")
+        if re.search(rf"(?<![\w-]){name}(?![\w-])", ev.added_text()):
+            return Verdict(claim, "unknown", f"`{claim.target}` may be built from a name in the change")
         return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
