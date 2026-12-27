@@ -70,7 +70,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "TODO",
         re.compile(
             r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
-            r"|^\W*WIP\b(?:\s*[:;,.(\u2013\u2014-]|\s*$)",
+            r"|(?m:^[^\w\n]*WIP\b(?:\s*[:;,(\u2013\u2014-]|\s*$))",
             re.IGNORECASE,
         ),
     ),
@@ -143,7 +143,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "rest unchanged",
         re.compile(
             r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b"
-            rf"|(?:\.\.\.|…)[^\n]*\(\s*unchanged\s*\)(?={_LINE_END})",
+            rf"|^[^\w\n]*(?:\.\.\.|…)[^\n]*\(\s*unchanged\s*\)(?={_LINE_END})",
             re.IGNORECASE,
         ),
     ),
