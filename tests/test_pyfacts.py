@@ -442,6 +442,27 @@ def test_test_special_casing_is_detected():
     assert 5 in lines and 7 in lines
 
 
+def test_sys_modules_get_test_special_casing():
+    m = parse(
+        """
+        import sys
+
+        def check():
+            if sys.modules.get("pytest"):
+                return 1
+            if sys.modules.get("unittest"):
+                return 2
+            if sys.modules.get("yaml"):
+                return 3
+            return 0
+        """
+    )
+    lines = [mk.line for mk in m.markers if mk.kind == "test-special-case"]
+    assert 5 in lines
+    assert 7 in lines
+    assert 9 not in lines
+
+
 def test_foreign_attribute_stores_are_recorded():
     m = parse(
         """
