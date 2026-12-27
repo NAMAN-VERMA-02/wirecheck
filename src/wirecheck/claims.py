@@ -644,9 +644,9 @@ _TEST_DEF = re.compile(
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
-# Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
 # Python doctest prompts in source files can provide executable examples.
 _PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
+# Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
 _RUST_TEST = re.compile(r"^\s*#\[(?:tokio::)?test\]")
 _DOC_PATH = re.compile(r"(^|/)(docs?|documentation)/|\.(md|rst|adoc|txt)$|(^|/)mkdocs\.ya?ml$", re.IGNORECASE)
 _README = re.compile(r"(^|/)readme(\.\w+)?$", re.IGNORECASE)
