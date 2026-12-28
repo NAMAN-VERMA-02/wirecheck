@@ -28,6 +28,31 @@ class Target:
     is_method: bool = False
 
 
+_BUILTIN_SPECS = {
+    "len": ParamSpec(
+        positional=["obj"],
+        n_required=1,
+        posonly=1,
+    ),
+    "isinstance": ParamSpec(
+        positional=["obj", "classinfo"],
+        n_required=2,
+        posonly=2,
+    ),
+    "getattr": ParamSpec(
+        positional=["obj", "name", "default"],
+        n_required=2,
+        posonly=3,
+    ),
+    "sorted": ParamSpec(
+        positional=["iterable"],
+        n_required=1,
+        posonly=1,
+        kwonly=["key", "reverse"],
+    ),
+}
+
+
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
@@ -107,9 +132,28 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for nc in m.name_calls:
         if not nc.call.checkable:
             continue
+
         target = resolve_name_call(idx, m, nc.callee)
+
+        if (
+            target is None
+            and m.language == "python"
+            and nc.callee in _BUILTIN_SPECS
+            and nc.callee not in m.top_bound
+            and not m.has_star_import
+        ):
+            target = Target(
+                label=nc.callee,
+                spec=_BUILTIN_SPECS[nc.callee],
+                skip_first=False,
+                mode="call",
+                sym=None,
+                fq=f"builtins.{nc.callee}",
+            )
+
         if target is not None:
             yield nc.call, target
+
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
