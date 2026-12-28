@@ -342,7 +342,7 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             )
 
         for patch in m.patch_targets:
-            if patch.in_try or not ctx.is_new_line(m, patch.line):
+            if patch.receiver or patch.in_try or not ctx.is_new_line(m, patch.line):
                 continue
             problem = _missing_patch_target(ctx, patch.target)
             if problem is not None:
@@ -350,7 +350,7 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
 
 
-def _missing_patch_target(ctx: CheckContext, target: str) -> tuple[str, str, str] | None:
+def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
     """(message, hint, missing name) for a `mock.patch` target that does not exist; None if it does or may.
 
     Follows the name one part at a time, through packages, modules, re-exports and classes, and
@@ -374,7 +374,7 @@ def _missing_patch_target(ctx: CheckContext, target: str) -> tuple[str, str, str
             hint = did_you_mean(part, _children(ctx, where)) or "Run `wirecheck map` to see the modules."
             message = f"`{part}` does not exist in `{where}`" if last else f"`{full}` is not a module in this project"
             return message, hint, full
-        if last and hasattr(builtins, part):
+        if last and allow_builtin and hasattr(builtins, part):
             return None  # `patch("app.store.open")` works: mock creates the names of builtins
         ref = idx.resolve_local(mod, part)
         if is_module:
@@ -680,11 +680,30 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
-    Also `obj.x = ...` where `x` is a property with no setter.
+    Also setterless properties and missing names in `patch.object` or `monkeypatch.setattr`.
     """
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():
+        for patch in m.patch_targets:
+            if not patch.receiver or patch.in_try or not ctx.is_new_line(m, patch.line):
+                continue
+            ref = idx.resolve_dotted(m, patch.receiver)
+            if ref is None or not patch.target.isidentifier() or ctx.deps.is_external(ref.fq.split(".")[0]):
+                continue
+            if ref.kind == "class":
+                problem = _missing_class_member(ctx, ref.fq, patch.target)
+            elif ref.kind == "module":
+                package, _, name = ref.fq.rpartition(".")
+                if package and _package_rebinds(ctx, package, name):
+                    continue
+                problem = _missing_patch_target(ctx, f"{ref.fq}.{patch.target}", allow_builtin=not patch.is_setattr)
+            else:
+                continue
+            if problem is not None:
+                message, hint, missing = problem
+                yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
+
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):

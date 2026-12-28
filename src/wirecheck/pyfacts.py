@@ -12,7 +12,7 @@ import re
 from collections import Counter
 from collections.abc import Container
 
-from .model import CallSite, ClassInfo, ImportRef, ParamSpec
+from .model import CallSite, ClassInfo, ImportRef, ParamSpec, PatchTarget
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -1427,20 +1427,41 @@ def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     return False
 
 
-def patch_target(node: ast.Call) -> ast.Constant | None:
-    """The dotted name in `patch("app.store.save")`; None when it is not a plain string or need not exist."""
+def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
+    """The literal name a patch requires to exist. The caller checks imports and shadowing."""
     if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
         return None
-    given = dict(zip(("target", "new", "spec", "create"), node.args, strict=False))
+    setattr_call = callee == "monkeypatch.setattr"
+    object_call = callee.endswith(".object")
+    if setattr_call:
+        params = ("target", "name", "value", "raising")
+    elif object_call:
+        params = ("target", "attribute", "new", "spec", "create")
+    else:
+        params = ("target", "new", "spec", "create")
+    given = dict(zip(params, node.args, strict=False))
     given.update((k.arg, k.value) for k in node.keywords if k.arg)
-    create = given.get("create")
-    if create is not None and not (isinstance(create, ast.Constant) and not create.value):
-        return None  # `create=True`, or a value we cannot read
+    if setattr_call:
+        raising = given.get("raising")
+        if raising is not None and not (isinstance(raising, ast.Constant) and raising.value):
+            return None  # raising=False or unknown
+    else:
+        create = given.get("create")
+        if create is not None and not (isinstance(create, ast.Constant) and not create.value):
+            return None  # create=True or unknown
     target = given.get("target")
+    if setattr_call or object_call:
+        receiver = dotted(target)
+        attr = given.get("name" if setattr_call else "attribute")
+        if not receiver or not isinstance(attr, ast.Constant) or not isinstance(attr.value, str):
+            return None
+        return PatchTarget(attr.value, attr.lineno, receiver=receiver, is_setattr=setattr_call)
     if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
         return None
     parts = target.value.split(".")
-    return target if len(parts) > 1 and all(p.isidentifier() for p in parts) else None
+    if len(parts) > 1 and all(p.isidentifier() for p in parts):
+        return PatchTarget(target.value, target.lineno)
+    return None
 
 
 def is_mocker_patch(callee: str) -> bool:

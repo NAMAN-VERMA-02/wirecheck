@@ -1011,9 +1011,9 @@ class _Collector(ast.NodeVisitor):
         literal_import = self._import_module_literal(node)
         if literal_import is not None:
             self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
-        if (patched := pyfacts.patch_target(node)) is not None and (callee := pyfacts.dotted(func)):
-            may_fail = self.try_depth > 0 or self.patch_error_depth > 0
-            self.patches.append((callee, PatchTarget(patched.value, patched.lineno, in_try=may_fail), self.scope))
+        if (callee := pyfacts.dotted(func)) and (patched := pyfacts.patch_target(node, callee)):
+            patched.in_try = self.try_depth > 0 or self.patch_error_depth > 0
+            self.patches.append((callee, patched, self.scope))
         if fname in ("getattr", "hasattr") and len(node.args) >= 2:
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -1171,12 +1171,16 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         for c, scope in zip(mod.name_calls, collector.call_scopes, strict=True)
         if not scope.hides(c.callee.split(".")[0])
     ]
-    mod.patch_targets = [
-        target
-        for callee, target, scope in collector.patches
-        if pyfacts.is_mocker_patch(callee)
-        or (pyfacts.is_mock_patch(callee, mod.imports) and not scope.hides(callee.split(".")[0]))
-    ]
+    for callee, target, scope in collector.patches:
+        if target.receiver and scope.hides(target.receiver.split(".")[0]):
+            continue
+        patch = callee.removesuffix(".object")
+        if (
+            target.is_setattr
+            or pyfacts.is_mocker_patch(patch)
+            or (pyfacts.is_mock_patch(patch, mod.imports) and not scope.hides(patch.split(".")[0]))
+        ):
+            mod.patch_targets.append(target)
     # `__getattr__, __dir__, _ = lazy.attach(...)` binds it without a definition.
     mod.has_module_getattr = "__getattr__" in mod.symbols or "__getattr__" in mod.top_bound
     if is_test:
