@@ -31,7 +31,7 @@ class Target:
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
-    if sym is None or sym.params is None or not _signature_trusted(sym):
+    if sym is None or sym.params is None or not _signature_trusted(sym, mod):
         return None
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
 
@@ -250,7 +250,7 @@ def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec 
                     continue
                 old_spec = old_info.methods.get(name) if old_info else None
                 old_sym = base.symbols.get(f"{cls}.{name}")
-                if old_spec is None or old_sym is None or not _signature_trusted(old_sym):
+                if old_spec is None or old_sym is None or not _signature_trusted(old_sym, base):
                     continue
                 changed[f"{m.name}.{cls}.{name}"] = sym, old_spec, old_kind
     return changed

@@ -795,7 +795,7 @@ class ProjectIndex:
         if spec is None:
             return None
         sym = mod.symbols.get(f"{info.name}.{name}")
-        if sym is None or not _signature_trusted(sym):
+        if sym is None or not _signature_trusted(sym, mod):
             return None
         return owner, spec, info.method_kinds.get(name, "instance"), sym
 
@@ -815,7 +815,7 @@ class ProjectIndex:
         if "__init__" in info.methods:
             sym = mod.symbols.get(f"{info.name}.__init__")
             spec = info.methods["__init__"]
-            if spec is None or sym is None or not _signature_trusted(sym):
+            if spec is None or sym is None or not _signature_trusted(sym, mod):
                 return None
             return spec, "init"
         bases = self.class_bases(class_fq)
@@ -861,10 +861,44 @@ class ProjectIndex:
         return ParamSpec(), "none"
 
 
-def _signature_trusted(sym: Symbol) -> bool:
+_CONTEXTLIB_DECORATORS = frozenset({"contextmanager", "asynccontextmanager"})
+
+
+def _is_contextlib_decorator(decorator: str, mod: Module | None) -> bool:
+    """True only when `decorator` resolves to `contextlib.contextmanager` or `asynccontextmanager`."""
+    if mod is None:
+        return False
+    if "." not in decorator:
+        if decorator in mod.symbols:
+            return False
+        return any(
+            not imp.in_function
+            and not imp.type_checking
+            and imp.alias == decorator
+            and imp.module == "contextlib"
+            and imp.name in _CONTEXTLIB_DECORATORS
+            for imp in mod.imports
+        )
+    head, tail = decorator.split(".", 1)
+    if tail not in _CONTEXTLIB_DECORATORS or head in mod.symbols:
+        return False
+    return any(
+        not imp.in_function
+        and not imp.type_checking
+        and imp.alias == head
+        and imp.module == "contextlib"
+        and imp.name is None
+        for imp in mod.imports
+    )
+
+
+def _signature_trusted(sym: Symbol, mod: Module | None = None) -> bool:
     """A decorator other than a known signature-preserving one may change what a callable accepts."""
     return all(
-        d in SIGNATURE_PRESERVING_DECORATORS or d.endswith((".setter", ".getter", ".deleter")) for d in sym.decorators
+        d in SIGNATURE_PRESERVING_DECORATORS
+        or d.endswith((".setter", ".getter", ".deleter"))
+        or _is_contextlib_decorator(d, mod)
+        for d in sym.decorators
     )
 
 
