@@ -1814,11 +1814,11 @@ def _verify_symbol_move(claim: Claim, ev: Evidence) -> Verdict:
     if not backed_new:
         if ev.truncated or any(f.status == "renamed" and not f.added and not f.removed for f in new_hits):
             return Verdict(claim, "unknown", "some patches are missing")
-        if any(_word_in(claim.target, "\n".join(f.added)) for f in new_hits):
+        if ref_file := next((f for f in new_hits if _word_in(claim.target, "\n".join(f.added))), None):
             return Verdict(
                 claim,
-                "unbacked",
-                f"`{claim.target}` is referenced in `{new_hits[0].path}`, but no new definition was added",
+                "unknown",
+                f"`{claim.target}` appears in added lines of `{ref_file.path}`, but not as a definition",
             )
         return Verdict(
             claim, "unbacked", f"no new definition of `{claim.target}` in added lines of `{new_hits[0].path}`"

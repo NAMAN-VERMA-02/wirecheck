@@ -1845,9 +1845,30 @@ def test_moved_symbol_without_old_file_requires_new_definition():
     assert bad("Moved `load` to `app/b.py`", ev(new_async)) == []
     assert bad("Moved `Loader` to `app/b.py`", ev(new_class)) == []
     assert bad("Moved `MAX_RETRIES` to `app/b.py`", ev(new_const)) == []
-    assert bad("Moved `load` to `app/b.py`", ev(call_only)) == ["WC601"]
+    (verdict,), findings = C.check_report("Moved `load` to `app/b.py`", ev(call_only))
+    assert verdict.status == "unknown" and findings == []
     assert bad("Moved `load` to `app/b.py`", ev(other_def)) == ["WC601"]
     assert bad("Moved `load` to `app/b.py`", ev(SRC)) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message, diff",
+    [
+        ("Moved `pytest` to `requirements-dev.txt`.", C.FileDiff("requirements-dev.txt", added=["pytest>=8"])),
+        ("Moved `timeout` to `config.yaml`.", C.FileDiff("config.yaml", added=["timeout: 3"])),
+        ("Moved the `ruff` config to `pyproject.toml`.", C.FileDiff("pyproject.toml", added=["[tool.ruff]"])),
+        ("Moved the `load` call to `app/main.py`.", C.FileDiff("app/main.py", added=["    load()"])),
+        ("Moved `retries` to `app/b.py`.", C.FileDiff("app/b.py", added=["        self.retries = 3"])),
+    ],
+)
+def test_moved_non_definition_in_added_destination_lines_is_unknown(message, diff):
+    verdicts, findings = C.check_report(message, ev(diff))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_moved_non_definition_absent_from_destination_stays_unbacked():
+    assert bad("Moved `timeout` to `config.yaml`.", ev(C.FileDiff("config.yaml", added=["port: 8080"]))) == ["WC601"]
 
 
 def test_moved_symbol_with_old_file_verifies_removal_from_old_file():
