@@ -1784,3 +1784,26 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     message = "Bumped requests to 2.32"
     assert ("dependency", "upgrade", "requests") in kinds(message)
     assert not any(c.kind == "version" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Bumped the version from 1.1.0 to 1.2.0", "1.2.0"),
+        ("Updated the version from 2.3.4 to 2.4.0 in pyproject.toml", "2.4.0"),
+        ("Set the version from 1.0.0 to 2.0.0", "2.0.0"),
+    ],
+)
+def test_version_claim_reads_the_old_number_too(message, target):
+    assert ("version", "bump", target) in kinds(message)
+
+
+def test_a_version_claim_does_not_cross_a_full_stop():
+    """The second sentence is a plan, and its number is not the one this change claims."""
+    message = "Bumped the version to 1.1.0. The next release will move to 1.2.0."
+    assert [c.target for c in C.extract_claims(message) if c.kind == "version"] == ["1.1.0"]
+
+
+def test_a_version_from_clause_still_needs_its_number_in_the_change():
+    evidence = ev(C.FileDiff("pyproject.toml", added=['version = "1.1.0"']))
+    assert bad("Bumped the version from 1.1.0 to 1.2.0", evidence) == ["WC601"]

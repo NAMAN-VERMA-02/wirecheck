@@ -831,6 +831,86 @@ def test_wc105_contextlib_suppress_builtins_attribute_error(repo):
 
 
 # WC105 ------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("call", "missing", "suggestion"),
+    [
+        ('monkeypatch.setattr(store, "svae", fake)', "svae", "save"),
+        ('patch.object(Client, "gett")', "gett", "get"),
+        ('monkeypatch.setattr(store.Client, "pign", fake, raising=True)', "pign", "ping"),
+        ('mock.patch.object(store, "svae", create=False)', "svae", "save"),
+    ],
+)
+def test_wc105_missing_patch_attribute(repo, call, missing, suggestion):
+    repo.write(PATCHED).commit("modules")
+    repo.write(
+        {
+            "tests/test_store.py": f"""
+        from unittest import mock
+        from unittest.mock import patch
+        from app import store
+        from app.store import Client
+
+        def test_store(monkeypatch, fake):
+            {call}
+    """
+        }
+    )
+    result = repo.check()
+    (f,) = findings_for(result, "WC105")
+    assert missing in f.message
+    assert suggestion in f.hint
+    assert not findings_for(result, "WC101")
+
+
+def test_wc105_patch_alias_only_on_new_lines_and_from_cache(repo):
+    old = 'from unittest.mock import patch as p\nimport app.store as db\np.object(db, "old")\n'
+    repo.write(PATCHED).write({"tests/test_store.py": old}).commit("existing patch")
+    repo.write({"tests/test_store.py": old + 'p.object(db,\n    "svae")\n'})
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC105")
+        assert f.line == 5 and "save" in f.hint
+
+
+def test_wc105_silent_for_valid_or_uncertain_patch_attributes(repo):
+    repo.write(PATCHED).commit("modules")
+    repo.write(
+        {
+            "tests/test_store.py": """
+        from unittest.mock import patch
+        import os
+        import pytest
+        from app import store, lazy, Net
+        from app.store import Client
+
+        def test_store(monkeypatch, fake, flag, options, name):
+            monkeypatch.setattr(store, "save", fake)
+            patch.object(Client, "ping")
+            monkeypatch.setattr(store, "svae", fake, raising=False)
+            monkeypatch.setattr(Client, "gett", fake, False)
+            patch.object(Client, "gett", create=True)
+            patch.object(store, "svae", fake, None, True)
+            patch.object(store, "svae", create=flag)
+            monkeypatch.setattr(store, "svae", fake, raising=flag)
+            patch.object(Client, "gett", **options)
+            monkeypatch.setattr(store, name, fake)
+            patch.object(Client, f"get{name}")
+            patch.object(store.client, "gett")
+            patch.object(os, "svae")
+            patch.object(lazy, "svae")
+            patch.object(store, "open")
+            patch.object(Net, "make")  # package exports the class, not the module
+            with pytest.raises(AttributeError):
+                patch.object(Client, "gett")
+
+        def test_shadowed(store, patch, monkeypatch, fake):
+            monkeypatch.setattr(store, "svae", fake)
+            patch.object(Client, "gett")
+    """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(
         {

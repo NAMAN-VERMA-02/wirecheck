@@ -667,9 +667,13 @@ _DEP_CLAIM = re.compile(
 _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
 _SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
 # "Bumped the version to 1.2.0": the project's own version, not a package's.
+# "Bumped the version from 1.1.0 to 1.2.0" names the old number first, and its
+# dots end a plain [^.;:] search, so the from-clause is matched as a whole.
 _BUMP_VERSION = re.compile(
     r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
-    r"[^.;:\n]{0,30}?\bversion\b[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
+    r"[^.;:\n]{0,30}?\bversion\b"
+    r"(?:[^.;:\n]{0,10}?\bfrom\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?)?"
+    r"[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
     re.IGNORECASE,
 )
 _NON_PACKAGES = {
