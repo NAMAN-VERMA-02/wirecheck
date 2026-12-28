@@ -64,10 +64,17 @@ class CheckRun:
 
 
 @dataclass
+class GitRun:
+    action: str  # commit | push
+    ok: bool | None  # None when inconclusive
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
+    git_runs: list[GitRun] | None = None  # git commit/push runs; None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
     known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
@@ -395,6 +402,97 @@ def _content_text(content) -> str:
     if isinstance(content, list):
         return "\n".join(_content_text(c.get("text") or c.get("content") or "") for c in content if isinstance(c, dict))
     return ""
+
+
+_GIT_DRY_RUN = _DRY_RUN | {"--dry-run", "-n"}
+_GIT_FAILED = re.compile(
+    r"^(?:fatal|error):|\bfailed to push\b|\bnothing to commit\b|exit code [1-9]",
+    re.I | re.M,
+)
+
+
+def _git_actions_in(command: str) -> list[str]:
+    """Git actions ('commit', 'push') invoked by a shell command."""
+    if "git" not in command:
+        return []
+    try:
+        words = _shell_words(command)
+    except ValueError:
+        return []
+    actions: list[str] = []
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word)
+            continue
+        args = _without_wrappers(args)
+        if args and not _GIT_DRY_RUN.intersection(args):
+            cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if cmd == "git":
+                i = 1
+                while i < len(args) and args[i].startswith("-"):
+                    i += 2 if args[i] in {"-C", "-c"} else 1
+                if i < len(args) and args[i] in {"commit", "push"}:
+                    actions.append(args[i])
+        args = []
+    return actions
+
+
+def read_git_runs(path: str | Path) -> list[GitRun] | None:
+    """Git commit/push runs in the last task of a transcript, or None when incomplete/absent."""
+    git_calls: dict[str, list[str]] = {}
+    git_results: dict[str, bool] = {}
+    incomplete = False
+    has_prompt = False
+    with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
+        for raw in stream:
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except json.JSONDecodeError:
+                incomplete = True
+                continue
+            if not isinstance(entry, dict) or not isinstance(msg := entry.get("message"), dict):
+                continue
+            role, content = entry.get("type"), msg.get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            if (
+                role == "user"
+                and msg.get("role", "user") == "user"
+                and not entry.get("isMeta")
+                and not entry.get("isCompactSummary")
+                and (
+                    isinstance(content, str)
+                    or (
+                        any(b.get("type") == "text" for b in blocks)
+                        and not any(b.get("type") == "tool_result" for b in blocks)
+                    )
+                )
+            ):
+                has_prompt = True
+                incomplete = False
+                git_calls.clear()
+                git_results.clear()
+                continue
+            for c in blocks:
+                if role == "assistant" and c.get("type") == "tool_use":
+                    name, inp, tid = c.get("name"), c.get("input"), str(c.get("id") or "")
+                    if (
+                        isinstance(inp, dict)
+                        and isinstance(name, str)
+                        and name in _SHELL_TOOLS
+                        and (actions := _git_actions_in(str(inp.get("command") or "")))
+                    ):
+                        git_calls[tid] = actions
+                elif c.get("type") == "tool_result":
+                    tid = str(c.get("tool_use_id") or "")
+                    if tid in git_calls:
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        git_results[tid] = not bool(c.get("is_error")) and not _GIT_FAILED.search(text)
+    if incomplete or (not has_prompt and not git_calls):
+        return None
+    return [GitRun(action, git_results.get(tid)) for tid, actions in git_calls.items() for action in actions]
 
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
@@ -912,6 +1010,24 @@ def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_GIT_CLAIM = re.compile(
+    r"(?<!to be )(?<!\bnot )(?<!\bnever )(?<!\bpreviously )(?<!\blast )"
+    r"\b(?P<word>committed|pushed)\b"
+    r"(?!\s+(?:version|code|file|files|change|changes|state|snapshot|history|line|lines)\b)",
+    re.I,
+)
+
+
+def _git_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    out: list[Claim] = []
+    for m in _GIT_CLAIM.finditer(st):
+        if negation and _NEGATION.search(st[: m.start()]):
+            continue
+        action = "commit" if m.group("word").lower() == "committed" else "push"
+        out.append(Claim("git_action", no, st, target=action))
+    return out
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
@@ -941,6 +1057,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
+        for git_claim in _git_claims_in(no, st, negation=negation):
+            add(git_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
@@ -1734,6 +1852,17 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "backed", f"`{last.command}` passed after the last edit")
     if claim.kind == "check_pass":
         return _verify_check(claim, ev.check_runs)
+    if claim.kind == "git_action":
+        if ev.git_runs is None:
+            return Verdict(claim, "unknown", "no transcript or incomplete git history")
+        matching = [r for r in ev.git_runs if r.action == claim.target]
+        if any(r.ok is True for r in matching):
+            return Verdict(claim, "backed", f"`git {claim.target}` ran in the session")
+        if any(r.ok is None for r in matching):
+            return Verdict(claim, "unknown", f"`git {claim.target}` outcome is inconclusive")
+        if matching:
+            return Verdict(claim, "unbacked", f"`git {claim.target}` failed in the session")
+        return Verdict(claim, "unbacked", f"the transcript shows no `git {claim.target}` for this task")
     if claim.kind == "compat":
         if ev.broken_callers:
             f = ev.broken_callers[0]
@@ -1764,6 +1893,7 @@ _LABEL = {
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "check_pass": "a linter or type checker passes",
+    "git_action": "changes were committed or pushed",
     "compat": "nothing breaks",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
@@ -1797,6 +1927,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"dependency:{pkg}@{claim.target2}"
     if claim.kind == "check_pass":
         return f"check_pass:{claim.target}"
+    if claim.kind == "git_action":
+        return f"git:{claim.target}"
     return claim.kind
 
 

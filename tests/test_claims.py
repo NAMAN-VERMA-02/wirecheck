@@ -1786,6 +1786,59 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     assert not any(c.kind == "version" for c in C.extract_claims(message))
 
 
+# --------------------------------------------------- git commit/push claims (#443)
+def test_extracts_committed_and_pushed_claims():
+    got = kinds("I committed the changes and pushed the branch.")
+    assert ("git_action", "", "commit") in got
+    assert ("git_action", "", "push") in got
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Ready to be committed.",
+        "I have not committed anything.",
+        "Compared against the last committed version.",
+        "Ready to be pushed once tests pass.",
+        "I did not push the branch.",
+    ],
+)
+def test_git_near_misses_are_not_claims(message):
+    assert not any(c.kind == "git_action" for c in C.extract_claims(message))
+
+
+def test_git_claims_backed_when_commands_succeed_in_transcript(tmp_path):
+    log = [
+        _user("ship it"),
+        _tool("1", "Bash", {"command": 'git commit -m "fix"'}),
+        _result("1", "[main abc1234] fix\n 1 file changed"),
+        _tool("2", "Bash", {"command": "git push -u origin main"}),
+        _result("2", "To github.com:org/repo.git\n   000..abc  main -> main"),
+    ]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    git_runs = C.read_git_runs(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=git_runs))
+    assert [v.status for v in verdicts] == ["backed", "backed"]
+    assert findings == []
+
+
+def test_git_claims_unbacked_when_transcript_has_no_commit_or_push(tmp_path):
+    log = [_user("ship it"), _tool("1", "Bash", {"command": "git status"}), _result("1", "nothing to commit")]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    git_runs = C.read_git_runs(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=git_runs))
+    assert [v.status for v in verdicts] == ["unbacked", "unbacked"]
+    assert [f.rule for f in findings] == ["WC601", "WC601"]
+
+
+def test_git_claims_unknown_without_transcript():
+    verdicts, findings = C.check_report("I committed the changes and pushed the branch.", ev())
+    assert [v.status for v in verdicts] == ["unknown", "unknown"]
+    assert findings == []
+
+
 @pytest.mark.parametrize(
     "message, target",
     [
