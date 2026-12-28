@@ -209,11 +209,13 @@ class DynamicImport:
 
 @dataclass
 class PatchTarget:
-    """The string that `mock.patch("app.store.save")` replaces."""
+    """A dotted patch target, or an attribute name with a separate receiver."""
 
     target: str
     line: int  # of the string, which may stand below the start of the call
     in_try: bool = False  # inside `try` or `pytest.raises(AttributeError)`: it may fail on purpose
+    receiver: str = ""  # as written, for patch.object and monkeypatch.setattr
+    is_setattr: bool = False
 
 
 @dataclass
