@@ -947,6 +947,21 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
                     qual,
                 )
+            elif (
+                old.test_exact_asserts > new.test_exact_asserts
+                and new.test_weak_asserts > old.test_weak_asserts
+                and new.test_asserts >= old.test_asserts
+            ):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    new.line,
+                    f"test `{qual}` has an assertion that became weaker: an exact check was "
+                    "replaced by `is not None`, a truth check, or `in`",
+                    "Restore the exact expected value, unless the spec changed.",
+                    qual,
+                )
         lost = [old for old in gone if not _renamed_test(ctx, m, old)]
         if lost and not _became_cases(ctx, m, gone):
             for old in lost:
