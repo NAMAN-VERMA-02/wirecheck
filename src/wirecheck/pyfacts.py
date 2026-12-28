@@ -208,6 +208,25 @@ def param_spec(args: ast.arguments) -> ParamSpec:
     )
 
 
+_READS_ALL_LOCALS = {"locals", "vars", "eval", "exec"}
+
+
+def unread_params(node: FunctionNode) -> list[str]:
+    """Named positional or keyword-only parameters that the body never reads.
+
+    Empty when the body can read locals by name (`locals()`, `eval(...)`), and for
+    `self`, `cls` and names with a leading underscore.
+    """
+    body = [n for stmt in node.body for n in ast.walk(stmt)]
+    if any(isinstance(n, ast.Call) and dotted(n.func) in _READS_ALL_LOCALS for n in body):
+        return []
+    read = {n.id for n in body if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    # `x += 1` reads x too, but its target is a Name with Store context
+    read |= {n.target.id for n in body if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)}
+    names = [a.arg for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]]
+    return [n for n in names if n not in read and n not in ("self", "cls") and not n.startswith("_")]
+
+
 def annotation_type(node: ast.expr | None) -> str:
     """The single class an annotation names, as written, or "" when it is not one class."""
     if node is None:

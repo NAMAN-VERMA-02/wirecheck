@@ -209,8 +209,44 @@ def _reported_modules(ctx: CheckContext) -> set[str]:
     return {m.name for m in _new_library_modules(ctx) if _missed_hub(ctx, m) is not None or _unwired_kind(ctx, m)}
 
 
+def _unread_new_params(ctx: CheckContext) -> Iterator[Finding]:
+    """WC301: a parameter that a change adds to an existing function, and the body never reads."""
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or not ctx.is_library(m):
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if (
+                old is None
+                or old.params is None
+                or sym.params is None
+                or sym.kind not in ("function", "method")
+                or old.kind != sym.kind
+                or sym.decorators
+                or sym.stub
+                or sym.is_dunder
+            ):
+                continue
+            if sym.kind == "method" and ctx.index.class_bases(f"{m.name}.{qual.split('.')[0]}"):
+                continue  # may override a method of a base class, which is called from outside
+            before = set(old.params.positional + old.params.kwonly)
+            for param in sym.unread_params:
+                if param in sym.params.positional + sym.params.kwonly and param not in before:
+                    yield finding(
+                        "WC301",
+                        Severity.INFO,
+                        m,
+                        sym.line,
+                        f"`{sym.qualname}` takes a new parameter `{param}` that its body never reads",
+                        f"Use `{param}` in the body, or remove it from the signature.",
+                        sym.qualname,
+                    )
+
+
 def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
-    """WC301: new top-level functions and classes that nothing uses."""
+    """WC301: new top-level functions and classes that nothing uses, and new parameters nothing reads."""
+    yield from _unread_new_params(ctx)
     cfg = ctx.config
     skip = _reported_modules(ctx)
     for m in ctx.changed_modules():

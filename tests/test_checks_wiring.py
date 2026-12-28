@@ -130,6 +130,42 @@ def main():
     assert flagged == {"go"}  # the new caller itself is unused; what it calls is wired
 
 
+def test_wc301_new_parameter_the_body_never_reads(repo):
+    core = dedent(BASE["app/core.py"]).replace(
+        "def format_money(amount, currency):", "def format_money(amount, currency, retries=3):"
+    )
+    repo.write({"app/core.py": core})
+    messages = [f.message for f in findings_for(repo.check(), "WC301")]
+    assert any("`format_money` takes a new parameter `retries`" in m for m in messages), messages
+
+
+@pytest.mark.parametrize(
+    "new_def",
+    [
+        "def format_money(amount, currency, retries=3):\n    return f'{amount} {currency} x{retries}'\n",
+        "@deco\ndef format_money(amount, currency, retries=3):\n    return f'{amount} {currency}'\n",
+        "def format_money(amount, currency, retries=3):\n    return f'{amount} {currency}', locals()\n",
+        "def format_money(amount, currency, _retries=3):\n    return f'{amount} {currency}'\n",
+        "def format_money(amount, currency, retries=3):\n    ...\n",
+        "def format_money(amount, currency, retries=3):\n    retries += 1\n    return f'{amount} {currency}'\n",
+    ],
+    ids=["read in body", "decorated", "locals() reads every name", "leading underscore", "stub body", "augmented assignment reads"],
+)
+def test_wc301_silent_for_parameter_read_or_exempt(repo, new_def):
+    old = 'def format_money(amount, currency):\n    return f"{amount} {currency}"\n'
+    core = dedent(BASE["app/core.py"]).replace(old, new_def)
+    repo.write({"app/core.py": core})
+    assert not [f for f in findings_for(repo.check(), "WC301") if "parameter" in f.message]
+
+
+def test_wc301_silent_for_new_parameter_on_method_that_may_override(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/cart.py": "class Base:\n    pass\n"}).commit()
+    head = "class Base:\n    pass\n\n\nclass Cart(Base):\n    def close(self{}):\n        return 1\n"
+    repo.write({"app/cart.py": head.format("")}).commit()
+    repo.write({"app/cart.py": head.format(", force=False")})
+    assert not [f for f in findings_for(repo.check(), "WC301") if "parameter" in f.message]
+
+
 # WC302 ------------------------------------------------------------------------------
 def test_wc302_new_module_never_imported(repo):
     repo.write({"app/billing.py": "def charge(x):\n    return x\n"})
