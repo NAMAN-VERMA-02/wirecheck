@@ -442,7 +442,9 @@ class _Collector(ast.NodeVisitor):
             )
             if self.mod.is_test and node.name.startswith("test"):
                 sym = self.mod.symbols[qual]
-                sym.test_asserts, sym.test_skips = pyfacts.test_facts(node)
+                sym.test_asserts, sym.test_skips, sym.test_exact_asserts, sym.test_weak_asserts = pyfacts.test_facts(
+                    node
+                )
                 if sym.test_asserts == 0:
                     sym.test_unchecked = pyfacts.unchecked_test(node)
         self._docstring_markers(node)

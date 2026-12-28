@@ -581,8 +581,25 @@ def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
     return ignored
 
 
-def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
-    """(number of meaningful assertions, skip / xfail markers) for a test function.
+def _assertion_strength(test: ast.expr) -> str:
+    """ "exact" for `==`, "weak" for `is not None` / a truth check / `in`, else ""."""
+    if isinstance(test, ast.BoolOp):
+        kinds = {_assertion_strength(v) for v in test.values}
+        return "exact" if "exact" in kinds else "weak" if kinds == {"weak"} else ""
+    if isinstance(test, ast.Compare):
+        if any(isinstance(op, ast.Eq) for op in test.ops):
+            return "exact"
+        weak_ops = (ast.IsNot, ast.In)
+        if any(isinstance(op, weak_ops) for op in test.ops):
+            return "weak"
+        return ""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _assertion_strength(test.operand) if isinstance(test.operand, ast.Compare) else "weak"
+    return "weak"
+
+
+def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
+    """(meaningful assertions, skip / xfail markers, exact assertions, weak assertions).
 
     A skip in the body that only runs inside an `if` is marked as `if: pytest.skip`.
     """
@@ -598,7 +615,7 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         for sub in _walk_own(branch.body + branch.orelse)
     }
     ignored = _unreachable_assertions(node.body)
-    asserts = 0
+    asserts = exact = weak = 0
     for sub in _walk_own(node.body):
         if id(sub) in ignored:
             continue
@@ -608,6 +625,9 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
             if isinstance(test, ast.Constant) and bool(test.value):
                 continue  # `assert True` proves nothing
             asserts += 1
+            kind = _assertion_strength(test)
+            exact += kind == "exact"
+            weak += kind == "weak"
         elif isinstance(sub, ast.Raise):
             exc = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
             name = dotted(exc)
@@ -620,9 +640,11 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
                 skips.append(prefix + (name or last))
             elif last.startswith("assert") or last in ("raises", "warns", "fail", "expect"):
                 asserts += 1
+                exact += last in ("assertEqual", "assertDictEqual", "assertListEqual", "assertTupleEqual")
+                weak += last in ("assertTrue", "assertIn", "assertIsNotNone")
         elif isinstance(sub, ast.withitem):
             pass
-    return asserts, skips
+    return asserts, skips, exact, weak
 
 
 def param_cases(decorators: list[ast.expr]) -> int:
