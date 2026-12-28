@@ -627,8 +627,11 @@ _STOP_WORDS = re.compile(
     re.IGNORECASE,
 )
 _TESTS_PASS = re.compile(
-    r"\b(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+(now\s+)?(pass(es|ed|ing)?|are\s+passing|succeed\w*|"
-    r"(are\s+)?green)\b|\btest suite pass\w*|\bpytest pass\w*|\ball checks pass\w*",
+    r"\b(?P<partial>\d+\s+of\s+)?(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+"
+    r"(now\s+)?(pass(es|ed|ing)?|are\s+(all\s+)?passing|succeed\w*|(are\s+(now\s+)?)?green)\b"
+    r"|\btest suite (pass\w*|is green\b)|\bpytest pass\w*|\ball checks pass\w*"
+    r"|\btests:\s*\d+\s+passed,\s*0\s+failed\b"
+    r"|\btests\s+and\s+they\s+all\s+pass\b",
     re.IGNORECASE,
 )
 _COMPAT = re.compile(
@@ -938,7 +941,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
-        if _TESTS_PASS.search(st):
+        # A partial count like "2 of 12 tests pass" says nothing about the whole suite.
+        if any(not m["partial"] for m in _TESTS_PASS.finditer(st)):
             add(Claim("tests_pass", no, st))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:

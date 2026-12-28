@@ -1784,3 +1784,21 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     message = "Bumped requests to 2.32"
     assert ("dependency", "upgrade", "requests") in kinds(message)
     assert not any(c.kind == "version" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("The test suite is green.", True),
+        ("All tests are now green.", True),
+        ("Tests are all passing.", True),
+        ("Tests: 12 passed, 0 failed.", True),
+        ("I ran the tests and they all pass.", True),
+        ("The tests should pass.", False),
+        ("2 of 12 tests pass.", False),
+        ("Tests: 12 passed, 1 failed.", False),
+        ("12 tests pass.", True),
+    ],
+)
+def test_tests_pass_phrasing(message, expected):
+    assert (("tests_pass", "", "") in kinds(message)) is expected
