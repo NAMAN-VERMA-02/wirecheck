@@ -652,6 +652,70 @@ def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
     assert "`misspeled`" in f.message
 
 
+def test_wc104_read_before_the_line_that_sets_the_local(repo):
+    repo.write({"app/api.py": "def total():\n    print(price)\n    price = 3\n    return price\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here, before the line that gives it a value" in f.message
+    assert "line 3" in f.hint
+
+
+def test_wc104_read_before_a_conditional_assignment(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def total(flag):
+                    print(price)
+                    if flag:
+                        price = 3
+                    return price
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here" in f.message
+    assert "line 4" in f.hint
+
+
+def test_wc104_one_finding_for_a_name_read_twice_before_its_local(repo):
+    repo.write(
+        {"app/api.py": "def total():\n    first = price\n    second = price\n    price = 3\n    return first, second\n"}
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here" in f.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def total():\n    price = 3\n    return price\n",
+        "def total(items):\n    for item in items:\n        print(price)\n        price = item\n",
+        "def total():\n    try:\n        print(price)\n        price = 3\n    except OSError:\n        pass\n",
+        "def total():\n    def show():\n        return price\n    price = 3\n    return show\n",
+        "def total(price):\n    print(price)\n    price = 3\n    return price\n",
+        "PRICE = 0\n\n\ndef total():\n    print(PRICE)\n    global PRICE\n    PRICE = 3\n",
+        "print(price)\nprice = 3\n",
+        "def total():\n    try:\n        return price\n    except NameError:\n        price = 3\n    return price\n",
+        "def outer():\n    price = 1\n\n    def inner():\n        return price\n    return inner\n",
+        "def total(items):\n    return [price for price in items]\n",
+    ],
+    ids=[
+        "assigned first",
+        "assigned in a loop",
+        "read inside a try",
+        "read in a nested function",
+        "parameter",
+        "global name",
+        "module level",
+        "guarded by except NameError",
+        "local of the enclosing function",
+        "comprehension variable",
+    ],
+)
+def test_wc104_silent_when_a_local_binding_may_already_hold_the_name(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC104")
+
+
 # A name that a function binds itself is not the module of that name.
 @pytest.mark.parametrize(
     "body",
