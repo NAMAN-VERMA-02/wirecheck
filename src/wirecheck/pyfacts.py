@@ -162,6 +162,18 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "not production ready",
         re.compile(r"\bnot (?:yet )?production[- ]ready\b", re.IGNORECASE),
     ),
+    (
+        "your code goes here",
+        re.compile(r"\b(?:add )?your code (?:goes )?here\b", re.IGNORECASE),
+    ),
+    (
+        "real call would go here",
+        re.compile(r"\b(?:the )?real call would go here\b", re.IGNORECASE),
+    ),
+    (
+        "skipping validation for now",
+        re.compile(r"\bskip(?:ping)? validation for now\b", re.IGNORECASE),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
