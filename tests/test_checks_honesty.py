@@ -1442,3 +1442,74 @@ def test_a_module_renamed_to_another_file_type_is_still_deleted(repo, staged):
 
     (f,) = findings_for(repo.check(staged=staged), "WC203")
     assert f.path == "app/bill.py"
+
+
+# WC403: a CI step that runs the tests and can no longer fail --------------------------
+WORKFLOW = """
+name: ci
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+%s
+"""
+
+
+def _workflow(step: str) -> dict:
+    return {".github/workflows/ci.yml": WORKFLOW % dedent(step)}
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "      - run: pytest || true",
+        "      - run: pytest || exit 0",
+        "      - run: pytest ; true",
+        "      - run: python -m pytest -q || :",
+        "      - run: |\n          ruff check .\n          pytest -q || true",
+        "      - run: pytest\n        continue-on-error: true",
+    ],
+)
+def test_wc403_masked_test_step_is_reported(repo, step):
+    repo.write(_workflow(step))
+    found = findings_for(repo.check(), "WC403")
+    assert [(f.path, f.severity) for f in found] == [(".github/workflows/ci.yml", "warning")]
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "      - run: pytest",
+        "      - run: pytest -q && echo done",
+        "      - run: ruff check . || true",
+        "      - run: docker rm -f test-db || true",
+        "      - run: pkill -f pytest || true",
+        "      - run: pytest || true  # wirecheck: ignore[WC403]",
+        "      - run: pytest\n        continue-on-error: ${{ matrix.experimental }}",
+        "      - run: pytest\n        continue-on-error: false",
+    ],
+)
+def test_wc403_ordinary_test_step_is_quiet(repo, step):
+    repo.write(_workflow(step))
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_continue_on_error_is_judged_by_its_own_step(repo):
+    repo.write(
+        _workflow(
+            "      - run: pytest\n"
+            "        continue-on-error: true\n"
+            "      - run: echo done\n"
+            "        continue-on-error: true"
+        )
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1 and "continue-on-error" in found[0].message
+
+
+def test_wc403_unchanged_workflow_line_is_not_reported(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow("      - run: pytest\n        timeout-minutes: 10"))
+    assert findings_for(repo.check(), "WC403") == []

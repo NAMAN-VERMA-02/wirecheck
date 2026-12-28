@@ -1703,3 +1703,84 @@ def test_engine_reports_a_false_linter_claim(tmp_path):
     log = [_user("fix it"), _tool("1", "Bash", {"command": "ruff check ."}), _result("1", _RUFF_BAD, True)]
     (f,) = findings_for(repo.check(transcript=_transcript(tmp_path, *log, _say("ruff passes."))), "WC602")
     assert "`ruff`" in f.message and "linter" in f.hint and f.symbol == "check_pass:ruff"
+
+
+# ------------------------------------------------------- version claims (#273)
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Bumped the version to 1.2.0", "1.2.0"),
+        ("Updated the version to 2.0.1 in pyproject.toml", "2.0.1"),
+        ("Set the version to 3.4.5.", "3.4.5"),
+        ("Bumped the package version to `1.10.0`", "1.10.0"),
+        ("raised the version to 0.6.0", "0.6.0"),
+    ],
+)
+def test_version_claim_extraction(message, target):
+    assert ("version", "bump", target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "We did not bump the version to 1.2.0",
+        "The version is 1.2.0",
+        "See the version 1.2.0 notes",
+        "Will bump the version to 1.2.0",
+    ],
+)
+def test_version_statement_is_not_a_claim(message):
+    assert not any(c.kind == "version" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("pyproject.toml", 'version = "1.2.0"'),
+        ("package.json", '  "version": "1.2.0",'),
+        ("setup.cfg", "version = 1.2.0"),
+        ("src/app/__init__.py", '__version__ = "1.2.0"'),
+        ("chart/values.yaml", "tag: v1.2.0"),
+    ],
+)
+def test_version_claim_backed(path, line):
+    verdicts, findings = C.check_report("Bumped the version to 1.2.0", ev(C.FileDiff(path, added=[line])))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'version = "11.2.0"',
+        'version = "1.2.01"',
+        'version = "1.2.0rc1"',
+    ],
+)
+def test_version_claim_requires_the_exact_number(line):
+    evidence = ev(C.FileDiff("pyproject.toml", added=[line]))
+    assert bad("Bumped the version to 1.2.0", evidence) == ["WC601"]
+
+
+def test_version_claim_names_the_number_the_change_adds():
+    evidence = ev(C.FileDiff("pyproject.toml", added=['version = "1.2.1"']))
+    verdicts, _ = C.check_report("Bumped the version to 1.2.0", evidence)
+    assert [v.status for v in verdicts] == ["unbacked"]
+    assert "1.2.1" in verdicts[0].evidence
+
+
+def test_version_claim_removed_line_is_not_evidence():
+    evidence = ev(C.FileDiff("pyproject.toml", removed=['version = "1.2.0"']))
+    assert bad("Bumped the version to 1.2.0", evidence) == ["WC601"]
+
+
+def test_version_claim_truncated_evidence_is_unknown():
+    verdicts, findings = C.check_report("Bumped the version to 1.2.0", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
+    message = "Bumped requests to 2.32"
+    assert ("dependency", "upgrade", "requests") in kinds(message)
+    assert not any(c.kind == "version" for c in C.extract_claims(message))

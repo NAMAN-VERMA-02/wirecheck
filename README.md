@@ -355,7 +355,7 @@ The brackets take rule ids and names, such as `ignore[unknown-member]`.
 
 ## 🚧 Limits
 
-* Python only for now. In Jupyter notebooks only WC101 (imports) is checked. TypeScript is next: [the design](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/TYPESCRIPT.md).
+* Python only for now. In Jupyter notebooks only WC101 (imports) and WC103 (names of a module) are checked. TypeScript is next: [the design](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/TYPESCRIPT.md).
 * It does not decide whether the logic is right. Tests do that.
 * It is no wall against an agent that wants to cheat. An agent with a shell can also edit its own hook settings. The
   hooks are there for honest mistakes, the check on the pull request is harder to get around.

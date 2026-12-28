@@ -558,7 +558,7 @@ def _check_runs(
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option
+    kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -656,6 +656,7 @@ _DEP_VERB = (
     r"bump(?:s|ed|ing)?|downgrad(?:e|es|ed|ing)|pinn?(?:s|ed|ing)?)"
 )
 _DEP_VER = r"v?(\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?)"
+_DEP_VER_TOKEN = re.compile(r"(?<![\w.])v?\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.]+)?(?![\w.])")
 _DEP_CLAIM = re.compile(
     rf"\b({_DEP_VERB})\s+"
     r"`?(@?[A-Za-z0-9][A-Za-z0-9_./-]*)`?\s+"
@@ -665,6 +666,12 @@ _DEP_CLAIM = re.compile(
 )
 _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
 _SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
+# "Bumped the version to 1.2.0": the project's own version, not a package's.
+_BUMP_VERSION = re.compile(
+    r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
+    r"[^.;:\n]{0,30}?\bversion\b[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
+    re.IGNORECASE,
+)
 _NON_PACKAGES = {
     "version",
     "project",
@@ -824,6 +831,17 @@ _CHECK_SCOPE = re.compile(
 )
 
 
+def _version_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that the project's own version was raised to a number."""
+    out: list[Claim] = []
+    for m in _BUMP_VERSION.finditer(st):
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", st[: m.start()])[-1]
+        if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:never|neither|nor)\b", clause, re.I)):
+            continue
+        out.append(Claim("version", no, st, verb="bump", target=m.group(1)))
+    return out
+
+
 def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     """Claims that ruff, mypy, "lint" or "type checks" passed. "No type errors" is not a negation."""
     if re.search(r"`ruff clean`", st, re.I):  # a command that empties its cache
@@ -912,6 +930,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         # Dependency claims handle negation per match so a negated second claim doesn't drop the first.
         for dep_claim in _dep_claims_in(no, st, negation=negation):
             add(dep_claim)
+        for version_claim in _version_claims_in(no, st, negation=negation):
+            add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
@@ -1652,6 +1672,16 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if re.search(rf"(?<![\w-]){name}(?![\w-])", ev.added_text()):
             return Verdict(claim, "unknown", f"`{claim.target}` may be built from a name in the change")
         return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
+    if claim.kind == "version":
+        pattern = re.compile(rf"(?<![\w.])v?{re.escape(claim.target)}(?![\w.])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        others = sorted({v for v in _DEP_VER_TOKEN.findall(ev.added_text()) if v != claim.target})
+        hint = f"; the change adds {', '.join(f'`{v}`' for v in others[:3])}" if others else ""
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change" + hint)
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
         paths = "\n".join(f.path for f in files)
@@ -1720,6 +1750,7 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
 
 _LABEL = {
     "cli_option": "CLI option claim",
+    "version": "the version was raised",
     "tests": "tests were added",
     "docs": "documentation was updated",
     "file": "a file was changed",
@@ -1752,6 +1783,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"symbol:{claim.verb}:{claim.target}"
     if claim.kind == "cli_option":
         return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "version":
+        return f"version:{claim.target}"
     if claim.kind == "dependency":
         pkg = claim.target if _is_go_module(claim.target) else normalise(claim.target)
         return f"dependency:{pkg}@{claim.target2}"
