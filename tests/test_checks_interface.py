@@ -1343,3 +1343,58 @@ def test_wc202_lost_contextmanager_is_found_from_a_warm_cache(tmp_path):
     repo = _lose_manager(tmp_path, caller)
     for _ in range(2):  # the second run reads the parsed modules back from the cache
         assert len(findings_for(repo.check(use_cache=True), "WC202")) == 1
+
+
+# WC203: deleted or renamed methods ----------------------------------------------------
+def test_wc203_deleted_method_still_called_in_other_file(tmp_path):
+    old = "class Repo:\n    def all_rows(self):\n        return [1]\n"
+    new = "class Repo:\n    pass\n"
+    caller = "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "app/api.py" and f.symbol == "app.db.Repo.all_rows"
+    assert "removes" in f.message
+
+
+def test_wc203_renamed_method_still_called_names_new_method_in_hint(tmp_path):
+    old = "class Repo:\n    def all_rows(self):\n        return [1, 2]\n"
+    new = "class Repo:\n    def every_row(self):\n        return [1, 2]\n"
+    caller = "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "app/api.py" and f.symbol == "app.db.Repo.all_rows"
+    assert "every_row" in f.message and "every_row" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "caller"),
+    [
+        # base class still defines the method
+        (
+            "class Base:\n    def all_rows(self):\n        return [1]\n\n\n"
+            "class Repo(Base):\n    def all_rows(self):\n        return [2]\n",
+            "class Base:\n    def all_rows(self):\n        return [1]\n\n\nclass Repo(Base):\n    pass\n",
+            "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n",
+        ),
+        # subclass still defines the method
+        (
+            "class Repo:\n    def all_rows(self):\n        return [1]\n\n\n"
+            "class Sub(Repo):\n    def all_rows(self):\n        return [2]\n",
+            "class Repo:\n    pass\n\n\nclass Sub(Repo):\n    def all_rows(self):\n        return [2]\n",
+            "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n",
+        ),
+        # unknown receiver type
+        (
+            "class Repo:\n    def all_rows(self):\n        return [1]\n",
+            "class Repo:\n    pass\n",
+            "def run(repo):\n    return repo.all_rows()\n",
+        ),
+    ],
+    ids=["base-has-method", "subclass-has-method", "unknown-type"],
+)
+def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, old, new, caller):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    assert not findings_for(repo.check(), "WC203")

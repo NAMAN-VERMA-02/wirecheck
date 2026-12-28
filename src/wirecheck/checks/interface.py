@@ -719,10 +719,64 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203: calls to methods that the change deleted or renamed."""
+    idx = ctx.index
+    gone: dict[str, dict[str, str]] = {}  # method name -> {class_fq: new_method_name or ""}
+    for path in ctx.changes.changed_files:
+        m = idx.module_at(path)
+        if m is None or m.parse_error or not m.importable:
+            continue
+        for s in ctx.removed_symbols(path):
+            if "." not in s.qualname or s.kind != "method":
+                continue
+            cls_qname, _, method_name = s.qualname.rpartition(".")
+            cls_fq = f"{m.name}.{cls_qname}"
+            if idx.class_has_member(cls_fq, method_name) is not False:
+                continue
+            new_qual = ctx.renamed_to(path, s)
+            new_name = new_qual.rsplit(".", 1)[-1] if new_qual.rpartition(".")[0] == cls_qname else ""
+            gone.setdefault(method_name, {})[cls_fq] = new_name
+    if not gone:
+        return
+    for m in idx.every_module():
+        if m.parse_error:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for acc in m.member_accesses:
+            if acc.call is None or acc.call.expects_error or acc.attr not in gone or ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or idx.class_has_member(cls, acc.attr) is not False:
+                continue
+            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+                continue
+            owners = gone[acc.attr]
+            owner = cls if cls in owners else next((b for b in _ancestors(idx, cls) if b in owners), None)
+            if owner is None or (acc.line, acc.attr) in reported:
+                continue
+            reported.add((acc.line, acc.attr))
+            yield _dangling(m, acc.line, owner, acc.attr, owners[owner])
+
+
+def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is not None and base.kind == "class":
+                yield base.fq
+                todo.append(base.fq)
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols and modules that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
     yield from _still_started(ctx)
+    yield from _dangling_methods(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
