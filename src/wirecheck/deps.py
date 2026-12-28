@@ -867,6 +867,19 @@ class DependencyOracle:
                         out.add(normalise(name))
         return out
 
+    @cached_property
+    def maturin_modules(self) -> set[str]:
+        """Explicit native module names whose exports Python source cannot describe."""
+        names: set[str] = set()
+        for files in self._manifests:
+            with contextlib.suppress(tomllib.TOMLDecodeError):
+                tool = tomllib.loads(files.get("pyproject.toml", "")).get("tool")
+                maturin = tool.get("maturin") if isinstance(tool, dict) else None
+                name = maturin.get("module-name") if isinstance(maturin, dict) else None
+                if isinstance(name, str) and all(part.isidentifier() for part in name.split(".")):
+                    names.add(name)
+        return names
+
     def min_python(self, path: str) -> tuple[int, int] | None:
         """The oldest Python that the project of the file at `path` says it runs on."""
         for folder in PurePosixPath(path).parents:

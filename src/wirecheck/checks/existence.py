@@ -232,7 +232,7 @@ def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
     """True when some file that may be `dotted` defines `name`, or has `name` as a submodule."""
     idx = ctx.index
     submodule = f"{dotted}.{name}"
-    if files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
+    if submodule in ctx.deps.maturin_modules or files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
         return True
     for path in files_for_module(ctx, dotted):
         mod = idx.module_at(path)
@@ -243,6 +243,8 @@ def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
 
 def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     """A module we cannot judge: it may be a third-party library of the same name, or generated."""
+    if dotted in ctx.deps.maturin_modules:
+        return True  # compiled by Maturin, with unknown exports
     top = dotted.split(".")[0]
     if ctx.deps.is_external(top):
         return True  # e.g. a Home Assistant integration named after the library it wraps

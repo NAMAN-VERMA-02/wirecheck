@@ -112,6 +112,46 @@ def test_wc101_missing_module_next_to_a_cython_one(repo, code):
     assert "slow" in f.message
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app._native import parse\nparse()\n",
+        "from ._native import parse\nparse()\n",
+        "from app import _native\n_native.parse()\n",
+        "import app._native\napp._native.parse()\n",
+        "import importlib\nimportlib.import_module('app._native')\n",
+    ],
+)
+def test_wc101_silent_for_maturin_module(repo, code):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.maturin]\nmodule-name = "app._native"\n'})
+    repo.commit("maturin")
+    repo.write({"app/api.py": code})
+    assert not {"WC101", "WC103"} & set(repo.rules())
+
+
+def test_wc101_maturin_does_not_hide_missing_module_next_to_it(repo):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.maturin]\nmodule-name = "app._native"\n'})
+    repo.commit("maturin")
+    repo.write({"app/api.py": "from app._nativ import parse\nfrom app import missing\n"})
+    findings = findings_for(repo.check(), "WC101")
+    assert len(findings) == 2
+    assert any("app._nativ" in f.message for f in findings)
+    assert any("missing" in f.message for f in findings)
+
+
+def test_wc101_maturin_reads_staged_manifest(repo):
+    repo.write(
+        {
+            "pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.maturin]\nmodule-name = "app._native"\n',
+            "app/api.py": "from app import _native\n",
+        }
+    )
+    repo.git("add", "-A")
+    repo.write({"pyproject.toml": BASE["pyproject.toml"]})
+    assert not findings_for(repo.check(staged=True), "WC101")
+    assert findings_for(repo.check(), "WC101")
+
+
 def test_wc101_module_name_in_the_wrong_case(repo):
     # Windows and macOS open app/users.py for app/Users.py, but Python does not import it
     repo.write({"app/api.py": "from app import Users\n\nUsers.find(1)\n"})
