@@ -21,6 +21,8 @@
   one that another copy of the module defines, such as a file next to a script (#279).
 
 **Catches more**
+- WC104 reports a local variable that is read above every line that sets it, so it raises
+  `UnboundLocalError` (#411).
 - WC401 warns when the real body of an existing function became a single `return` of a constant, such as
   `return True` (#106).
 
