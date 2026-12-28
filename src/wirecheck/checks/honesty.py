@@ -681,14 +681,13 @@ def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
                 if isinstance(t, ast.Name) and t.id in _COLLECT_IGNORE_NAMES:
                     target_name = t.id
                     value_node = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id in _COLLECT_IGNORE_NAMES:
-                target_name = node.target.id
-                value_node = node.value
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            if node.target.id in _COLLECT_IGNORE_NAMES:
-                target_name = node.target.id
-                value_node = node.value
+        elif (
+            isinstance(node, (ast.AnnAssign, ast.AugAssign))
+            and isinstance(node.target, ast.Name)
+            and node.target.id in _COLLECT_IGNORE_NAMES
+        ):
+            target_name = node.target.id
+            value_node = node.value
         if target_name is None or value_node is None:
             continue
         if isinstance(value_node, (ast.List, ast.Tuple, ast.Set)):
