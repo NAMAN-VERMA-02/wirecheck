@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 from ..deps import _NEWER_STDLIB
-from ..gitdiff import ChangeSet, decode_text
+from ..gitdiff import ChangeSet, decode_source, decode_text
 from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
@@ -35,6 +35,18 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "reveal_type",
     "reveal_locals",
 }
+
+_DATABRICKS_NAMES = frozenset(
+    {
+        "spark",
+        "sc",
+        "dbutils",
+        "display",
+        "displayHTML",
+        "sqlContext",
+        "table",
+    }
+)
 
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
@@ -635,16 +647,33 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
 _NAME_INJECTORS = {"builtins", "modules", "f_globals", "global_enum", "_convert_"}
 
 
+def _is_databricks_notebook(ctx: CheckContext, m: Module) -> bool:
+    """Whether the module starts with `# Databricks notebook source`."""
+    source = ctx.changes.current_sources.get(m.path) if ctx.changes.staged else None
+    if source is None:
+        if ctx.changes.root is None:
+            return False
+        try:
+            source = decode_source((ctx.changes.root / m.path).read_bytes())
+        except OSError:
+            return False
+    first_line = source.partition("\n")[0].rstrip("\r ")
+    return first_line == "# Databricks notebook source"
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
-        known = m.bound_names | _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        builtins_ = _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        if _is_databricks_notebook(ctx, m):
+            builtins_ = builtins_ | _DATABRICKS_NAMES
+        known = m.bound_names | builtins_
         loads: list[NameUse | HiddenUse] = [u for u in m.name_loads if u.name not in known]
         if not _NAME_INJECTORS & m.referenced_names:
-            loads += [u for u in m.hidden_loads if u.name not in _BUILTIN_NAMES and u.name != "_"]
+            loads += [u for u in m.hidden_loads if u.name not in builtins_]
         reported: set[str] = set()
         for use in loads:
             if use.name in reported or not ctx.is_new_line(m, use.line):

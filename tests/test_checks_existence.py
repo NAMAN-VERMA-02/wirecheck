@@ -1138,3 +1138,38 @@ def test_wc105_after_super_is_silent_when_the_name_exists_or_cannot_be_known(rep
     extra = "class Extra:\n    def totl(self):\n        return 1\n"
     repo.write({"app/cart.py": f"import ext\n\n\n{SUPER_CART}\n\n{extra}\n\n{code}"})
     assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc104_databricks_notebook_globals_are_silent(repo):
+    repo.write(
+        {
+            "app/nb.py": (
+                "# Databricks notebook source\n"
+                'df = spark.table("orders")\n'
+                "display(df)\n"
+                'displayHTML("<b>ok</b>")\n'
+                "sc.version\n"
+                "dbutils.fs.ls('/')\n"
+                'sqlContext.sql("SELECT 1")\n'
+                'table("orders")\n'
+                "nope()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert f.symbol == "nope"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'df = spark.table("orders")\ndisplay(df)\n',
+        '# Databricks notebook\ndf = spark.table("orders")\ndisplay(df)\n',
+        'x = 1\n# Databricks notebook source\ndf = spark.table("orders")\n',
+    ],
+    ids=["no-header", "partial-header", "header-on-line-2"],
+)
+def test_wc104_databricks_near_misses_still_report(repo, code):
+    repo.write({"app/nb.py": code})
+    symbols = {f.symbol for f in findings_for(repo.check(), "WC104")}
+    assert "spark" in symbols
