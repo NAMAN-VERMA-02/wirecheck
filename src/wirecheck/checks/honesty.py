@@ -703,7 +703,7 @@ def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
 
 
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
-    for path in sorted(ctx.changes.current_sources):
+    for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
         new_text = _read_text(ctx, path, base=False)
         if new_text is None:
