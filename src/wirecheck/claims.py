@@ -561,10 +561,11 @@ class Claim:
     kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
-    verb: str = ""  # add | remove | rename | change
+    verb: str = ""  # add | remove | rename | change | move
     target: str = ""  # file path, symbol name, doc kind, or ruff | mypy | lint | types
-    target2: str = ""  # rename: new name
+    target2: str = ""  # rename: new name; move: destination path; dependency: version
     count: int | None = None
+    source: str = ""  # move: optional source file path
 
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -592,6 +593,7 @@ _ADD = r"(?:add(?:s|ed|ing)?|extract(?:s|ed)?|creat(?:e|es|ed|ing)|introduc(?:e|
 _CHANGE = r"(?:updat(?:e|es|ed|ing)|modif(?:y|ies|ied)|chang(?:e|es|ed)|edit(?:s|ed)?|extend(?:s|ed)?|refactor(?:s|ed)?|revis(?:e|es|ed)|rewr(?:ite|ote|itten)|expand(?:s|ed)?|improv(?:e|es|ed)|document(?:s|ed)?)"
 _REMOVE = r"(?:remov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|dropp?(?:s|ed)?|eliminat(?:e|es|ed))"
 _RENAME = r"(?:renam(?:e|es|ed|ing))"
+_MOVE = r"(?:mov(?:e|es|ed|ing))"
 
 _TESTS = re.compile(
     rf"\b({_ADD}|{_CHANGE})\b(?:\s+\w+){{0,4}}?\s+(?:(\d+)\s+)?(?:new\s+)?(?:\w+\s+)?"
@@ -905,13 +907,149 @@ def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_MOVE_LEAD = re.compile(
+    r"^\s*(?:(?:the|a|new|target|destination|old|original|source)\s+){0,2}"
+    r"(?:(?:file|module|script|folder|directory|dir)\s+)?",
+    re.IGNORECASE,
+)
+_DIR_PATH = re.compile(r"`?((?:[\w.@-]+/)+)`?(?!\.\.|[\w/-]|\.\w)")
+_MOVE_MARKERS = re.compile(r"\b(?:from|out\s+of|to|into)\b|->|→", re.IGNORECASE)
+_MOVE_PARTICLE = re.compile(r"^\s*(?:on|ahead|forward|away|back)\b", re.IGNORECASE)
+
+
+def _extract_paths_in(segment: str) -> list[tuple[str, int, int]]:
+    """File paths in `segment`, returning `(path, start, end)` tuples."""
+    code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(segment)]
+    out: list[tuple[str, int, int]] = []
+    for pm in _PATH.finditer(segment):
+        p = pm.group(1)
+        span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
+        if span and " " in span[2]:
+            continue  # a file named inside a command (`tool compare urls.txt`) is an argument
+        pos, end = pm.start(), pm.end()
+        if span and pos > 0 and unicodedata.category(segment[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
+            # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
+            # backticks take the whole text as the path.
+            p, pos, end = span[2], span[0], span[1]
+        if p.lower() in _NOT_PATHS or "://" in segment[max(0, pos - 8) : pos + 1]:
+            continue
+        out.append((p, pos, end))
+    return out
+
+
+def _path_at_start(text: str, *, allow_dir: bool = False) -> str | None:
+    """File (or optional directory) path immediately after a move preposition."""
+    lead = _MOVE_LEAD.match(text)
+    tail = text[lead.end() :] if lead else text
+    if tail.startswith("`"):
+        cm = re.match(r"`([^`\n]{1,80})`", tail)
+        if not cm:
+            return None
+        inner = cm.group(1)
+        if " " in inner or "://" in inner or inner.lower() in _NOT_PATHS:
+            return None
+        if _PATH.fullmatch(inner):
+            return inner
+        if pm := _PATH.search(inner):
+            if (
+                pm.start() > 0
+                and unicodedata.category(inner[pm.start() - 1]).startswith("M")
+                and _PATH_END.search(inner)
+            ):
+                return inner
+            if pm.group(1).lower() not in _NOT_PATHS:
+                return pm.group(1)
+        if allow_dir and _DIR_PATH.fullmatch(inner):
+            return inner
+        return None
+    if (pm := _PATH.match(tail)) and pm.group(1).lower() not in _NOT_PATHS and "://" not in tail[: pm.start() + 8]:
+        return pm.group(1)
+    if allow_dir and (dm := _DIR_PATH.match(tail)) and "://" not in tail[:8]:
+        return dm.group(1)
+    return None
+
+
+def _move_claims_in(no: int, st: str, rest: str) -> list[Claim]:
+    """Extract symbol-move and file-move claims from the tail of a `Moved ...` statement."""
+    masked_rest = _CODE.sub(lambda m: "x" * len(m.group(0)), rest)
+    end_m = _CLAUSE_END.search(masked_rest)
+    clause = rest[: end_m.start()] if end_m else rest
+    masked = masked_rest[: len(clause)]
+    markers = list(_MOVE_MARKERS.finditer(masked))
+    if not markers:
+        return []
+    obj_part = clause[: markers[0].start()]
+    if _MOVE_PARTICLE.match(obj_part):
+        return []
+    src_seg: str | None = None
+    dst_seg: str | None = None
+    for idx, marker in enumerate(markers):
+        seg_end = markers[idx + 1].start() if idx + 1 < len(markers) else len(clause)
+        seg = clause[marker.end() : seg_end]
+        word = marker.group(0).lower()
+        if word in ("from", "out of") or word.startswith("out"):
+            if src_seg is None:
+                src_seg = seg
+        elif dst_seg is None:
+            dst_seg = seg
+    if dst_seg is None:
+        return []
+    in_src = ""
+    if src_seg is None:
+        masked_obj = masked[: len(obj_part)]
+        if (in_m := re.search(r"\bin\b", masked_obj, re.IGNORECASE)) and (
+            candidate := _path_at_start(obj_part[in_m.end() :])
+        ):
+            in_src = candidate
+            obj_part = obj_part[: in_m.start()]
+    moved_files: list[str] = []
+    possessive_src = ""
+    for p, _, end in _extract_paths_in(obj_part):
+        if re.match(r"`?['’]s\b", obj_part[end:]) and _CODE.search(obj_part[end:]):
+            if not possessive_src:
+                possessive_src = p
+            continue
+        moved_files.append(p)
+    is_file_move = bool(moved_files)
+    dest = _path_at_start(dst_seg, allow_dir=is_file_move)
+    if not dest:
+        return []
+    source = (
+        (_path_at_start(src_seg, allow_dir=is_file_move) or "") if src_seg is not None else (in_src or possessive_src)
+    )
+    dest_norm = dest.lower().removeprefix("./").lstrip("/")
+    if source and source.lower().removeprefix("./").lstrip("/") == dest_norm:
+        return []
+    out: list[Claim] = []
+    if is_file_move:
+        for f in moved_files:
+            if source:
+                if source.endswith("/") and "/" not in f:
+                    old_file = source + f
+                elif not source.endswith("/") and _path_matches(f, source):
+                    old_file = source
+                else:
+                    old_file = f
+            else:
+                old_file = f
+            if old_file.lower().removeprefix("./").lstrip("/") == dest_norm:
+                continue
+            out.append(Claim("file", no, st, verb="move", target=old_file, target2=dest))
+        return out
+    for cm in _CODE.finditer(obj_part):
+        name = _symbol_name(cm.group(1))
+        if name:
+            out.append(Claim("symbol", no, st, verb="move", target=name, target2=dest, source=source))
+    return out
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
     seen: set[tuple] = set()
 
     def add(c: Claim) -> None:
-        key = (c.kind, c.verb, c.target, c.target2)
+        key = (c.kind, c.verb, c.target, c.target2, c.source)
         if key not in seen:
             seen.add(key)
             claims.append(c)
@@ -952,7 +1090,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             if m:
                 add(Claim("docs", no, st, verb="add", target=m.group(1).lower()))
         verb_m = re.match(
-            rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_REMOVE}|{_RENAME})\b(.*)$",
+            rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_REMOVE}|{_RENAME}|{_MOVE})\b(.*)$",
             st,
             re.IGNORECASE,
         )
@@ -976,6 +1114,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         verb = (
             "rename"
             if re.match(_RENAME, word)
+            else "move"
+            if re.match(_MOVE, word)
             else "remove"
             if re.match(_REMOVE, word)
             else "add"
@@ -989,29 +1129,21 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 if a and b and a != b:
                     add(Claim("symbol", no, st, verb="rename", target=a, target2=b))
             continue
+        if verb == "move":
+            for move_claim in _move_claims_in(no, st, rest):
+                add(move_claim)
+            continue
         masked = _CODE.sub(lambda m: "x" * len(m.group(0)), rest)
         stop = _STOP_WORDS.search(masked)
         paren = masked.find("(")
         cut = min(stop.start() if stop else len(rest), paren if paren >= 0 else len(rest))
         obj = rest[:cut]  # a path in parentheses is an aside, not the object of the verb
-        code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
-        for pm in _PATH.finditer(obj):
-            p = pm.group(1)
-            span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
-            if span and " " in span[2]:
-                continue  # a file named inside a command (`tool compare urls.txt`) is an argument
-            pos = pm.start()
-            if span and pos > 0 and unicodedata.category(obj[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
-                # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
-                # backticks take the whole text as the path.
-                p, pos = span[2], span[0]
-            if p.lower() in _NOT_PATHS or "://" in obj[max(0, pos - 8) : pos + 1]:
-                continue
+        for p, pos, end in _extract_paths_in(obj):
             if re.search(r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[:pos], re.IGNORECASE):
                 continue  # "Added support for pyproject.toml" is about a file format, not a file in the diff
             if verb == "remove" and re.match(
                 r"`?(?:'s\b|\s+(?!(?:and|or|as|since|entirely|completely|file|module|script)\b)\w)",
-                obj[pm.end() :],
+                obj[end:],
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
@@ -1576,6 +1708,151 @@ def _verify_check(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
     return Verdict(claim, "backed", f"`{last.tool}` passed after the last edit")
 
 
+def _has_def(name: str, lines: list[str]) -> bool:
+    """Whether `lines` contain a definition of `name` (not merely a call or import)."""
+    esc = re.escape(name)
+    kw_def = re.compile(
+        rf"^\s*(?:export\s+(?:default\s+)?|pub(?:\s*\([^)]*\))?\s+|"
+        rf"(?:public|private|protected|internal|static|final|abstract|override|async|declare|virtual)\s+)*"
+        rf"(?:def|defp|class|function|func\s*(?:\([^)]*\)\s*)?|fn|type|interface|struct|enum|trait|const|let|var|val|module|macro)\s+"
+        rf"{esc}(?![\w$])"
+    )
+    typed_method = re.compile(
+        rf"^\s*(?:(?:public|private|protected|internal|static|final|abstract|override|async|virtual)\s+)+"
+        rf"(?:[\w<>\[\]?]+\s+)?{esc}\s*\("
+    )
+    ts_method = re.compile(rf"^\s*(?:async\s+)?{esc}\s*\([^)]*\)\s*(?::\s*[\w<>\[\]| &?]+\s*)?\{{")
+    top_assign = re.compile(rf"^{esc}\s*(?::[^=\n]+)?=(?![=>])")
+    indented_assign = re.compile(rf"^\s+{esc}\s*(?::[^=\n]+)?\s+=(?![=>])")
+    for line in lines:
+        if kw_def.match(line) or typed_method.match(line) or ts_method.match(line) or top_assign.match(line):
+            return True
+        if indented_assign.match(line) and not (line.rstrip().endswith(")") and "(" not in line):
+            return True
+    return False
+
+
+def _path_specificity(claimed: str, actual: str) -> int:
+    """0 when `claimed` does not match `actual`, else higher for exact or longer matches."""
+    if not _path_matches(claimed, actual):
+        return 0
+    c = claimed.lower().removeprefix("./").lstrip("/")
+    return (1000 + len(c)) if actual.lower() == c else len(c)
+
+
+def _move_dest_matches(dest: str, old_path: str, actual: str) -> bool:
+    if dest.endswith("/"):
+        prefix = dest.lower().removeprefix("./").lstrip("/")
+        base = old_path.lower().rsplit("/", 1)[-1]
+        act = actual.lower()
+        return (act.startswith(prefix) or f"/{prefix}" in act) and act.rsplit("/", 1)[-1] == base
+    return _path_matches(dest, actual)
+
+
+def _verify_file_move(claim: Claim, ev: Evidence) -> Verdict:
+    files = ev.files
+    renamed = [
+        f
+        for f in files
+        if f.status == "renamed"
+        and f.old_path
+        and _path_matches(claim.target, f.old_path)
+        and _move_dest_matches(claim.target2, claim.target, f.path)
+    ]
+    if renamed:
+        return Verdict(claim, "backed", f"{renamed[0].old_path} -> {renamed[0].path}")
+    new_hits = [
+        f
+        for f in files
+        if f.status != "removed"
+        and _move_dest_matches(claim.target2, claim.target, f.path)
+        and (
+            claim.target2.endswith("/")
+            or _path_specificity(claim.target, f.path) <= _path_specificity(claim.target2, f.path)
+        )
+    ]
+    if not new_hits:
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", f"`{claim.target2}` is not part of the change")
+    new_ids = {id(f) for f in new_hits}
+    old_removed = [
+        f
+        for f in files
+        if id(f) not in new_ids
+        and (
+            (f.status == "removed" and _path_matches(claim.target, f.path))
+            or (f.status == "renamed" and f.old_path and _path_matches(claim.target, f.old_path))
+        )
+    ]
+    if old_removed:
+        return Verdict(claim, "backed", f"{old_removed[0].old_path or old_removed[0].path} -> {new_hits[0].path}")
+    old_present = [
+        f for f in files if id(f) not in new_ids and f.status != "removed" and _path_matches(claim.target, f.path)
+    ]
+    if old_present:
+        return Verdict(claim, "unbacked", f"`{old_present[0].path}` is changed but not removed")
+    if ev.truncated:
+        return Verdict(claim, "unknown", "some patches are missing")
+    return Verdict(claim, "unbacked", f"`{claim.target}` was not removed")
+
+
+def _verify_symbol_move(claim: Claim, ev: Evidence) -> Verdict:
+    files = ev.files
+    new_hits = [
+        f
+        for f in files
+        if f.status != "removed"
+        and _path_matches(claim.target2, f.path)
+        and (not claim.source or _path_specificity(claim.source, f.path) <= _path_specificity(claim.target2, f.path))
+    ]
+    if not new_hits:
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", f"`{claim.target2}` is not part of the change")
+    backed_new = [f for f in new_hits if _has_def(claim.target, f.added)]
+    if not backed_new:
+        if ev.truncated or any(f.status == "renamed" and not f.added and not f.removed for f in new_hits):
+            return Verdict(claim, "unknown", "some patches are missing")
+        if any(_word_in(claim.target, "\n".join(f.added)) for f in new_hits):
+            return Verdict(
+                claim,
+                "unbacked",
+                f"`{claim.target}` is referenced in `{new_hits[0].path}`, but no new definition was added",
+            )
+        return Verdict(
+            claim, "unbacked", f"no new definition of `{claim.target}` in added lines of `{new_hits[0].path}`"
+        )
+    if not claim.source:
+        return Verdict(claim, "backed", f"new definition of `{claim.target}` in `{backed_new[0].path}`")
+    new_ids = {id(f) for f in new_hits}
+    old_hits = [f for f in files if id(f) not in new_ids and _path_matches(claim.source, f.path)]
+    renamed_away = [
+        f for f in files if f.status == "renamed" and f.old_path and _path_matches(claim.source, f.old_path)
+    ]
+    if not old_hits and not renamed_away:
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", f"`{claim.source}` was not changed (expected `{claim.target}` to be removed)")
+    if any(_has_def(claim.target, f.added) for f in old_hits):
+        return Verdict(claim, "unbacked", f"`{old_hits[0].path}` still defines `{claim.target}`")
+    if any(f.status == "removed" or _has_def(claim.target, f.removed) for f in old_hits):
+        return Verdict(
+            claim,
+            "backed",
+            f"`{claim.target}` removed from `{old_hits[0].path}` and defined in `{backed_new[0].path}`",
+        )
+    if renamed_away:
+        return Verdict(
+            claim,
+            "backed",
+            f"`{claim.source}` moved away and `{claim.target}` defined in `{backed_new[0].path}`",
+        )
+    if ev.truncated or any(f.overwritten for f in old_hits):
+        return Verdict(claim, "unknown", f"cannot tell whether `{claim.source}` still defines `{claim.target}`")
+    return Verdict(claim, "unbacked", f"no removed definition of `{claim.target}` in `{old_hits[0].path}`")
+
+
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
     if claim.kind == "tests":
@@ -1645,6 +1922,8 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "unknown", "the added lines may be in the middle of a longer docstring")
         return Verdict(claim, "unbacked", f"the change touches {what}")
     if claim.kind == "file":
+        if claim.verb == "move":
+            return _verify_file_move(claim, ev)
         hit = [f for f in files if _path_matches(claim.target, f.path)]
         if claim.verb == "remove":
             renamed_from = [
@@ -1685,6 +1964,8 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
         paths = "\n".join(f.path for f in files)
+        if claim.verb == "move":
+            return _verify_symbol_move(claim, ev)
         if claim.verb == "rename":
             ok_old = _word_in(claim.target, removed)
             ok_new = _word_in(claim.target2, added) or _word_in(claim.target2, paths)
@@ -1776,10 +2057,17 @@ def _claim_subject(claim: Claim) -> str:
         return f"docs:{target}" if target else "docs"
     if claim.kind == "file":
         target = claim.target.lower().removeprefix("./").lstrip("/")
+        if claim.verb == "move":
+            target2 = claim.target2.lower().removeprefix("./").lstrip("/")
+            return f"file:move:{target}->{target2}"
         return f"file:remove:{target}" if claim.verb == "remove" else f"file:{target}"
     if claim.kind == "symbol":
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
+        if claim.verb == "move":
+            dst = claim.target2.lower().removeprefix("./").lstrip("/")
+            src = claim.source.lower().removeprefix("./").lstrip("/")
+            return f"symbol:move:{claim.target}:{src}->{dst}" if src else f"symbol:move:{claim.target}->{dst}"
         return f"symbol:{claim.verb}:{claim.target}"
     if claim.kind == "cli_option":
         return f"cli_option:{claim.verb}:{claim.target}"

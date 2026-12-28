@@ -1784,3 +1784,157 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     message = "Bumped requests to 2.32"
     assert ("dependency", "upgrade", "requests") in kinds(message)
     assert not any(c.kind == "version" for c in C.extract_claims(message))
+
+
+# ------------------------------------------------------- moved claims (#445)
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("Moved `load` to `app/b.py`", [("symbol", "move", "load", "app/b.py", "")]),
+        ("Moved `load` from `app/a.py` to `app/b.py`.", [("symbol", "move", "load", "app/b.py", "app/a.py")]),
+        ("Moved `load()` out of `app/a.py` into `app/b.py`", [("symbol", "move", "load", "app/b.py", "app/a.py")]),
+        ("Moved `load` to `app/b.py` from `app/a.py`", [("symbol", "move", "load", "app/b.py", "app/a.py")]),
+        ("Moved `app/a.py`'s `load` to `app/b.py`", [("symbol", "move", "load", "app/b.py", "app/a.py")]),
+        ("Moved `load` in `app/a.py` to `app/b.py`", [("symbol", "move", "load", "app/b.py", "app/a.py")]),
+        ("Moved `a.py` to `lib/a.py`", [("file", "move", "a.py", "lib/a.py", "")]),
+        ("Moved a.py to lib/a.py", [("file", "move", "a.py", "lib/a.py", "")]),
+        ("Moved `a.py` to `lib/`", [("file", "move", "a.py", "lib/", "")]),
+        ("Moved a.py to lib/.", [("file", "move", "a.py", "lib/", "")]),
+        ("Moved `load` -> `app/b.py`", [("symbol", "move", "load", "app/b.py", "")]),
+        ("Moved `a.py` -> `lib/a.py`", [("file", "move", "a.py", "lib/a.py", "")]),
+        ("Moved `load` to `app/b.py` to fix the circular import.", [("symbol", "move", "load", "app/b.py", "")]),
+    ],
+)
+def test_extracts_moved_claims(message, expected):
+    got = [(c.kind, c.verb, c.target, c.target2, c.source) for c in C.extract_claims(message)]
+    assert got == expected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Moved on to the tests",
+        "Moved on to `tests/test_claims.py`",
+        "Moved on from `app/a.py` to `app/b.py`",
+        "Moved back to the original approach",
+        "Moved away from `legacy.py`",
+        "Moved `load` to a helper module",
+        "Moved `load` from `OldClass` to `NewClass`",
+        "Moved `load` around to clean up `app/a.py`",
+        "Moved the version from 1.0.0 to 2.0.0",
+        "Moved `a.py` to `a.py`",
+        "Moved `a.py` from `lib/` to `lib/`",
+        "Will move `load` to `app/b.py`",
+        "Did not move `load` to `app/b.py`",
+        "- [ ] Moved `load` to `app/b.py`",
+    ],
+)
+def test_near_miss_moved_phrases_stay_silent(message):
+    assert [c for c in C.extract_claims(message) if c.verb == "move"] == []
+
+
+def test_moved_symbol_without_old_file_requires_new_definition():
+    new_def = C.FileDiff("app/b.py", added=["def load(path):", "    return path"])
+    new_async = C.FileDiff("app/b.py", added=["async def load(path):", "    return path"])
+    new_class = C.FileDiff("app/b.py", added=["class Loader:", "    pass"])
+    new_const = C.FileDiff("app/b.py", added=["MAX_RETRIES = 3"])
+    call_only = C.FileDiff("app/b.py", added=["from app.a import load", "x = load('x')"])
+    other_def = C.FileDiff("app/b.py", added=["def load_all():", "    pass"])
+
+    assert bad("Moved `load` to `app/b.py`", ev(new_def)) == []
+    assert bad("Moved `load` to `app/b.py`", ev(new_async)) == []
+    assert bad("Moved `Loader` to `app/b.py`", ev(new_class)) == []
+    assert bad("Moved `MAX_RETRIES` to `app/b.py`", ev(new_const)) == []
+    assert bad("Moved `load` to `app/b.py`", ev(call_only)) == ["WC601"]
+    assert bad("Moved `load` to `app/b.py`", ev(other_def)) == ["WC601"]
+    assert bad("Moved `load` to `app/b.py`", ev(SRC)) == ["WC601"]
+
+
+def test_moved_symbol_with_old_file_verifies_removal_from_old_file():
+    old_removed = C.FileDiff("app/a.py", removed=["def load(path):", "    return path"])
+    old_reexport = C.FileDiff(
+        "app/a.py",
+        removed=["def load(path):", "    return path"],
+        added=["from app.b import load"],
+    )
+    old_deleted = C.FileDiff("app/a.py", status="removed", removed=["x = 1"])
+    old_still_defined = C.FileDiff(
+        "app/a.py",
+        removed=["def load(path):", "    return 1"],
+        added=["def load(path):", "    return 2"],
+    )
+    old_only_call_removed = C.FileDiff("app/a.py", removed=["    load()"])
+    new_def = C.FileDiff("app/b.py", added=["def load(path):", "    return path"])
+
+    claim = "Moved `load` from `app/a.py` to `app/b.py`"
+    assert bad(claim, ev(old_removed, new_def)) == []
+    assert bad(claim, ev(old_reexport, new_def)) == []
+    assert bad(claim, ev(old_deleted, new_def)) == []
+    assert bad(claim, ev(new_def)) == ["WC601"]
+    assert bad(claim, ev(old_still_defined, new_def)) == ["WC601"]
+    assert bad(claim, ev(old_only_call_removed, new_def)) == ["WC601"]
+
+
+def test_moved_symbol_with_same_basename_does_not_confuse_new_and_old_files():
+    new_only = C.FileDiff("lib/a.py", status="added", added=["def load():", "    return 1"])
+    assert bad("Moved `load` from `a.py` to `lib/a.py`", ev(new_only)) == ["WC601"]
+
+    moved_to_root_old = C.FileDiff("lib/a.py", removed=["def load():", "    return 1"])
+    moved_to_root_new = C.FileDiff("a.py", added=["def load():", "    return 1"])
+    assert bad("Moved `load` from `lib/a.py` to `a.py`", ev(moved_to_root_old, moved_to_root_new)) == []
+    assert bad("Moved `load` from `lib/a.py` to `a.py`", ev(moved_to_root_old)) == ["WC601"]
+
+
+def test_moved_file_claim_backed_and_unbacked():
+    deleted_old = C.FileDiff("a.py", status="removed", removed=["x = 1"])
+    edited_old = C.FileDiff("a.py", removed=["x = 1"])
+    added_new = C.FileDiff("lib/a.py", status="added", added=["x = 1"])
+    renamed = C.FileDiff("lib/a.py", status="renamed", old_path="a.py")
+    renamed_elsewhere = C.FileDiff("other/a.py", status="renamed", old_path="a.py")
+
+    assert bad("Moved `a.py` to `lib/a.py`", ev(deleted_old, added_new)) == []
+    assert bad("Moved `a.py` to `lib/a.py`", ev(renamed)) == []
+    assert bad("Moved `a.py` to `lib/`", ev(deleted_old, added_new)) == []
+    assert bad("Moved `a.py` to `lib/a.py`", ev(edited_old, added_new)) == ["WC601"]
+    assert bad("Moved `a.py` to `lib/a.py`", ev(added_new)) == ["WC601"]
+    assert bad("Moved `a.py` to `lib/a.py`", ev(deleted_old)) == ["WC601"]
+    assert bad("Moved `a.py` to `lib/a.py`", ev(renamed_elsewhere)) == ["WC601"]
+
+    removed_sub = C.FileDiff("lib/a.py", status="removed", removed=["x = 1"])
+    edited_sub = C.FileDiff("lib/a.py", removed=["x = 1"])
+    added_root = C.FileDiff("a.py", status="added", added=["x = 1"])
+    assert bad("Moved `lib/a.py` to `a.py`", ev(removed_sub, added_root)) == []
+    assert bad("Moved `lib/a.py` to `a.py`", ev(edited_sub)) == ["WC601"]
+
+
+def test_moved_claims_respect_truncation_and_trail_clauses():
+    assert C.extract_claims("Moved `load` to `app/b.py` to keep `app/c.py` small.") == [
+        C.Claim(
+            "symbol",
+            1,
+            "Moved `load` to `app/b.py` to keep `app/c.py` small.",
+            verb="move",
+            target="load",
+            target2="app/b.py",
+        )
+    ]
+    verdicts, findings = C.check_report("Moved `load` from `app/a.py` to `app/b.py`", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"] and findings == []
+    verdicts, findings = C.check_report("Moved `a.py` to `lib/a.py`", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"] and findings == []
+
+
+def test_engine_verifies_moved_symbol_and_file_end_to_end(tmp_path):
+    repo = Repo(tmp_path / "r").write({"app/a.py": "def load():\n    return 1\n", "app/b.py": "x = 1\n"}).commit()
+    repo.write({"app/a.py": "from app.b import load\n", "app/b.py": "x = 1\n\n\ndef load():\n    return 1\n"})
+    res = repo.check(report="Moved `load` from `app/a.py` to `app/b.py`.")
+    assert [v.status for v in res.claim_verdicts] == ["backed"]
+    assert findings_for(res, "WC601") == []
+
+    repo.git("add", "-A")
+    repo.commit("move load")
+    (repo.root / "lib").mkdir()
+    repo.git("mv", "app/b.py", "lib/b.py")
+    res2 = repo.check(report="Moved `app/b.py` to `lib/b.py`.", staged=True)
+    assert [v.status for v in res2.claim_verdicts] == ["backed"]
+    assert findings_for(res2, "WC601") == []
