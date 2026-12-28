@@ -675,6 +675,23 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                 did_you_mean(use.name, all_names | m.bound_names) or "Import it, define it, or fix the name.",
                 use.name,
             )
+        for early in m.early_loads:
+            if early.name in reported or not ctx.is_new_line(m, early.line):
+                continue
+            if (early.name, early.line) in m.nameerror_guarded:
+                continue
+            reported.add(early.name)
+            yield finding(
+                "WC104",
+                Severity.ERROR,
+                m,
+                early.line,
+                f"`{early.name}` is read here, before the line that gives it a value",
+                f"`{early.name}` is a local of this function and the first line that sets it is "
+                f"line {early.bound_line}, so this line always raises `UnboundLocalError`. Move that assignment "
+                f"above this line, or give `{early.name}` a value before reading it.",
+                early.name,
+            )
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
