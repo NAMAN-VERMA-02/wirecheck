@@ -239,6 +239,15 @@ class HiddenUse:
 
 
 @dataclass
+class EarlyUse:
+    """A read of a name that the same function binds, but only below the read."""
+
+    name: str
+    line: int
+    bound_line: int
+
+
+@dataclass
 class Module:
     path: str
     name: str  # dotted module name; the repo relative path for TypeScript and JavaScript
@@ -261,6 +270,7 @@ class Module:
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
     hidden_loads: list[HiddenUse] = field(default_factory=list)
+    early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
