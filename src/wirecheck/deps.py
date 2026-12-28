@@ -388,6 +388,54 @@ def _walk_dep_tables(obj: object) -> set[str]:
     return out
 
 
+def _walk_dependency_group(
+    name: str,
+    groups: dict,
+    seen: set[str] | None = None,
+) -> set[str]:
+    """Collect dependencies from a PEP 735 group and its included groups."""
+    if seen is None:
+        seen = set()
+
+    if name in seen:
+        return set()
+
+    seen.add(name)
+    entries = groups.get(name, [])
+
+    if not isinstance(entries, list):
+        return set()
+
+    names: set[str] = set()
+
+    for entry in entries:
+        if isinstance(entry, dict) and "include-group" in entry:
+            included = entry["include-group"]
+            if isinstance(included, str):
+                names |= _walk_dependency_group(included, groups, seen)
+        else:
+            names |= _walk_dep_tables(entry)
+
+    return names
+
+
+def _pyproject_dev_distributions(files: dict[str, str]) -> set[str]:
+    """Collect dependencies from the PEP 735 dev dependency group."""
+    if "pyproject.toml" not in files:
+        return set()
+
+    try:
+        data = tomllib.loads(files["pyproject.toml"])
+    except (tomllib.TOMLDecodeError, OSError):
+        return set()
+
+    groups = data.get("dependency-groups", {})
+    if not isinstance(groups, dict):
+        return set()
+
+    return _walk_dependency_group("dev", groups)
+
+
 def _hatch_env_dependencies(envs: object) -> set[str]:
     """Collect declared requirements, not environment names or script/config fields."""
     names: set[str] = set()
@@ -856,6 +904,38 @@ class DependencyOracle:
         return names
 
     @cached_property
+    def dev_only(self) -> set[str]:
+        """Dependencies declared only for development, not runtime or optional extras."""
+        dev_names: set[str] = set()
+        non_dev_names: set[str] = set()
+
+        for files in self._manifests:
+            with contextlib.suppress(ValueError):
+                dev_names |= _pyproject_dev_distributions(files)
+
+                if "pyproject.toml" not in files:
+                    continue
+
+                try:
+                    data = tomllib.loads(files["pyproject.toml"])
+                except (tomllib.TOMLDecodeError, OSError):
+                    continue
+
+                project = data.get("project", {})
+                if isinstance(project, dict):
+                    non_dev_names |= _walk_dep_tables(project.get("dependencies", []))
+                    for group in project.get("optional-dependencies", {}).values():
+                        non_dev_names |= _walk_dep_tables(group)
+
+                poetry = data.get("tool", {}).get("poetry", {})
+                if isinstance(poetry, dict):
+                    non_dev_names |= {normalise(name) for name in poetry.get("dependencies", {})}
+                    for group in poetry.get("extras", {}).values():
+                        non_dev_names |= _walk_dep_tables(group)
+
+        return dev_names - non_dev_names
+
+    @cached_property
     def own_distributions(self) -> set[str]:
         """Names this repository itself publishes (`[project] name`, Poetry `name`)."""
         out: set[str] = set()
@@ -974,15 +1054,23 @@ class DependencyOracle:
         return bool({normalise(d) for d in self.installed_map.get(top, [])} & self.declared)
 
     def classify(self, top: str) -> str:
-        """Return one of: stdlib, project, known, declared, installed-undeclared, unknown."""
+        """Return the dependency classification for an imported package."""
         if self.is_stdlib(top):
             return "stdlib"
         if top in self.project_packages:
             return "project"
         if top in self.extra_known:
             return "known"
-        declared = self.is_declared(top)
-        if declared:
+
+        n = normalise(top)
+        candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
+        candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
+
+        dev_only = self.dev_only
+        if candidates & dev_only or any(d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in dev_only):
+            return "dev-only"
+
+        if self.is_declared(top):
             return "declared"
         if self.is_installed(top):
             return "installed-undeclared"

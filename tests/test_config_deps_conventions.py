@@ -588,6 +588,164 @@ def test_wc102_setuptools_dynamic_dependencies_are_declared(tmp_path, folder, st
     assert f.symbol == "third_fake_pkg"
 
 
+def test_wc102_warns_for_dev_dependency_imported_by_application_code(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dependencies = []
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    # Add application code AFTER the baseline commit.
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "warning"
+    assert "pytest" in f.message
+
+
+def test_wc102_warns_for_dependency_included_from_dev_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    lint = ["ruff"]
+                    dev = [
+                        "pytest",
+                        {include-group = "lint"},
+                    ]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import ruff\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "warning"
+    assert "ruff" in f.message
+
+
+def test_wc102_allows_dev_dependency_imported_by_test_code(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"tests/test_pay.py": "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "noxfile.py",
+        "conftest.py",
+        "docs/conf.py",
+        "scripts/task.py",
+    ],
+)
+def test_wc102_allows_dev_dependency_in_tooling_files(tmp_path, path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({path: "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_optional_dependency_imported_by_application_code(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [project.optional-dependencies]
+                    testing = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_runtime_dependency_also_in_dev_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dependencies = ["pytest"]
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_dependency_classification(tmp_path):
     write(tmp_path, {"requirements.txt": "pyyaml\nscikit-learn\n"})
     oracle = DependencyOracle(tmp_path, {"myproj"})
