@@ -1643,7 +1643,7 @@ def test_wc403_unchanged_workflow_line_is_not_reported(repo):
     [
         ("pytest.ini", "[pytest]\naddopts = --ignore=tests/test_cart.py\n"),
         ("pytest.ini", "[pytest]\naddopts = --deselect tests/test_cart.py::test_checkout\n"),
-        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-k \'not test_total\'"\n'),
+        ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = \"-k 'not test_total'\"\n"),
         ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = ["-m", "not slow"]\n'),
         ("setup.cfg", "[tool:pytest]\naddopts = --ignore-glob=*_slow.py\n"),
         ("tox.ini", "[pytest]\naddopts = -k 'not legacy'\n"),
