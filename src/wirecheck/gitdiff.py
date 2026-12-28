@@ -90,6 +90,14 @@ def is_workflow(path: str) -> bool:
     return bool(_WORKFLOW_PATH.match(path))
 
 
+_PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
+
+
+def is_pytest_settings(path: str) -> bool:
+    """Pytest config files read as text by WC403."""
+    return path.rsplit("/", 1)[-1] in _PYTEST_SETTINGS_NAMES
+
+
 @dataclass
 class ChangeSet:
     base: str | None
