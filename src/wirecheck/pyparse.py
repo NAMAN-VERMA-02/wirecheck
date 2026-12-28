@@ -97,6 +97,10 @@ def _dotted(node: ast.AST) -> str:
     return ""
 
 
+def _receiver_text(node: ast.AST) -> str:
+    return "super()" if pyfacts.is_super_call(node) else _dotted(node)
+
+
 def _is_log_print(node: ast.Call) -> bool:
     """Whether a print() call targets stdout (file=None or file=sys.stdout)."""
     for keyword in node.keywords:
@@ -313,12 +317,15 @@ class _Collector(ast.NodeVisitor):
                 info = self.mod.classes.get(owner[7:])
                 if info is not None:
                     return info.attr_types.get(node.attr, "")
+        # Directly in a method of a top-level class: the classes further in are not indexed.
+        if self.func_depth == 1 and len(self.class_stack) == 1 and pyfacts.is_super_call(node):
+            return f"@super:{self.class_stack[0]}"
         return ""
 
     def _guarded(self, receiver: ast.expr, attr: str) -> bool:
         if self.attr_error_depth:
             return True
-        key = (_dotted(receiver), attr)
+        key = (_receiver_text(receiver), attr)
         return any(key in g for g in self.guards)
 
     def _docstring_markers(self, node: ast.AST) -> None:
@@ -861,7 +868,7 @@ class _Collector(ast.NodeVisitor):
             typ = self._receiver_type(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
+                    MemberAccess(_receiver_text(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
                 )
         elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
             typ = self._receiver_type(node.value)
@@ -959,7 +966,7 @@ class _Collector(ast.NodeVisitor):
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_dotted(func.value) or "?", typ, func.attr, node.lineno, site)
+                    MemberAccess(_receiver_text(func.value) or "?", typ, func.attr, node.lineno, site)
                 )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
             first = node.args[0] if node.args else None

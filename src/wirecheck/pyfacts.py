@@ -169,6 +169,17 @@ PYTEST_MODULE_SKIP = "module: pytest.skip"
 SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
 
 
+def is_super_call(node: ast.AST | None) -> bool:
+    """A bare `super()`; the form with arguments may start at any class."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "super"
+        and not node.args
+        and not node.keywords
+    )
+
+
 def dotted(node: ast.AST | None) -> str:
     if isinstance(node, ast.Name):
         return node.id
@@ -1144,7 +1155,7 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
                 if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
-                    receiver = dotted(node.args[0])
+                    receiver = "super()" if is_super_call(node.args[0]) else dotted(node.args[0])
                     if receiver:
                         out.add((receiver, attr.value))
     return out

@@ -157,7 +157,8 @@ class MemberAccess:
     """`receiver.attr` where the receiver's class is known locally."""
 
     receiver: str  # as written, e.g. "self" or "self.repo" or "user"
-    type_expr: str  # dotted class name as written in this module, or "@class:Name" for self
+    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class.
+    type_expr: str
     attr: str
     line: int
     call: CallSite | None = None

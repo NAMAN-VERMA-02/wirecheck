@@ -839,3 +839,69 @@ def test_wc105_an_old_property_write_is_not_reported(repo):
     repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"}).commit()
     repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n\n\nX = 1\n"})
     assert not findings_for(repo.check(), "WC105")
+
+
+SUPER_CART = """class Shelf:
+    def close(self):
+        return 0
+
+
+class Cart(Shelf):
+    def total(self, vat):
+        return 1
+"""
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "class Child(Cart):\n    def pay(self):\n        return super().totl(2)\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl\n",
+        "class Child(Cart):\n    def totl(self):\n        return super().totl(2)\n",  # only the override has the name
+        "class Child(Cart):\n    @classmethod\n    def make(cls):\n        return super().totl(2)\n",
+        "class Child(Cart, ABC):\n    def pay(self):\n        return super().totl(2)\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl(2)\n\n\nclass Kid(Child):\n    totl = 1\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl(2)\n\n\nclass Other(Cart, dict):\n    pass\n",
+    ],
+)
+def test_wc105_a_wrong_name_after_super(repo, child):
+    head = "from abc import ABC\n\nfrom app.cart import Cart\n\n\n"
+    repo.write({"app/cart.py": SUPER_CART, "app/child.py": head + child})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`super().totl`: `Cart` (app/cart.py:6) has no member `totl`" in f.message
+    assert "total(vat)" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Child(Cart):\n    def pay(self):\n        return super().total(2), super().close()\n",
+        # the final class decides what comes after `Child`
+        "class Child(Cart, Extra):\n    def pay(self):\n        return super().totl()\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl()\n\n\nclass Final(Child, Extra):\n    pass\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl()\n\n\nclass Mid(Child):\n    pass\n\n\n"
+        "class Final(Mid, Extra):\n    pass\n",
+        "class CartMixin(Cart):\n    def pay(self):\n        return super().totl()\n",
+        # a base that cannot be read, or none at all
+        "class Child(ext.Model):\n    def pay(self):\n        return super().totl()\n",
+        "class Mid(ext.Model):\n    pass\n\n\nclass Child(Mid):\n    def pay(self):\n        return super().totl()\n",
+        "class Dyn:\n    def __getattr__(self, name):\n        return name\n\n\n"
+        "class Child(Dyn):\n    def pay(self):\n        return super().totl()\n",
+        "class Child:\n    def pay(self):\n        return super().totl()\n",
+        "class Bag(dict):\n    pass\n\n\nclass Child(Bag):\n    def pay(self):\n        return super().items()\n",
+        "@ext.rebuild\nclass Child(Cart):\n    def pay(self):\n        return super().totl()\n",
+        # the code expects that the name may be missing
+        "class Child(Cart):\n    def pay(self):\n        if hasattr(super(), 'totl'):\n            return super().totl()\n",
+        "class Child(Cart):\n    def pay(self):\n        return getattr(super(), 'totl', None) and super().totl()\n",
+        "class Child(Cart):\n    def pay(self):\n        try:\n            return super().totl()\n"
+        "        except AttributeError:\n            return 0\n",
+        # `super()` belongs to the inner class, or is not the builtin
+        "class Child(Cart):\n    def pay(self):\n        class Inner(Extra):\n            def go(self):\n"
+        "                return super().totl()\n\n        return Inner\n",
+        "from ext import super\n\n\nclass Child(Cart):\n    def pay(self):\n        return super().totl()\n",
+    ],
+)
+def test_wc105_after_super_is_silent_when_the_name_exists_or_cannot_be_known(repo, code):
+    extra = "class Extra:\n    def totl(self):\n        return 1\n"
+    repo.write({"app/cart.py": f"import ext\n\n\n{SUPER_CART}\n\n{extra}\n\n{code}"})
+    assert not findings_for(repo.check(), "WC105")

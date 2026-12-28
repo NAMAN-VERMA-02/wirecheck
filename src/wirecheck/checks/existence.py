@@ -574,7 +574,7 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
-    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member.
+    """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
     Also `obj.x = ...` where `x` is a property with no setter.
     """
@@ -585,12 +585,16 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
         for acc in m.member_accesses:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
                 continue
-            cls = idx.resolve_type(m, acc.type_expr)
+            after_super = acc.type_expr.startswith("@super:")
+            cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
             if idx.class_has_member(cls, acc.attr) is not False:
                 continue
-            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+            # `super()` never looks in a subclass, so there the name of an override proves nothing.
+            if not after_super and (
+                idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls))
+            ):
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)

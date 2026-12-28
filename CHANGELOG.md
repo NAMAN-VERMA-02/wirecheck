@@ -6,6 +6,7 @@
 - WC101 checks the code cells of changed Jupyter notebooks and shows the cell and its line (#279). The other rules do
   not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add it to the
   `matcher`.
+- WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
 
 ## 0.6.0 (2026-12-28)
 

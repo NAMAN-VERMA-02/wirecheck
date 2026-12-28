@@ -174,7 +174,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 | WC102 unknown-package | error | a third-party import that is not stdlib, not declared, not installed (warning if installed but undeclared) |
 | WC103 unresolved-module-attribute | error | `mod.X` where `mod` is a project module without `X` |
 | WC104 undefined-name | error | a name used in new code that no visible scope binds and that is not a builtin |
-| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute, or `obj.x = ...` on a property with no setter |
+| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute, `super().x` where the only base class has none, or `obj.x = ...` on a property with no setter |
 
 **Interface (WC2xx)**
 
