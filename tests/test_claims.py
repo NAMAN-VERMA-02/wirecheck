@@ -1826,3 +1826,65 @@ def test_a_version_from_clause_still_needs_its_number_in_the_change():
 )
 def test_tests_pass_phrasing(message, expected):
     assert (("tests_pass", "", "") in kinds(message)) is expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_target"),
+    [
+        ("I only touched `app/a.py`. No other files were changed.", "app/a.py"),
+        ("Only `app/a.py` was changed.", "app/a.py"),
+        ("Only changed `app/a.py` and `app/b.py`.", "app/a.py, app/b.py"),
+        ("Touched only `app/a.py`.", "app/a.py"),
+        ("No other files besides `app/a.py` were changed.", "app/a.py"),
+        ("No other files were changed except `app/a.py`.", "app/a.py"),
+        ("No files other than `app/a.py` were touched.", "app/a.py"),
+        ("Only `app/a.py` was changed, not `app/b.py`.", "app/a.py"),
+    ],
+)
+def test_extracts_only_files_claims(message, expected_target):
+    assert ("only_files", "only", expected_target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No other files were changed.",
+        "I only changed `foo` in `app/a.py`.",
+        "Only `foo` in `app/a.py` was changed.",
+        "Not only `app/a.py` was changed.",
+        "I did not only touch `app/a.py`.",
+        "We should only touch `app/a.py`.",
+        "Only `app/a.py` will be changed.",
+        "If only `app/a.py` is changed, CI stays fast.",
+        "Only `app/a.py` was changed?",
+        "- [ ] Only `app/a.py` was changed.",
+    ],
+)
+def test_only_files_near_misses_stay_silent(message):
+    assert [c for c in C.extract_claims(message) if c.kind == "only_files"] == []
+    evidence = ev(C.FileDiff("app/a.py", added=["x = 1"]), C.FileDiff("app/b.py", added=["y = 1"]))
+    assert bad(message, evidence) == []
+
+
+def test_only_files_contradicted_when_another_file_changed():
+    evidence = ev(C.FileDiff("app/a.py", added=["x = 1"]), C.FileDiff("app/b.py", added=["y = 1"]))
+    verdicts, findings = C.check_report("I only touched `app/a.py`. No other files were changed.", evidence)
+    assert [v.status for v in verdicts] == ["contradicted"]
+    assert [f.rule for f in findings] == ["WC602"]
+    assert "app/b.py" in findings[0].message
+
+
+def test_only_files_backed_when_only_named_files_changed():
+    evidence = ev(C.FileDiff("app/a.py", added=["x = 1"]))
+    assert bad("Only `app/a.py` was changed.", evidence) == []
+
+
+def test_only_files_ignores_lock_file_as_extra_change():
+    evidence = ev(C.FileDiff("app/a.py", added=["x = 1"]), C.FileDiff("uv.lock", added=['version = "1.0"']))
+    verdicts, findings = C.check_report("I only touched `app/a.py`.", evidence)
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_only_files_unbacked_when_no_files_changed():
+    assert bad("Only `app/a.py` was changed.", ev()) == ["WC601"]
