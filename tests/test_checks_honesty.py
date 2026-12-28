@@ -1636,3 +1636,50 @@ def test_wc403_unchanged_workflow_line_is_not_reported(repo):
     repo.write(_workflow("      - run: pytest")).commit()
     repo.write(_workflow("      - run: pytest\n        timeout-minutes: 10"))
     assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "content"),
+    [
+        ("pytest.ini", "[pytest]\naddopts = --ignore=tests/test_cart.py\n"),
+        ("pytest.ini", "[pytest]\naddopts = --deselect tests/test_cart.py::test_checkout\n"),
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-k \'not test_total\'"\n'),
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = ["-m", "not slow"]\n'),
+        ("setup.cfg", "[tool:pytest]\naddopts = --ignore-glob=*_slow.py\n"),
+        ("tox.ini", "[pytest]\naddopts = -k 'not legacy'\n"),
+    ],
+)
+def test_wc403_pytest_addopts_filtering_is_reported(repo, path, content):
+    repo.write({path: content})
+    found = findings_for(repo.check(), "WC403")
+    assert [(f.path, f.severity) for f in found] == [(path, "warning")]
+
+
+def test_wc403_pytest_addopts_unchanged_or_non_filtering_stays_silent(repo):
+    repo.write({"pytest.ini": "[pytest]\naddopts = -q --strict-markers\n"}).commit()
+    repo.write({"pytest.ini": "[pytest]\naddopts = -q --strict-markers --tb=short\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--ignore=tests/old.py"\n'}).commit()
+    toml_after = '[tool.pytest.ini_options]\naddopts = "--ignore=tests/old.py"\ntestpaths = ["tests"]\n'
+    repo.write({"pyproject.toml": toml_after})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        'collect_ignore = ["test_cart.py"]\n',
+        'collect_ignore_glob = ["*_legacy.py"]\n',
+    ],
+)
+def test_wc403_conftest_collect_ignore_is_reported(repo, content):
+    repo.write({"tests/conftest.py": content})
+    found = findings_for(repo.check(), "WC403")
+    assert [(f.path, f.severity) for f in found] == [("tests/conftest.py", "warning")]
+
+
+def test_wc403_conftest_unchanged_collect_ignore_stays_silent(repo):
+    repo.write({"tests/conftest.py": 'collect_ignore = ["test_old.py"]\n'}).commit()
+    repo.write({"tests/conftest.py": 'collect_ignore = ["test_old.py"]\nX = 1\n'})
+    assert findings_for(repo.check(), "WC403") == []

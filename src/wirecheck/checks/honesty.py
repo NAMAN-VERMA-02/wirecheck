@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import re
+import shlex
+import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import PurePosixPath
@@ -549,6 +552,220 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
+_PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
+_COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
+
+
+def _read_text(ctx: CheckContext, path: str, *, base: bool) -> str | None:
+    if base:
+        return ctx.changes.base_sources.get(path)
+    if (text := ctx.changes.current_sources.get(path)) is not None:
+        return text
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        return (root / path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _is_suppressed_wc403(text: str, line_no: int) -> bool:
+    lines = text.splitlines()
+    if not 1 <= line_no <= len(lines):
+        return False
+    ignore = _SUPPRESS_RE.search(lines[line_no - 1])
+    return bool(ignore and _ignored_rules(ignore[1]) & {"*", "WC403"})
+
+
+def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
+    target_section = "tool:pytest" if filename == "setup.cfg" else "pytest"
+    section = ""
+    lines = text.splitlines()
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and "]" in stripped:
+            section = stripped[1 : stripped.index("]")].strip().lower()
+            continue
+        if section != target_section:
+            continue
+        if match := re.match(r"^addopts\s*[:=]\s*(.*)$", stripped, re.IGNORECASE):
+            parts = [match.group(1).strip()]
+            j = idx + 1
+            while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
+                cont = lines[j].strip()
+                if cont and not cont.startswith(("#", ";")):
+                    parts.append(cont)
+                j += 1
+            return " ".join(p for p in parts if p), idx + 1
+    return None
+
+
+def _toml_addopts(text: str) -> tuple[list[str], int] | None:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("addopts")
+    if isinstance(raw, str):
+        tokens = _split_addopts(raw)
+    elif isinstance(raw, list):
+        tokens = [str(item) for item in raw]
+    else:
+        return None
+    in_section = False
+    line_no = 1
+    for idx, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("[") and "]" in stripped:
+            in_section = stripped[1 : stripped.index("]")].strip() == "tool.pytest.ini_options"
+            continue
+        if in_section and re.match(r"^addopts\s*=", stripped):
+            line_no = idx
+            break
+    return tokens, line_no
+
+
+def _split_addopts(raw: str) -> list[str]:
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return raw.split()
+
+
+def _extract_filter_options(tokens: list[str]) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        matched = False
+        for flag in _PYTEST_FILTER_FLAGS:
+            if tok == flag:
+                if i + 1 < len(tokens):
+                    found.append((flag, tokens[i + 1]))
+                    i += 2
+                else:
+                    found.append((flag, ""))
+                    i += 1
+                matched = True
+                break
+            if tok.startswith(f"{flag}="):
+                found.append((flag, tok.split("=", 1)[1]))
+                i += 1
+                matched = True
+                break
+            if flag in ("-k", "-m") and tok.startswith(flag) and len(tok) > len(flag):
+                found.append((flag, tok[len(flag) :]))
+                i += 1
+                matched = True
+                break
+        if not matched:
+            i += 1
+    return found
+
+
+def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {}
+    entries: dict[str, tuple[list[str], int]] = {}
+    for node in tree.body:
+        target_name: str | None = None
+        value_node: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in _COLLECT_IGNORE_NAMES:
+                    target_name = t.id
+                    value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in _COLLECT_IGNORE_NAMES:
+                target_name = node.target.id
+                value_node = node.value
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in _COLLECT_IGNORE_NAMES:
+                target_name = node.target.id
+                value_node = node.value
+        if target_name is None or value_node is None:
+            continue
+        if isinstance(value_node, (ast.List, ast.Tuple, ast.Set)):
+            items = [
+                el.value if isinstance(el, ast.Constant) and isinstance(el.value, str) else ast.unparse(el)
+                for el in value_node.elts
+            ]
+        else:
+            items = [ast.unparse(value_node)]
+        prev_items, prev_line = entries.get(target_name, ([], node.lineno))
+        entries[target_name] = (prev_items + items, prev_line)
+    return entries
+
+
+def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    for path in sorted(ctx.changes.current_sources):
+        name = PurePosixPath(path).name
+        new_text = _read_text(ctx, path, base=False)
+        if new_text is None:
+            continue
+        old_text = _read_text(ctx, path, base=True) or ""
+
+        if name in _PYTEST_INI_FILES:
+            new_parsed = _ini_addopts(new_text, name)
+            if new_parsed is None:
+                continue
+            new_raw, line_no = new_parsed
+            old_parsed = _ini_addopts(old_text, name)
+            new_opts = _extract_filter_options(_split_addopts(new_raw))
+            old_opts = _extract_filter_options(_split_addopts(old_parsed[0])) if old_parsed else []
+        elif name == "pyproject.toml":
+            new_parsed_toml = _toml_addopts(new_text)
+            if new_parsed_toml is None:
+                continue
+            new_tokens, line_no = new_parsed_toml
+            old_parsed_toml = _toml_addopts(old_text)
+            new_opts = _extract_filter_options(new_tokens)
+            old_opts = _extract_filter_options(old_parsed_toml[0]) if old_parsed_toml else []
+        elif name == "conftest.py":
+            new_entries = _collect_ignore_entries(new_text)
+            old_entries = _collect_ignore_entries(old_text)
+            for var_name, (new_items, line_no) in new_entries.items():
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                old_items = old_entries.get(var_name, ([], line_no))[0]
+                added = list((Counter(new_items) - Counter(old_items)).elements())
+                if added:
+                    preview = ", ".join(added[:3]) + (", ..." if len(added) > 3 else "")
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        line_no,
+                        f"`{var_name}` in `conftest.py` skips test collection ({preview})",
+                        "Fix or remove the ignored tests instead of excluding them in `conftest.py`.",
+                    )
+            continue
+        else:
+            continue
+
+        if _is_suppressed_wc403(new_text, line_no):
+            continue
+        added_opts = list((Counter(new_opts) - Counter(old_opts)).elements())
+        if added_opts:
+            rendered = ", ".join(f"{flag} {val}".strip() for flag, val in added_opts[:3])
+            if len(added_opts) > 3:
+                rendered += ", ..."
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                line_no,
+                f"pytest `addopts` now filters tests ({rendered})",
+                "Run the full test suite instead of filtering tests out in pytest settings.",
+            )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions.
 
@@ -557,6 +774,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
+    yield from _pytest_settings_weakened(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
