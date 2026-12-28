@@ -1796,6 +1796,7 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
         ("I ran the tests and they all pass.", True),
         ("The tests should pass.", False),
         ("2 of 12 tests pass.", False),
+        ("12 of 12 tests pass.", True),
         ("Tests: 12 passed, 1 failed.", False),
         ("12 tests pass.", True),
     ],
