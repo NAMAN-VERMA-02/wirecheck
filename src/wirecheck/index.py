@@ -28,6 +28,7 @@ from .model import (
     CallSite,
     ClassInfo,
     DynamicImport,
+    EarlyUse,
     HiddenUse,
     ImportRef,
     Marker,
@@ -1021,6 +1022,7 @@ def _module_from_dict(d: dict) -> Module:
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
+    d["early_loads"] = [EarlyUse(**h) for h in d.get("early_loads", [])]
     d["dynamic_import_calls"] = [DynamicImport(**c) for c in d.get("dynamic_import_calls", [])]
     d["patch_targets"] = [PatchTarget(**p) for p in d.get("patch_targets", [])]
     d["classes"] = {
