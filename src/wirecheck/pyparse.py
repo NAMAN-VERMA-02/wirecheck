@@ -594,6 +594,8 @@ class _Collector(ast.NodeVisitor):
     visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        # `m.group() if (m := f()) else None` over several lines runs the binding first.
+        self._binding_scope().unsafe.add(node.target.id)
         # `:=` inside a comprehension binds in the scope around it.
         current = self.scope
         while self.scope.kind == "comprehension" and self.scope.parent is not None:

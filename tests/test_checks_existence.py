@@ -659,6 +659,16 @@ def test_wc104_read_before_the_line_that_sets_the_local(repo):
     assert "line 3" in f.hint
 
 
+def test_wc104_walrus_in_a_condition_binds_before_the_line_above_it(repo):
+    repo.write(
+        {
+            "app/x.py": "import re\n\n\ndef f(s):\n    return (\n        m.group(1)\n"
+            "        if (m := re.match('a', s))\n        else None\n    )\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
 def test_wc104_read_before_a_conditional_assignment(repo):
     repo.write(
         {
