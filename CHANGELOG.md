@@ -3,9 +3,14 @@
 ## Unreleased
 
 **New**
-- WC101 checks the code cells of changed Jupyter notebooks and shows the cell and its line (#279). The other rules do
-  not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add it to the
-  `matcher`.
+- WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
+  rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
+  it to the `matcher`.
+
+**Fewer false alarms**
+- WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
+- WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
+  one that another copy of the module defines, such as a file next to a script (#279).
 
 ## 0.6.0 (2026-12-28)
 

@@ -133,7 +133,9 @@ One `ast` pass per file. Records:
 * Added lines come from comparing the code of the base version with the code now. Git's added lines count JSON, where
   a line gets a comma when another one follows, and `nbstripout` makes git count a different file than the one on disk.
 * A notebook that writes a `.py` file (`%%writefile`) or runs `git clone` is not judged: its imports may find that code.
-* Only rules that ask for `changed_notebooks()` see notebooks, for now WC101. They are not part of the index.
+* Cells run in any order, so names belong to the whole notebook. `is_sure(name)` tells whether an imported name can only
+  mean that import. WC103 skips the others.
+* Only rules that ask for `changed_notebooks()` see notebooks, for now WC101 and WC103. They are not part of the index.
 
 ### C. Configuration (`config.py`)
 `[tool.wirecheck]` or `.wirecheck.toml`: source roots, extra entry points, rule selection

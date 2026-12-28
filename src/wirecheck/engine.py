@@ -303,14 +303,16 @@ def run_check(
         for f in conflict_findings:
             f.severity = cfg.severity.get(f.rule, f.severity)
 
+    # A workflow file is read as text by WC403, so its added lines stay in the change set.
+    kept = lambda p: gitdiff.has_code(p) or gitdiff.is_workflow(p)  # noqa: E731
     changes = replace(
         changes,
-        added_lines={p: v for p, v in changes.added_lines.items() if gitdiff.has_code(p)},
-        new_files={p for p in changes.new_files if gitdiff.has_code(p)},
+        added_lines={p: v for p, v in changes.added_lines.items() if kept(p)},
+        new_files={p for p in changes.new_files if kept(p)},
         deleted_files={p for p in changes.deleted_files if p.endswith(".py")},
-        renamed_from={p: v for p, v in changes.renamed_from.items() if gitdiff.has_code(p)},
-        base_sources={p: v for p, v in changes.base_sources.items() if gitdiff.has_code(p)},
-        current_sources={p: v for p, v in changes.current_sources.items() if gitdiff.has_code(p)},
+        renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
+        base_sources={p: v for p, v in changes.base_sources.items() if kept(p)},
+        current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},
     )
     has_python_changes = bool(changes.added_lines or changes.deleted_files)
     # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.

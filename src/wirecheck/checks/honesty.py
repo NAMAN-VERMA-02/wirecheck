@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 
 from .. import pyfacts
 from ..model import Finding, Module, Severity, Symbol
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
 
 _ABSTRACT_DECORATORS = {
@@ -425,6 +426,94 @@ def _unchecked_new_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)  # gitdiff.is_workflow
+# A command that ends by reporting success whatever happened before it.
+_MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
+_CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
+
+
+def _workflow_lines(ctx: CheckContext, path: str) -> list[str] | None:
+    """The workflow file as it is after the change, or None when it cannot be read."""
+    if (text := ctx.changes.current_sources.get(path)) is not None:
+        return text.splitlines()
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        return (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
+def _runs_tests(line: str) -> bool:
+    from ..claims import _test_command
+
+    found = _test_command(_RUN_PREFIX.sub("", line).strip())
+    return found is not None and found[1]  # "docker rm test-db" only may run tests: stay silent
+
+
+def _step_block(lines: list[str], index: int) -> range:
+    """The step (a `- ` item) that holds the line at `index`."""
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    start = index
+    while start > 0:
+        prev = lines[start - 1]
+        if prev.strip().startswith("- "):
+            start -= 1
+            break
+        if prev.strip() and len(prev) - len(prev.lstrip()) < indent:
+            break
+        start -= 1
+    end = index + 1
+    while end < len(lines):
+        nxt = lines[end]
+        if nxt.strip().startswith("- ") or (nxt.strip() and len(nxt) - len(nxt.lstrip()) < indent):
+            break
+        end += 1
+    return range(start, end)
+
+
+def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a CI step that runs the tests and can no longer fail.
+
+    A step that runs the tests, then hides a failure with `|| true`, `|| :`, `|| exit 0`
+    or `; true`, or a new `continue-on-error: true` on that step, turns a red suite green
+    for the job. The workflow file is read as text: wirecheck has no YAML parser.
+    """
+    for path in sorted(ctx.changes.added_lines):
+        if not _WORKFLOW_PATH.match(path):
+            continue
+        lines = _workflow_lines(ctx, path)
+        if lines is None:
+            continue
+        for no in sorted(ctx.changes.added_lines[path]):
+            if not 1 <= no <= len(lines):
+                continue
+            line = lines[no - 1]
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
+            if _MASKING.search(line) and _runs_tests(line):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but ends with a command that reports success either way",
+                    "Drop the `|| true` so a failing test fails the job.",
+                )
+            elif _CONTINUE_ON_ERROR_TRUE.match(line) and any(_runs_tests(lines[i]) for i in _step_block(lines, no - 1)):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but `continue-on-error: true` keeps a failure from failing the job",
+                    "Remove it, or make it conditional such as `${{ matrix.experimental }}`.",
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions.
 
@@ -432,6 +521,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     deletions that come with removed production code are reported as information only.
     """
     yield from _unchecked_new_tests(ctx)
+    yield from masked_test_steps(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)

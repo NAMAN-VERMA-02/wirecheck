@@ -872,7 +872,12 @@ class _Collector(ast.NodeVisitor):
             isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
         ):
             self.mod.foreign_attr_stores.add(node.attr)
-        if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
+        if (
+            isinstance(node.value, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and not self.store_error_depth
+            and not self._guarded(node.value, node.attr)
+        ):
             self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)

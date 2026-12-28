@@ -281,6 +281,57 @@ def test_wc103_silent_when_attribute_is_assigned_at_runtime(repo):
     assert not findings_for(repo.check(), "WC103")
 
 
+_NET = "class Net:\n    @classmethod\n    def make(cls):\n        return cls()\n"
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from .Net import Net\n",
+        "from app.Net import Net\n",
+        "from .Net import *\n",
+        "from .Net import Net as _Net\n\nNet = _Net\n",
+        "def Net():\n    pass\n",
+    ],
+)
+def test_wc103_silent_when_a_package_hands_out_a_class_named_like_its_file(repo, init):
+    repo.write({"app/__init__.py": init, "app/Net.py": _NET}).commit()
+    repo.write({"app/api.py": "from app import Net\n\nprint(Net.make())\n"})
+    assert not findings_for(repo.check(), "WC103")
+
+
+@pytest.mark.parametrize("init", ["", "from . import Net\n", "import app.Net\n", "from .other import *\n"])
+def test_wc103_still_reads_the_file_when_the_package_does_not_replace_it(repo, init):
+    repo.write({"app/__init__.py": init, "app/Net.py": _NET, "app/other.py": "y = 1\n"}).commit()
+    repo.write({"app/api.py": "from app import Net\n\nprint(Net.make())\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert "`Net.make`" in f.message
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "if hasattr(users, 'extra'):\n    print(users.extra)",
+        "try:\n    print(users.extra)\nexcept AttributeError:\n    pass",
+        "with contextlib.suppress(AttributeError):\n    print(users.extra)",
+        "with pytest.raises(AttributeError):\n    print(users.extra)",
+    ],
+)
+def test_wc103_silent_when_the_attribute_may_be_missing_on_purpose(repo, use):
+    repo.write({"app/api.py": f"import contextlib\n\nimport pytest\n\nfrom app import users\n\n{use}\n"})
+    assert not findings_for(repo.check(), "WC103")
+    repo.write({"app/api.py": f"import contextlib\n\nimport pytest\n\nfrom app import users\n\n{use}\nusers.nope()\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert "`users.nope`" in f.message
+
+
+def test_wc103_silent_for_a_file_next_to_the_script(repo):
+    repo.write({"helper.py": "def other():\n    pass\n", "my-tools/helper.py": "def nice():\n    pass\n"}).commit()
+    repo.write({"my-tools/run.py": "import helper\n\nhelper.nice()\nhelper.nope()\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert "`helper.nope`" in f.message
+
+
 # WC104 ------------------------------------------------------------------------------
 def test_wc104_undefined_name(repo):
     repo.write({"app/api.py": "def handler(title):\n    return slugify(title)\n"})

@@ -1,4 +1,4 @@
-"""Jupyter notebooks: reading the cells, and WC101 with cell and line."""
+"""Jupyter notebooks: reading the cells, and WC101 and WC103 with cell and line."""
 
 import json
 import sys
@@ -121,6 +121,105 @@ def test_a_cell_that_does_not_parse_is_skipped_alone(repo):
     repo.write({"demo.ipynb": nb(*cells)})
     (f,) = repo.check().findings
     assert (f.cell, f.cell_line) == (6, 1)
+
+
+# WC103 ---------------------------------------------------------------------------------
+IMPORT = "from app import store"
+MISSING = "store.svae(1)"
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        [IMPORT, MISSING],
+        [MISSING, IMPORT],  # cells can run in any order
+        [IMPORT, IMPORT, MISSING],  # the same thing twice
+        ["import app.store as store", "import numpy as np\nother = store.save(1)", MISSING],
+        [IMPORT, "%matplotlib inline\n!ls", MISSING],
+        [IMPORT, "data.store = 1\nf(store=2)", MISSING],  # neither binds the name
+        [IMPORT, "def show(store):\n    return store.x", MISSING],  # another `store`, only in there
+        [IMPORT, "[store.x for store in stores]", MISSING],
+        [IMPORT, "store?", "?store", "store.save?", MISSING],
+        [IMPORT, "!ls store\n%timeit store.save(1)", MISSING],
+        [IMPORT, "%%bash\nls store", MISSING],
+        [IMPORT, "get_ipython().run_line_magic('matplotlib', 'inline')", MISSING],
+        ["import importlib", IMPORT, "importlib.reload(store)", MISSING],
+    ],
+)
+def test_wc103_reads_names_from_the_whole_notebook(repo, cells):
+    repo.write({"demo.ipynb": nb(*map(code, cells))})
+    (f,) = repo.check().findings
+    assert (f.rule, f.cell, f.cell_line) == ("WC103", cells.index(MISSING) + 1, 1)
+    assert "`save`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        [IMPORT, "store.save(1)"],
+        [IMPORT, MISSING, "store = open('x')"],
+        [IMPORT, "import store", MISSING],
+        [IMPORT, "from .other import store", MISSING],
+        [IMPORT, f"def show(store):\n    {MISSING}"],
+        [IMPORT, f"for store in stores:\n    {MISSING}"],
+        [IMPORT, f"with connect() as store:\n    {MISSING}"],
+        [IMPORT, f"[{MISSING} for store in stores]"],
+        [IMPORT, "class store:\n    pass", MISSING],
+        [IMPORT, f"try:\n    f()\nexcept OSError as store:\n    {MISSING}"],
+        [IMPORT, "match x:\n    case {**store}:\n        pass", MISSING],
+        [IMPORT, "match x:\n    case [*store]:\n        pass", MISSING],
+        [f"try:\n    {IMPORT}\nexcept ImportError:\n    store = None", MISSING],
+        [IMPORT, "from numpy import *", MISSING],
+        [IMPORT, "%run setup.py", MISSING],
+        [IMPORT, "store = !ls", MISSING],
+        [IMPORT, "%%capture store\nx = 1", MISSING],
+        [IMPORT, "%%bash --out store\nls", MISSING],
+        [IMPORT, "print 'Python 2'\nstore = 1", MISSING],
+        [IMPORT, "%time store = connect()", MISSING],
+        [IMPORT, "%load setup.py", MISSING],
+        [IMPORT, "%store -r", MISSING],
+        [IMPORT, "%store -r store", MISSING],
+        [IMPORT, "get_ipython().run_line_magic('run', 'setup.py')", MISSING],
+        [IMPORT, "exec(open('setup.py').read())", MISSING],
+        [IMPORT, "globals()['store'] = connect()", MISSING],
+        [IMPORT, "def connect():\n    global store\n    store = 1", MISSING],
+        [IMPORT, "def f():\n    from other import store\n    return store.zip"],
+        [IMPORT, "del store", MISSING],
+        [IMPORT, "if (store := connect()):\n    pass", MISSING],
+        [IMPORT, "store.svae = store.save", MISSING],
+        [IMPORT, "setattr(store, 'svae', store.save)", MISSING],
+        [IMPORT, f"if hasattr(store, 'svae'):\n    {MISSING}"],
+        [IMPORT, "ok = hasattr(store, 'svae')", f"if ok:\n    {MISSING}"],
+        [IMPORT, f"try:\n    {MISSING}\nexcept AttributeError:\n    pass"],
+        [IMPORT, f"{MISSING}  # wirecheck: ignore[WC103]"],
+        ["store = connect()", MISSING],
+    ],
+)
+def test_wc103_stays_silent_when_the_name_may_mean_something_else(repo, cells):
+    repo.write({"demo.ipynb": nb(*map(code, cells))})
+    assert findings_for(repo.check(), "WC103") == []
+
+
+@pytest.mark.parametrize("folder", ["notebooks", "my-notebooks"])  # the second is no package name
+def test_wc103_silent_for_a_file_next_to_the_notebook(repo, folder):
+    repo.write({"helper.py": "def other():\n    pass\n", f"{folder}/helper.py": "def nice():\n    pass\n"}).commit()
+    repo.write({f"{folder}/demo.ipynb": nb(code("import helper\nhelper.nice()\nhelper.nope()"))})
+    (f,) = repo.check().findings
+    assert (f.rule, f.cell_line) == ("WC103", 3)
+
+
+def test_wc103_silent_for_a_class_named_like_its_file(repo):
+    net = "class Net:\n    def make():\n        pass\n"
+    repo.write({"app/__init__.py": "from .Net import Net\n", "app/Net.py": net}).commit()
+    repo.write({"demo.ipynb": nb(code("from app import Net\nNet.make()"))})
+    assert repo.rules() == []
+
+
+def test_wc103_reports_only_added_lines(repo):
+    repo.write({"demo.ipynb": nb(code(IMPORT), code(MISSING))}).commit()
+    repo.write({"demo.ipynb": nb(code(IMPORT), code(MISSING), code("store.laod()"))})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert f.cell == 3 and "`laod`" in f.message
 
 
 # Only what the change added ----------------------------------------------------------

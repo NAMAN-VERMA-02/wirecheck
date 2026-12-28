@@ -82,6 +82,14 @@ def has_code(path: str) -> bool:
     return path.endswith(".py") or is_notebook(path)
 
 
+_WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
+
+
+def is_workflow(path: str) -> bool:
+    """A GitHub Actions workflow file: the one non-Python file whose text the checks read."""
+    return bool(_WORKFLOW_PATH.match(path))
+
+
 @dataclass
 class ChangeSet:
     base: str | None
