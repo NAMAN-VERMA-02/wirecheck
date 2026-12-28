@@ -137,6 +137,11 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "replace with real",
         re.compile(r"\breplace (?:this |it )?with (?:the |a |an |your )?(?:real|actual|proper)\b", re.IGNORECASE),
     ),
+    (
+        "simulate the API call",
+        re.compile(r"\bsimulat(?:e|ing) (?:the |an? )?(?:API call|request)\b", re.IGNORECASE),
+    ),
+    ("temporary workaround", re.compile(r"\btemporary (?:workaround|fix)\b", re.IGNORECASE)),
     ("hardcoded for now", re.compile(r"\bhard-?coded (?:for now|temporarily)\b", re.IGNORECASE)),
     (
         "existing code elided",
