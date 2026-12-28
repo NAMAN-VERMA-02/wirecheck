@@ -959,6 +959,8 @@ class _Collector(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         self._record_custom_test_env(node)
+        if pyfacts.is_test_special_case(node):
+            self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
         if not self.debug_depth and (dbg := self._debugger_call_label(node)):
             self.mod.markers.append(Marker(node.lineno, "debugger", dbg, pyfacts.excerpt(ast.unparse(node))))
         func = node.func
