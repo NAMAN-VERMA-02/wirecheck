@@ -367,6 +367,28 @@ def sum_prices(rows):
     assert "app.core.total" in f.hint and "app/core.py" in f.message
 
 
+def test_wc306_two_new_helpers(repo):
+    helper = """
+        def slug(text):
+            text = text.strip()
+            words = text.lower().split()
+            return "-".join(words)
+    """
+    repo.write({"app/b.py": helper, "app/a.py": helper})
+    (f,) = findings_for(repo.check(), "WC306")
+    assert f.path == "app/b.py" and "app/a.py:1" in f.message and "app.a.slug" in f.hint
+
+
+def test_wc306_new_helpers_with_different_logic(repo):
+    repo.write(
+        {
+            "app/a.py": "def clean(s):\n    s = s.strip()\n    s = s.lower()\n    return s\n",
+            "app/b.py": "def clean(s):\n    s = s.strip()\n    s = s.upper()\n    return s\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC306")
+
+
 def test_wc307_reinvented_helper(repo):
     repo.write(
         {
