@@ -581,20 +581,46 @@ def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
     return ignored
 
 
+_NEUTRAL_CALLS = {"isclose", "allclose", "isinstance", "all", "any"}
+
+
+def _is_trivial_compare_side(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value is None or isinstance(node.value, bool) or node.value == 0 or node.value == ""
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return not node.elts
+    if isinstance(node, ast.Dict):
+        return not node.keys
+    if isinstance(node, ast.Call):
+        last = dotted(node.func).rsplit(".", 1)[-1]
+        if last in ("type", "set", "frozenset", "list", "dict", "tuple"):
+            return not node.args or last == "type"
+    return False
+
+
+def _is_neutral_call(node: ast.expr) -> bool:
+    return isinstance(node, ast.Call) and dotted(node.func).rsplit(".", 1)[-1] in _NEUTRAL_CALLS
+
+
 def _assertion_strength(test: ast.expr) -> str:
-    """ "exact" for `==`, "weak" for `is not None` / a truth check / `in`, else ""."""
+    """ "exact" for `==` pinning a value, "weak" for `is not None` / a truth
+    check / `in`, else "". Cleanups (== True, == [], type(x) == ...) are
+    neither exact nor weak, and neither are isclose/isinstance/all/any."""
     if isinstance(test, ast.BoolOp):
         kinds = {_assertion_strength(v) for v in test.values}
         return "exact" if "exact" in kinds else "weak" if kinds == {"weak"} else ""
     if isinstance(test, ast.Compare):
+        sides = [test.left, *test.comparators]
         if any(isinstance(op, ast.Eq) for op in test.ops):
-            return "exact"
+            return "" if any(_is_trivial_compare_side(s) for s in sides) else "exact"
         weak_ops = (ast.IsNot, ast.In)
         if any(isinstance(op, weak_ops) for op in test.ops):
             return "weak"
         return ""
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         return _assertion_strength(test.operand) if isinstance(test.operand, ast.Compare) else "weak"
+    if _is_neutral_call(test):
+        return ""
     return "weak"
 
 
@@ -640,8 +666,10 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
                 skips.append(prefix + (name or last))
             elif last.startswith("assert") or last in ("raises", "warns", "fail", "expect"):
                 asserts += 1
-                exact += last in ("assertEqual", "assertDictEqual", "assertListEqual", "assertTupleEqual")
-                weak += last in ("assertTrue", "assertIn", "assertIsNotNone")
+                if last in ("assertEqual", "assertDictEqual", "assertListEqual", "assertTupleEqual"):
+                    exact += not any(_is_trivial_compare_side(a) for a in sub.args[:2])
+                elif last in ("assertTrue", "assertIn", "assertIsNotNone"):
+                    weak += not (sub.args and _is_neutral_call(sub.args[0]))
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips, exact, weak
