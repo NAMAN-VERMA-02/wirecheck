@@ -414,6 +414,18 @@ _DOCS_PASSIVE = re.compile(
     r"^\W*(README|readme|CHANGELOG|changelog|docstrings?|documentation|docs)\b[^.]{0,40}?\b(updated|added|extended|revised)\b",
     re.IGNORECASE,
 )
+_TYPE_HINTS = re.compile(
+    rf"\b({_ADD})\b\s+"
+    r"(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\b"
+    r"(?:\s+(?:to|for|on)\s+`?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`?(?:\(\))?)?",
+    re.IGNORECASE,
+)
+_TYPE_HINTS_PASSIVE = re.compile(
+    r"^\W*(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\s+"
+    r"(?:were|have\s+been|are)\s+(?:added|introduced|included|implemented|written|created)\b"
+    r"(?:\s+(?:to|for|on)\s+`?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`?(?:\(\))?)?",
+    re.IGNORECASE,
+)
 _EXTS = (
     r"py|pyi|ts|tsx|js|jsx|mjs|cjs|md|rst|toml|ya?ml|json|cfg|ini|rs|go|"
     r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in|"
@@ -537,6 +549,13 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             m = _DOCS_PASSIVE.match(st)
             if m:
                 add(Claim("docs", no, st, verb="add", target=m.group(1).lower()))
+        m = _TYPE_HINTS.search(st)
+        if m:
+            add(Claim("type_hints", no, st, verb="add", target=(m.group(2) or "").strip()))
+        else:
+            m = _TYPE_HINTS_PASSIVE.match(st)
+            if m:
+                add(Claim("type_hints", no, st, verb="add", target=(m.group(1) or "").strip()))
         verb_m = re.match(
             rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_REMOVE}|{_RENAME})\b(.*)$",
             st,
@@ -601,7 +620,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
-        if verb in ("add", "remove"):
+        if verb in ("add", "remove") and not _TYPE_HINTS.search(st):
             for tok in _code_objects(rest):
                 name = _symbol_name(tok)
                 if name:
@@ -622,6 +641,7 @@ _TEST_DEF = re.compile(
     r"^\s*TEST(?:_F)?\s*\(\s*\w+\s*,\s*\w+\s*\)|"
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
+_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[^:]+)?\s*:")
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
 # Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
 _RUST_TEST = re.compile(r"^\s*#\[(?:tokio::)?test\]")
@@ -781,6 +801,24 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             f = ev.broken_callers[0]
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
+    if claim.kind == "type_hints":
+        target = claim.target.removesuffix("()").rsplit(".", 1)[-1] if claim.target else ""
+        has_ts = any(f.path.lower().endswith((".ts", ".tsx", ".mts", ".cts")) for f in files)
+        for f in files:
+            if not f.path.lower().endswith((".py", ".pyi")):
+                continue
+            for line in f.added:
+                m = _TYPE_HINT_DEF.match(line)
+                if not m:
+                    continue
+                name, params = m.group(1), m.group(2)
+                if target and name != target:
+                    continue
+                if re.search(r"(?:^|,)\s*\*{0,2}[A-Za-z_]\w*\s*:", params) or "->" in line:
+                    return Verdict(claim, "backed", f"type hints added to `{name}` in `{f.path}`")
+        if has_ts or ev.truncated:
+            return Verdict(claim, "unknown", "TypeScript files or incomplete patches")
+        return Verdict(claim, "unbacked", "no matching type annotations found in added lines")
     return Verdict(claim, "unknown", "")
 
 
@@ -791,6 +829,7 @@ _LABEL = {
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "compat": "nothing breaks",
+    "type_hints": "type hints were added",
 }
 
 

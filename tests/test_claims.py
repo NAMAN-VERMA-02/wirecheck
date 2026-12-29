@@ -159,6 +159,34 @@ def test_held_out_false_alarm_patterns_stay_silent():
     assert kinds(msg) == [("file", "add", "docs/memory.md")]
 
 
+def test_extracts_type_hint_claims():
+    msg = """
+## Summary
+- Added type hints to `save`
+- Added return type annotations to `get_user`
+- Added parameter type hints
+- Type hints were added to `process`
+- Type annotations have been added to `User.load`
+"""
+    got = kinds(msg)
+    assert ("type_hints", "add", "save") in got
+    assert ("type_hints", "add", "get_user") in got
+    assert ("type_hints", "add", "") in got
+    assert ("type_hints", "add", "process") in got
+    assert ("type_hints", "add", "User.load") in got
+
+
+def test_type_hint_plans_and_negations_are_not_claims():
+    msg = """
+- Will add type hints to save
+- No type hints were added
+- Planning to add type annotations
+- [ ] Added type hints to process
+- Added support for type hints
+"""
+    assert kinds(msg) == []
+
+
 # ---------------------------------------------------------------- verdicts
 def test_backed_claims_are_silent():
     msg = "- Added `get_user`\n- Added tests for `get_user`\n- Updated `app/users.py`"
@@ -358,6 +386,57 @@ def test_compat_claim_contradicted_by_broken_callers():
     broken = Finding("WC202", Severity.ERROR, "app/views.py", 9, "call no longer matches `get_user(uid, *, db)`")
     assert bad("No breaking changes.", ev(SRC, broken_callers=[broken])) == ["WC602"]
     assert bad("No breaking changes.", ev(SRC)) == []
+
+
+def test_type_hint_claim_backed_by_annotation():
+    src = C.FileDiff("app.py", added=["def save(data: str) -> bool:"])
+
+    verdicts, findings = C.check_report("Added type hints to save", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_claim_without_annotation():
+    src = C.FileDiff("app.py", added=["def save(data):", "    return data"])
+    assert bad("Added type hints to save", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_for_wrong_function():
+    src = C.FileDiff("app.py", added=["def load(data: str):"])
+    assert bad("Added type hints to save", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_in_typescript_is_unknown():
+    src = C.FileDiff("app.ts", added=["function save(data: string): void {"])
+
+    verdicts, findings = C.check_report("Added type hints to save", ev(src))
+
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+def test_type_hint_claim_without_function_name():
+    src = C.FileDiff("app.py", added=["def process(data: int):"])
+    verdicts, findings = C.check_report("Added type hints", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_claim_without_name_and_no_annotation():
+    src = C.FileDiff("app.py", added=["def process(data):"])
+    assert bad("Added type hints", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_ignores_dictionary_colon():
+    src = C.FileDiff("app.py", added=['def save(data={"a": 1, "b": 2,"c": 3}):'])
+    assert bad("Added type hints to save", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_ignores_regular_code():
+    src = C.FileDiff("app.py", added=["value = {'name': 'Alice'}"])
+    assert bad("Added type hints", ev(src)) == ["WC601"]
 
 
 # -------------------------------------------------------------- transcript
