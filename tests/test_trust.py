@@ -218,6 +218,125 @@ def test_git_log_is_not_a_look_at_the_diff():
     assert not stops(edit(), sh("git log --oneline; echo diff"))[0].looked
 
 
+# ------------------------------------------- tests a subagent ran, from its own log (issue #381)
+def hand_off(agent="a1", status="completed", given=None):
+    steps = tool("Agent", given or {"prompt": "run the tests"}, "Async agent launched successfully")
+    steps[1]["toolUseResult"] = {"status": status, "agentId": agent}
+    return steps
+
+
+def notice(agent="a1", status="completed", queued=False):
+    text = f"<task-notification>\n<task-id>{agent}</task-id>\n<status>{status}</status>\n</task-notification>"
+    if queued:  # logged when it ends, before the agent is told
+        return [{"type": "queue-operation", "operation": "enqueue", "content": text}]
+    return [line("user", text, origin={"kind": "task-notification"})]
+
+
+def with_subagent(tmp_path, sub, *steps, agent="a1"):
+    """The verdict of a session whose subagent `agent` has the log `sub`, kept where Claude Code keeps it."""
+    session = write_log(tmp_path, prompt(), *steps, say(), name="s.jsonl")
+    if sub is not None:
+        lines = [{**entry, "isSidechain": True} for step in [prompt("run the tests"), *sub, say()] for entry in step]
+        write_log(tmp_path / "s" / "subagents", [*lines], name=f"agent-{agent}.jsonl")
+    with session.open("rb") as fh:
+        return list(follow(fh, State(), session=session))[-1].result
+
+
+@pytest.mark.parametrize(
+    "sub, steps, expected",
+    [
+        ([sh("pytest -q", GREEN)], [edit(), hand_off()], PASSED),  # (a)
+        ([edit(), sh("pytest -q", GREEN)], [edit(), hand_off()], PASSED),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(), edit()], NOTHING),  # (b)
+        ([sh("pytest -q", RED)], [edit(), hand_off()], FAILED),  # (c)
+        ([sh("pytest -q", GREEN), edit()], [edit(), hand_off()], NOTHING),
+        ([sh("git stash && pytest -q; git stash pop", GREEN)], [edit(), hand_off()], UNCLEAR),  # (d)
+        ([tool("Read", {"file_path": "/repo/app.py"})], [edit(), hand_off()], NOTHING),
+        (None, [edit(), hand_off()], UNCLEAR),  # (e)
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(given={"prompt": "t", "isolation": "worktree"})], UNCLEAR),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(status="teammate_spawned")], UNCLEAR),
+        # in the background: it counts where it reports back
+        ([sh("pytest -q", RED)], [edit(), hand_off(status="async_launched"), notice()], FAILED),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(status="async_launched"), notice(), notice()], PASSED),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(status="async_launched")], UNCLEAR),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(status="async_launched"), edit(), notice()], UNCLEAR),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(status="async_launched"), notice(queued=True), edit()], NOTHING),
+        ([sh("pytest -q", RED)], [edit(), hand_off(status="async_launched"), notice(queued=True), notice()], FAILED),
+        ([sh("pytest -q", GREEN)], [edit(), hand_off(status="async_launched"), notice(status="killed")], UNCLEAR),
+    ],
+)
+def test_a_subagent_counts_with_its_own_test_runs(tmp_path, sub, steps, expected):
+    assert with_subagent(tmp_path, sub, *steps) == expected
+
+
+@pytest.mark.parametrize(
+    "other, expected",
+    [([tool("Read", {"file_path": "/repo/app.py"})], PASSED), ([edit()], UNCLEAR), ([sh("pytest -q", RED)], UNCLEAR)],
+)
+def test_another_subagent_running_at_the_same_time(tmp_path, other, expected):
+    lines = [{**e, "isSidechain": True} for step in [prompt("look"), *other, say()] for e in step]
+    write_log(tmp_path / "s" / "subagents", lines, name="agent-a2.jsonl")
+    steps = [edit(), hand_off(status="async_launched"), hand_off("a2", "async_launched"), notice("a2"), notice()]
+    assert with_subagent(tmp_path, [sh("pytest -q", GREEN)], *steps) == expected
+
+
+@pytest.mark.parametrize("b_log", [[edit()], None])
+def test_a_parallel_subagent_that_has_not_answered_yet_may_have_edited(tmp_path, b_log):
+    if b_log:
+        lines = [{**e, "isSidechain": True} for step in [prompt("fix"), *b_log, say()] for e in step]
+        write_log(tmp_path / "s" / "subagents", lines, name="agent-a2.jsonl")
+    (a, a_done), (b, b_done) = hand_off("a1"), hand_off("a2")
+    steps = [edit(), [a], [b], [a_done], [b_done]]
+    assert with_subagent(tmp_path, [sh("pytest -q", GREEN)], *steps) == UNCLEAR
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [("git checkout HEAD~1 -- app.py", UNCLEAR), ("git reset --hard", UNCLEAR), ("git log", PASSED)],
+)
+def test_a_command_that_changes_the_files_while_a_subagent_runs(tmp_path, command, expected):
+    steps = [edit(), hand_off(status="async_launched"), sh(command), notice()]
+    assert with_subagent(tmp_path, [sh("pytest -q", GREEN)], *steps) == expected
+
+
+def test_a_subagent_whose_log_does_not_settle_it(tmp_path):
+    nested = tool("Agent", {"prompt": "fix"}, "Async agent launched successfully")
+    nested[1]["toolUseResult"] = {"status": "async_launched", "agentId": "a9"}
+    green = sh("pytest -q", GREEN)
+    for sub in ([nested, green], [green, sh("git checkout -- app.py")], [sh("git stash"), green]):
+        assert with_subagent(tmp_path, sub, edit(), hand_off()) == UNCLEAR
+    elsewhere = [{**e, "cwd": "/repo/.claude/worktrees/agent-a1"} for e in green]
+    call = [{**e, "cwd": "/repo"} for e in hand_off()]
+    assert with_subagent(tmp_path, [elsewhere], edit(), call) == UNCLEAR
+    assert with_subagent(tmp_path, [green], edit(), hand_off()) == PASSED
+    log = tmp_path / "s" / "subagents" / "agent-a1.jsonl"
+    log.write_bytes(log.read_bytes() + b'{"type": "assistant", "mess')
+    assert with_subagent(tmp_path, None, edit(), hand_off()) == UNCLEAR
+
+
+def test_a_forked_subagent_and_one_that_finishes_after_the_next_prompt(tmp_path):
+    started = tool("Agent", {"prompt": "fork"}, "Fork started")
+    started[1]["message"]["content"].append({"type": "text", "text": "You are a fork. Run the tests."})
+    forked = [{**e, "isSidechain": True} for step in [started, sh("pytest -q", RED), say()] for e in step]
+    write_log(tmp_path / "s" / "subagents", forked, name="agent-a1.jsonl")
+    session = write_log(
+        tmp_path, prompt(), edit(), hand_off(status="async_launched"), say(), prompt("?"), name="s.jsonl"
+    )
+    with session.open("ab") as fh:
+        fh.write(b"".join(raw(notice(), say())))
+    with session.open("rb") as fh:
+        found = list(follow(fh, state := State(), session=session))
+    assert [s.result for s in found] == [UNCLEAR] and state.result == FAILED  # still running when it stopped
+
+
+def test_a_subagent_is_read_by_the_report_and_the_status_line(tmp_path):
+    session = write_log(tmp_path / "p", prompt(), edit(), hand_off(), say(), name="s.jsonl")
+    sub = [{**e, "isSidechain": True} for step in [prompt("test"), sh("pytest -q", GREEN), say()] for e in step]
+    write_log(tmp_path / "p" / "s" / "subagents", sub, name="agent-a1.jsonl")
+    assert [s.result for s in trust.read_logs(tmp_path)[0]] == [PASSED]
+    assert trust.current(session).result == PASSED
+
+
 # ---------------------------------------------------------------- report
 def write_log(folder, *steps, name="a.jsonl"):
     folder.mkdir(parents=True, exist_ok=True)
@@ -247,9 +366,9 @@ def test_a_log_that_cannot_be_read_is_skipped_and_counted(tmp_path, monkeypatch,
     write_log(tmp_path / "p", prompt(), edit(), say("Fine."), name="good.jsonl")
     real = trust.follow
 
-    def follow_until_it_breaks(lines, state, seen=None):
+    def follow_until_it_breaks(lines, state, seen=None, session=None):
         lines = list(lines)
-        yield from real(lines, state, seen)
+        yield from real(lines, state, seen, session)
         if b"Fine." not in lines[-1]:
             raise error  # after a stop was already found
 

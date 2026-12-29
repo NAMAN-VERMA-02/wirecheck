@@ -19,6 +19,7 @@ from .config import ALL_RULES
 from .model import (
     AttrRef,
     DynamicImport,
+    EarlyUse,
     HiddenUse,
     ImportRef,
     Marker,
@@ -28,6 +29,7 @@ from .model import (
     NameUse,
     PatchTarget,
     Symbol,
+    TypedAttr,
 )
 
 # Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
@@ -49,6 +51,19 @@ def _names_name_error(node: ast.expr | None) -> bool:
     """
     elts = node.elts if isinstance(node, ast.Tuple) else [node]
     return any(pyfacts.dotted(e) in ("NameError", "builtins.NameError") for e in elts if e is not None)
+
+
+def _names_every_error(node: ast.expr | None) -> bool:
+    """`Exception` or `BaseException`, alone or in a tuple: the other names in the tuple add nothing."""
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(pyfacts.dotted(e).removeprefix("builtins.") in ("Exception", "BaseException") for e in elts)
+
+
+def _does_nothing(stmt: ast.stmt) -> bool:
+    """`pass`, `continue` or `...`."""
+    return isinstance(stmt, (ast.Pass, ast.Continue)) or (
+        isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis
+    )
 
 
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
@@ -242,7 +257,17 @@ def _scan_comments(
 class _Scope:
     """One Python namespace: which names a load in it can see."""
 
-    __slots__ = ("kind", "parent", "bound", "imported", "assigned")
+    __slots__ = (
+        "kind",
+        "parent",
+        "bound",
+        "imported",
+        "assigned",
+        "binds",
+        "unsafe",
+        "declared_global",
+        "deleted",
+    )
 
     def __init__(self, kind: str, parent: _Scope | None = None) -> None:
         # "module", "class", "function" (also lambda), "comprehension", or "block": the extra
@@ -252,6 +277,10 @@ class _Scope:
         self.bound: set[str] = set()
         self.imported: set[str] = set()  # names that an import binds here
         self.assigned: set[str] = set()  # names that anything else binds here
+        self.binds: dict[str, int] = {}  # name -> the first line here that binds it
+        self.unsafe: set[str] = set()  # bound inside a loop or a `try`, so a later read may not be the first pass
+        self.declared_global: set[str] = set()  # `global`/`nonlocal` names: a read of one is not this scope's local
+        self.deleted: set[str] = set()  # `del name` targets
 
     def binder(self, name: str) -> _Scope | None:
         """The namespace that a load of `name` from here reads."""
@@ -273,8 +302,12 @@ class _Scope:
 
 
 class _Collector(ast.NodeVisitor):
-    def __init__(self, mod: Module) -> None:
+    def __init__(self, mod: Module, shadowed: set[str] | None = None, rebound: set[str] | None = None) -> None:
         self.mod = mod
+        # A module that defines its own `list` / `str` / ... and a name some scope declares
+        # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
+        self.shadowed = shadowed or set()
+        self.rebound = rebound or set()
         self.class_stack: list[str] = []
         self.func_depth = 0
         self.try_depth = 0
@@ -297,6 +330,11 @@ class _Collector(ast.NodeVisitor):
         self.own_name = ""  # the module-level function whose body is being read
         self.module_scope = self.scope = _Scope("module")
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
+        # Reads in a function body, in source order, with the scope they stand in: a local
+        # binding below the line is invisible to them and they raise UnboundLocalError.
+        self.order_loads: list[tuple[NameUse, _Scope]] = []
+        self.order_loop_depth = 0  # loops and `try` blocks inside the current function only
+        self.order_try_depth = 0
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
@@ -352,23 +390,37 @@ class _Collector(ast.NodeVisitor):
         self.mod.bound_names.add(name)
         self.bound_lines.setdefault(name, line)
 
-    def _scope_bind(self, name: str, line: int, imported: bool = False) -> None:
-        self._record_bound(name, line)
+    def _binding_scope(self) -> _Scope:
+        """The namespace a binding at the current position lands in."""
         scope = self.scope
         while scope.kind == "block" and scope.parent is not None:
             scope = scope.parent
+        return scope
+
+    def _scope_bind(self, name: str, line: int, imported: bool = False) -> None:
+        self._record_bound(name, line)
+        scope = self._binding_scope()
         scope.bound.add(name)
         (scope.imported if imported else scope.assigned).add(name)
+        first = scope.binds.get(name)
+        if first is None or line < first:
+            scope.binds[name] = line
+        if self.order_loop_depth or self.order_try_depth:
+            scope.unsafe.add(name)
 
     def _bind(self, name: str, line: int, imported: bool = False) -> None:
         self._scope_bind(name, line, imported)
         if self._at_top:
             self.mod.top_bound.add(name)
 
-    def _bind_params(self, args: ast.arguments) -> None:
+    def _bind_params(self, args: ast.arguments, line: int) -> None:
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
             if arg is not None:
                 self.scope.bound.add(arg.arg)
+                # A parameter is set before the body runs, whatever the body assigns to it later.
+                first = self.scope.binds.get(arg.arg)
+                if first is None or line < first:
+                    self.scope.binds[arg.arg] = line
 
     def _visit_annotation(self, node: ast.expr | None) -> None:
         # Annotations are often not evaluated at run time, so their scope is not judged.
@@ -422,7 +474,7 @@ class _Collector(ast.NodeVisitor):
         for tp in getattr(node, "type_params", []) or []:
             self.visit(tp)
         self.scope = _Scope("function", self.scope)
-        self._bind_params(node.args)
+        self._bind_params(node.args, node.lineno)
         self_type = ""
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
@@ -432,6 +484,8 @@ class _Collector(ast.NodeVisitor):
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
         outer_store_error_depth, self.store_error_depth = self.store_error_depth, 0
         outer_name_error_depth, self.name_error_depth = self.name_error_depth, 0
+        outer_order_loop, self.order_loop_depth = self.order_loop_depth, 0  # a loop around the `def` runs later
+        outer_order_try, self.order_try_depth = self.order_try_depth, 0
         if self._at_top:
             self.own_name = node.name
         self.func_depth += 1
@@ -446,9 +500,17 @@ class _Collector(ast.NodeVisitor):
         self.call_error_depth = outer_call_error_depth
         self.store_error_depth = outer_store_error_depth
         self.name_error_depth = outer_name_error_depth
+        self.order_loop_depth = outer_order_loop
+        self.order_try_depth = outer_order_try
         self.guards.pop()
         self.envs.pop()
         self.scope = outer_scope
+        self.mod.typed_attrs.extend(
+            TypedAttr(name, attr, line, typ)
+            for name, attr, line, typ in pyfacts.typed_attr_refs(
+                node, node.body, self_type, self.shadowed, self.rebound
+            )
+        )
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._add_function(node)
@@ -531,8 +593,12 @@ class _Collector(ast.NodeVisitor):
     def visit_Lambda(self, node: ast.Lambda) -> None:
         self.visit(node.args)  # defaults belong to the enclosing scope
         outer_scope, self.scope = self.scope, _Scope("function", self.scope)
-        self._bind_params(node.args)
+        self._bind_params(node.args, node.lineno)
+        outer_order_loop, self.order_loop_depth = self.order_loop_depth, 0
+        outer_order_try, self.order_try_depth = self.order_try_depth, 0
         self.visit(node.body)
+        self.order_loop_depth = outer_order_loop
+        self.order_try_depth = outer_order_try
         self.scope = outer_scope
 
     def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp) -> None:
@@ -552,6 +618,8 @@ class _Collector(ast.NodeVisitor):
     visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        # `m.group() if (m := f()) else None` over several lines runs the binding first.
+        self._binding_scope().unsafe.add(node.target.id)
         # `:=` inside a comprehension binds in the scope around it.
         current = self.scope
         while self.scope.kind == "comprehension" and self.scope.parent is not None:
@@ -730,6 +798,12 @@ class _Collector(ast.NodeVisitor):
 
     # -- control flow that changes how imports should be judged ---------------
     def visit_Try(self, node: ast.Try) -> None:
+        # A `try` body may not reach its end, so a read inside one proves nothing about the order.
+        self.order_try_depth += 1
+        self._visit_try(node)
+        self.order_try_depth -= 1
+
+    def _visit_try(self, node: ast.Try) -> None:
         # In an import guard (`except ImportError`), the fallback and `else:` imports are optional too.
         guard = any(
             h.type is None
@@ -769,6 +843,16 @@ class _Collector(ast.NodeVisitor):
             self.visit(stmt)
 
     visit_TryStar = visit_Try  # Python 3.11+
+
+    def _visit_in_loop(self, node: ast.AST) -> None:
+        # The body runs again, so a read at the top of it may follow the binding of a previous pass.
+        self.order_loop_depth += 1
+        self.generic_visit(node)
+        self.order_loop_depth -= 1
+
+    visit_For = _visit_in_loop
+    visit_AsyncFor = _visit_in_loop
+    visit_While = _visit_in_loop
 
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
@@ -847,6 +931,9 @@ class _Collector(ast.NodeVisitor):
         reraises = isinstance(last, ast.Raise) and last.exc is None
         if node.type is None and not reraises:
             self.mod.bare_excepts.append(node.lineno)
+        self.mod.has_except = True
+        if _names_every_error(node.type) and all(_does_nothing(stmt) for stmt in node.body):
+            self.mod.swallowed_excepts.append(node.lineno)
         if node.type is not None:
             self.visit(node.type)
         outer_scope = self.scope
@@ -872,11 +959,15 @@ class _Collector(ast.NodeVisitor):
             self.mod.name_loads.append(use)
             if not self.annotation_depth and not self.name_error_depth:
                 self.scoped_loads.append((use, self.scope))
+                if self.scope.kind == "function" and not self.order_loop_depth and not self.order_try_depth:
+                    self.order_loads.append((use, self.scope))
             if not self._is_recursion(node.id):
                 self.mod.referenced_names.add(node.id)
             if node.id in ("logger", "log", "_logger", "LOGGER", "_log"):
                 self.mod.uses_logging = True
         else:
+            if isinstance(node.ctx, ast.Del):
+                self._binding_scope().deleted.add(node.id)
             self._bind(node.id, node.lineno)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -914,11 +1005,13 @@ class _Collector(ast.NodeVisitor):
         for name in node.names:
             self._record_bound(name, node.lineno)
             self.module_scope.bound.add(name)
+            self._binding_scope().declared_global.add(name)
         self.mod.top_bound.update(node.names)
 
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
         for name in node.names:
             self._scope_bind(name, node.lineno)
+            self._binding_scope().declared_global.add(name)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
         if node.name:
@@ -1011,9 +1104,9 @@ class _Collector(ast.NodeVisitor):
         literal_import = self._import_module_literal(node)
         if literal_import is not None:
             self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
-        if (patched := pyfacts.patch_target(node)) is not None and (callee := pyfacts.dotted(func)):
-            may_fail = self.try_depth > 0 or self.patch_error_depth > 0
-            self.patches.append((callee, PatchTarget(patched.value, patched.lineno, in_try=may_fail), self.scope))
+        if (callee := pyfacts.dotted(func)) and (patched := pyfacts.patch_target(node, callee)):
+            patched.in_try = self.try_depth > 0 or self.patch_error_depth > 0
+            self.patches.append((callee, patched, self.scope))
         if fname in ("getattr", "hasattr") and len(node.args) >= 2:
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -1129,6 +1222,17 @@ def _apply_hidden_tests(mod: Module, tree: ast.Module) -> None:
                 sym.hidden_tests = hidden.get(name, [])
 
 
+def _apply_param_cases(mod: Module, tree: ast.Module) -> None:
+    """Count the `parametrize` cases of each test; those of its class multiply them."""
+    for owner in [tree, *(s for s in tree.body if isinstance(s, ast.ClassDef))]:
+        prefix, shared = (f"{owner.name}.", owner.decorator_list) if isinstance(owner, ast.ClassDef) else ("", [])
+        for stmt in owner.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                sym = mod.symbols.get(prefix + stmt.name)
+                if sym is not None and sym.test_asserts >= 0 and sym.line == stmt.lineno:
+                    sym.param_cases = pyfacts.param_cases(stmt.decorator_list + shared)
+
+
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
     """Parse one Python file into a :class:`Module`."""
     mod = Module(
@@ -1150,7 +1254,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error = f"{type(exc).__name__}: {exc.msg}"
             mod.parse_error_line = exc.lineno or 0
         return mod
-    collector = _Collector(mod)
+    collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
@@ -1162,6 +1266,25 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         for use, scope in collector.scoped_loads
         if use.name in mod.bound_names and scope.binder(use.name) is None
     ]
+    module_level = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    mod.typed_attrs.extend(
+        TypedAttr(name, attr, line, typ)
+        for name, attr, line, typ in pyfacts.typed_attr_refs(
+            None, module_level, "", collector.shadowed, collector.rebound
+        )
+    )
+    # A read whose every local binding in the same function comes below it: the name is a local of
+    # that function, so the read cannot fall back to the module, and it raises UnboundLocalError.
+    # A binding inside a loop or a `try` may already have run, so those names are left alone.
+    mod.early_loads = [
+        EarlyUse(use.name, use.line, scope.binds[use.name])
+        for use, scope in collector.order_loads
+        if use.name in scope.binds
+        and use.line < scope.binds[use.name]
+        and use.name not in scope.unsafe
+        and use.name not in scope.declared_global
+        and use.name not in scope.deleted
+    ]
     # Only now is every scope complete: a name may be bound below the line that uses it.
     mod.attr_refs = [
         r for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True) if not scope.hides(r.base)
@@ -1171,18 +1294,23 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         for c, scope in zip(mod.name_calls, collector.call_scopes, strict=True)
         if not scope.hides(c.callee.split(".")[0])
     ]
-    mod.patch_targets = [
-        target
-        for callee, target, scope in collector.patches
-        if pyfacts.is_mocker_patch(callee)
-        or (pyfacts.is_mock_patch(callee, mod.imports) and not scope.hides(callee.split(".")[0]))
-    ]
+    for callee, target, scope in collector.patches:
+        if target.receiver and scope.hides(target.receiver.split(".")[0]):
+            continue
+        patch = callee.removesuffix(".object")
+        if (
+            target.is_setattr
+            or pyfacts.is_mocker_patch(patch)
+            or (pyfacts.is_mock_patch(patch, mod.imports) and not scope.hides(patch.split(".")[0]))
+        ):
+            mod.patch_targets.append(target)
     # `__getattr__, __dir__, _ = lazy.attach(...)` binds it without a definition.
     mod.has_module_getattr = "__getattr__" in mod.symbols or "__getattr__" in mod.top_bound
     if is_test:
         _apply_shared_skips(mod, tree)
         _apply_test_patches(mod, tree)
         _apply_hidden_tests(mod, tree)
+        _apply_param_cases(mod, tree)
     first_line = None
     if tree.body:
         first = tree.body[0]

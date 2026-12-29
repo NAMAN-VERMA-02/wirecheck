@@ -196,7 +196,7 @@ RULE_DOCS = {
     "WC501": "A new name breaks the naming style the project consistently uses for that kind of symbol. "
     "Example: `def getUser()` in a snake_case codebase.",
     "WC502": "New `print()` in library code of a project that logs. Example: `print('saved')` instead of `logger.info`.",
-    "WC503": "New bare `except:` in a project that never uses them.",
+    "WC503": "New bare `except:`, or `except Exception: pass`, in a project that avoids them.",
     "WC504": "A relative import where the project uses absolute imports, or the reverse.",
     "WC505": "A new module has no paired test file where the project pairs every module with `test_<module>.py`.",
     "WC506": "A new public function has no docstring where the project documents nearly all of them (off by default).",
