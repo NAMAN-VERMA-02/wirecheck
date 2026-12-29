@@ -565,6 +565,7 @@ class Claim:
     target: str = ""  # file path, symbol name, doc kind, or ruff | mypy | lint | types
     target2: str = ""  # rename: new name
     count: int | None = None
+    mentioned_paths: tuple[str, ...] = ()
 
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -876,24 +877,25 @@ def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
-_ONLY_FILE_VERB = (
-    r"(?:chang(?:e|es|ed|ing)|touch(?:es|ed|ing)?|modif(?:y|ies|ied|ying)|edit(?:s|ed|ing)?|updat(?:e|es|ed|ing))"
-)
+_ONLY_FILE_VERB = r"(?:changed|touched|modified|edited|updated)"
 _ONLY_ACTIVE = re.compile(
     rf"^(?:(?:I|We|This PR|This change)\s+)?(?:only\s+{_ONLY_FILE_VERB}\b(.*)$|{_ONLY_FILE_VERB}\s+only\b(.*)$)",
     re.I,
 )
-_ONLY_PASSIVE = re.compile(
-    rf"^\s*only\s+(.+?)\s+(?:was|were|is|are|has been|have been|got)\s+{_ONLY_FILE_VERB}\b", re.I
-)
+_ONLY_PASSIVE = re.compile(rf"^\s*only\s+(.+?)\s+(?:was|were|has been|have been|got)\s+{_ONLY_FILE_VERB}\b", re.I)
 _NO_OTHER_FILES = re.compile(
     rf"^\s*no\s+(?:other\s+)?files?\s+"
     rf"(?:(?:besides|except|apart from|other than)\s+(.+?)\s+|other\s+than\s+(.+?)\s+)?"
-    rf"(?:was|were|is|are|has been|have been|got)\s+{_ONLY_FILE_VERB}\b(.*)$",
+    rf"(?:was|were|has been|have been|got)\s+{_ONLY_FILE_VERB}\b(.*)$",
     re.I,
 )
 _ONLY_CONTRAST = re.compile(r"\b(?:not|except|but|without|rather than|instead of)\b", re.I)
 _ONLY_ALONG_WITH = re.compile(r"\b(?:along with|together with|as well as)\b", re.I)
+_ONLY_PART_SCOPE = re.compile(
+    r"\b(?:in|for|during|at|as part of)\s+(?:the\s+|this\s+|that\s+|the\s+first\s+|the\s+last\s+)?"
+    r"(?:first\s+|last\s+|next\s+|initial\s+)?(?:step|commit|phase|stage|part|iteration)\b",
+    re.I,
+)
 
 
 def _iter_paths(obj: str) -> list[tuple[str, int, int]]:
@@ -934,7 +936,7 @@ def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     if st.rstrip().endswith("?"):
         return []
     masked_st = _CODE.sub(lambda m: "x" * len(m.group(0)), st)
-    if _NOT_DONE_YET.search(masked_st):
+    if _NOT_DONE_YET.search(masked_st) or _ONLY_PART_SCOPE.search(masked_st):
         return []
 
     def _has_negation(text: str) -> bool:
@@ -1020,6 +1022,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
     seen: set[tuple] = set()
+    mentioned_paths = tuple(dict.fromkeys(p for p, _, _ in _iter_paths(message)))
 
     def add(c: Claim) -> None:
         key = (c.kind, c.verb, c.target, c.target2)
@@ -1046,6 +1049,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
         for only_claim in _only_files_claims_in(no, st, negation=negation):
+            only_claim.mentioned_paths = mentioned_paths
             add(only_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
@@ -1782,6 +1786,12 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             if not any(_path_matches(c, f.path) or (f.old_path and _path_matches(c, f.old_path)) for c in claimed)
         ]
         other = [f.path for f in unclaimed if not _LOCK_FILE.search(f.path)]
+        if any(
+            _path_matches(p, f.path) or (f.old_path and _path_matches(p, f.old_path))
+            for f in unclaimed
+            for p in claim.mentioned_paths
+        ):
+            return Verdict(claim, "unknown", "the report also names another changed file")
         if other:
             shown = ", ".join(f"`{p}`" for p in sorted(set(other))[:3])
             return Verdict(claim, "contradicted", f"the change also touches {shown}")

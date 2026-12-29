@@ -1863,6 +1863,11 @@ def test_extracts_only_files_claims(message, expected_target):
         "The hook only touches `app/a.py`.",
         "The first commit only touched `app/a.py`.",
         "For the fix, I only changed `app/a.py`.",
+        "Only `app/a.py` was changed in the first commit.",
+        "I only changed `app/a.py` in this step.",
+        "Only edit `app/a.py`, never the generated files.",
+        "Updating only `app/a.py` is not enough.",
+        "Only `app/a.py` is touched by the migration script.",
     ],
 )
 def test_only_files_near_misses_stay_silent(message):
@@ -1877,6 +1882,20 @@ def test_only_files_contradicted_when_another_file_changed():
     assert [v.status for v in verdicts] == ["contradicted"]
     assert [f.rule for f in findings] == ["WC602"]
     assert "app/b.py" in findings[0].message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Only `app/a.py` was changed for the bug fix; `app/b.py` got a new test.",
+        "I only changed `app/a.py` in this step, then updated `app/b.py`.",
+        "I only touched `app/a.py`, plus a small tweak in `app/b.py`.",
+        "I only changed `app/a.py` to fix the bug. I also added `app/b.py`.",
+    ],
+)
+def test_only_files_stays_silent_when_report_names_other_changed_file(message):
+    evidence = ev(C.FileDiff("app/a.py", added=["x = 1"]), C.FileDiff("app/b.py", added=["y = 1"]))
+    assert bad(message, evidence) == []
 
 
 def test_only_files_backed_when_only_named_files_changed():
