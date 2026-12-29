@@ -388,52 +388,25 @@ def _walk_dep_tables(obj: object) -> set[str]:
     return out
 
 
-def _walk_dependency_group(
-    name: str,
-    groups: dict,
-    seen: set[str] | None = None,
-) -> set[str]:
-    """Collect dependencies from a PEP 735 group and its included groups."""
-    if seen is None:
-        seen = set()
-
-    if name in seen:
+def _dev_groups(data: dict) -> set[str]:
+    """The PEP 735 `dev` group and the groups it includes. Empty when the runtime dependencies are not in this file."""
+    project, groups = data.get("project"), data.get("dependency-groups")
+    if not isinstance(project, dict) or not isinstance(groups, dict):
         return set()
-
-    seen.add(name)
-    entries = groups.get(name, [])
-
-    if not isinstance(entries, list):
+    dynamic = project.get("dynamic")
+    if isinstance(dynamic, list) and "dependencies" in dynamic:
         return set()
-
-    names: set[str] = set()
-
-    for entry in entries:
-        if isinstance(entry, dict) and "include-group" in entry:
-            included = entry["include-group"]
-            if isinstance(included, str):
-                names |= _walk_dependency_group(included, groups, seen)
-        else:
-            names |= _walk_dep_tables(entry)
-
-    return names
-
-
-def _pyproject_dev_distributions(files: dict[str, str]) -> set[str]:
-    """Collect dependencies from the PEP 735 dev dependency group."""
-    if "pyproject.toml" not in files:
-        return set()
-
-    try:
-        data = tomllib.loads(files["pyproject.toml"])
-    except (tomllib.TOMLDecodeError, OSError):
-        return set()
-
-    groups = data.get("dependency-groups", {})
-    if not isinstance(groups, dict):
-        return set()
-
-    return _walk_dependency_group("dev", groups)
+    found: set[str] = set()
+    pending = ["dev"]
+    while pending:
+        name = pending.pop()
+        if name in found or not isinstance(entries := groups.get(name), list):
+            continue
+        found.add(name)
+        pending += [
+            e["include-group"] for e in entries if isinstance(e, dict) and isinstance(e.get("include-group"), str)
+        ]
+    return found
 
 
 def _hatch_env_dependencies(envs: object) -> set[str]:
@@ -634,10 +607,7 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
 _SETUP_PY_KEYS = ("install_requires", "setup_requires", "tests_require", "extras_require")
 
 
-def _setup_py_requirements(
-    text: str,
-    keys: tuple[str, ...] = _SETUP_PY_KEYS,
-) -> list[str]:
+def _setup_py_requirements(text: str) -> list[str]:
     """Requirement strings passed to `setup()`, following names assigned in the same file."""
     try:
         tree = ast.parse(text)
@@ -653,7 +623,7 @@ def _setup_py_requirements(
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
             assigned.setdefault(node.target.id, []).append(node.value)
         elif isinstance(node, ast.Call):
-            pending += [k.value for k in node.keywords if k.arg in keys]
+            pending += [k.value for k in node.keywords if k.arg in _SETUP_PY_KEYS]
     found: list[str] = []
     while pending:
         node = pending.pop()
@@ -726,127 +696,6 @@ _NOT_REQUIREMENTS = frozenset(
 )
 
 
-def _runtime_distributions(files: dict[str, str]) -> set[str]:
-    """Collect dependencies declared for runtime use across supported manifests."""
-    names: set[str] = set()
-
-    # Requirements files commonly used for runtime dependencies.
-    runtime_files = {
-        path
-        for path in files
-        if PurePosixPath(path).name in {"requirements.txt", "requirements.in"}
-        or PurePosixPath(path).as_posix() in {"requirements/base.txt", "requirements/prod.txt"}
-    }
-
-    # Runtime dependencies declared through setup.py.
-    if "setup.py" in files:
-        names |= _names_from_requirements(_setup_py_requirements(files["setup.py"], keys=("install_requires",)))
-
-    # Runtime dependencies declared through setup.cfg.
-    if "setup.cfg" in files:
-        with contextlib.suppress(configparser.Error):
-            config = configparser.ConfigParser()
-            config.read_string(files["setup.cfg"])
-
-            if config.has_option("options", "install_requires"):
-                names |= _names_from_requirements(config.get("options", "install_requires").splitlines())
-
-            if config.has_section("options.extras_require"):
-                for _, value in config.items("options.extras_require"):
-                    names |= _names_from_requirements(value.splitlines())
-
-    # Runtime dependencies declared in Pipfile [packages].
-    if "Pipfile" in files:
-        with contextlib.suppress(tomllib.TOMLDecodeError):
-            pipfile = tomllib.loads(files["Pipfile"])
-            packages = pipfile.get("packages", {})
-            if isinstance(packages, dict):
-                names |= {normalise(name) for name in packages}
-
-    # Runtime dependencies declared in pyproject.toml.
-    if "pyproject.toml" in files:
-        with contextlib.suppress(tomllib.TOMLDecodeError):
-            data = tomllib.loads(files["pyproject.toml"])
-
-            project = data.get("project", {})
-            if isinstance(project, dict):
-                names |= _walk_dep_tables(project.get("dependencies", []))
-
-                optional = project.get("optional-dependencies", {})
-                if isinstance(optional, dict):
-                    for group in optional.values():
-                        names |= _walk_dep_tables(group)
-
-            groups = data.get("dependency-groups", {})
-            if isinstance(groups, dict):
-                # Groups included by dev are also development-only.
-                dev_groups: set[str] = set()
-                pending = ["dev"]
-
-                while pending:
-                    group_name = pending.pop()
-                    if group_name in dev_groups:
-                        continue
-
-                    dev_groups.add(group_name)
-                    group = groups.get(group_name, [])
-
-                    if isinstance(group, list):
-                        for item in group:
-                            if isinstance(item, dict):
-                                included = item.get("include-group")
-                                if isinstance(included, str):
-                                    pending.append(included)
-
-                for group_name in groups:
-                    if group_name not in dev_groups:
-                        names |= _walk_dependency_group(group_name, groups)
-
-            tool = data.get("tool", {})
-            if isinstance(tool, dict):
-                poetry = tool.get("poetry", {})
-                if isinstance(poetry, dict):
-                    dependencies = poetry.get("dependencies", {})
-                    if isinstance(dependencies, dict):
-                        names |= {normalise(name) for name in dependencies}
-
-                    extras = poetry.get("extras", {})
-                    if isinstance(extras, dict):
-                        for group in extras.values():
-                            names |= _walk_dep_tables(group)
-
-                    poetry_groups = poetry.get("group", {})
-                    if isinstance(poetry_groups, dict):
-                        for group_name, group in poetry_groups.items():
-                            if group_name != "dev" and isinstance(group, dict):
-                                dependencies = group.get("dependencies", {})
-                                if isinstance(dependencies, dict):
-                                    names |= {normalise(name) for name in dependencies}
-
-            # Dynamic setuptools dependencies, including referenced files.
-            for path in _setuptools_requirement_files(files["pyproject.toml"]):
-                runtime_files.add(path)
-
-    # Follow -r includes from runtime requirement files.
-    pending = list(runtime_files)
-    visited: set[str] = set()
-
-    while pending:
-        path = pending.pop()
-        if path in visited or path not in files:
-            continue
-        visited.add(path)
-        names |= _names_from_requirements(files[path].splitlines())
-
-        base = PurePosixPath(path).parent
-        for include in _requirement_includes(files[path]):
-            included = PurePosixPath(posixpath.normpath((base / include).as_posix()))
-            if not included.is_absolute() and ".." not in included.parts:
-                pending.append(included.as_posix())
-
-    return names
-
-
 def _requirement_includes_in(files: dict[str, str]) -> set[str]:
     """Paths a manifest in *files* points to with `-r`, whatever their name."""
     reached: set[str] = set()
@@ -860,7 +709,8 @@ def _requirement_includes_in(files: dict[str, str]) -> set[str]:
     return reached
 
 
-def _parse_manifests(files: dict[str, str]) -> set[str]:
+def _parse_manifests(files: dict[str, str], *, dev: bool = True) -> set[str]:
+    """Every declared distribution; with `dev=False`, without what only the `dev` dependency group declares."""
     names: set[str] = set()
     hatch_envs: object = None
     dynamic_files: list[str] = []  # requirements files whatever their extension
@@ -881,8 +731,10 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
 
         dependency_groups = data.get("dependency-groups", {})
         if isinstance(dependency_groups, dict):
-            for group in dependency_groups.values():
-                names |= _walk_dep_tables(group)
+            left_out = set() if dev else _dev_groups(data)
+            for name, group in dependency_groups.items():
+                if name not in left_out:
+                    names |= _walk_dep_tables(group)
 
         tool = data.get("tool", {})
         if not isinstance(tool, dict):
@@ -902,17 +754,17 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
                         dependencies = group.get("dependencies", {})
                         if isinstance(dependencies, dict):
                             names |= {normalise(k) for k in dependencies}
-        pdm = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
+        pdm = tool.get("pdm", {}).get("dev-dependencies", {})
         for group in pdm.values():
             names |= _walk_dep_tables(group)
-        uv = data.get("tool", {}).get("uv", {}).get("dev-dependencies", [])
+        uv = tool.get("uv", {}).get("dev-dependencies", [])
         names |= _walk_dep_tables(uv)
-        hatch = data.get("tool", {}).get("hatch", {})
+        hatch = tool.get("hatch", {})
         if isinstance(hatch, dict):
             hatch_envs = hatch.get("envs")
         build = data.get("build-system", {}).get("requires", [])
         names |= _walk_dep_tables(build)
-        names |= _pixi_dependencies(data.get("tool", {}).get("pixi", {}))
+        names |= _pixi_dependencies(tool.get("pixi", {}))
     if "pixi.toml" in files:
         with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
             names |= _pixi_dependencies(tomllib.loads(files["pixi.toml"]))
@@ -1086,18 +938,9 @@ class DependencyOracle:
         return names
 
     @cached_property
-    def dev_only(self) -> set[str]:
-        """Dependencies declared only for development, not runtime or optional extras."""
-        dev_names: set[str] = set()
-        non_dev_names: set[str] = set()
-
-        for files in self._manifests:
-            with contextlib.suppress(ValueError):
-                dev_names |= _pyproject_dev_distributions(files)
-
-            non_dev_names |= _runtime_distributions(files)
-
-        return dev_names - non_dev_names
+    def not_dev(self) -> set[str]:
+        """What is still declared without the `dev` dependency groups."""
+        return set().union(*(_parse_manifests(files, dev=False) for files in self._manifests))
 
     @cached_property
     def own_distributions(self) -> set[str]:
@@ -1217,21 +1060,21 @@ class DependencyOracle:
                 return True
         return False
 
-    def is_declared(self, top: str) -> bool:
-        if not self.declared:
+    def is_declared(self, top: str, declared: set[str] | None = None) -> bool:
+        """Whether some manifest declares `top`, or one of the names in `declared` when given."""
+        declared = self.declared if declared is None else declared
+        if not declared:
             return False
         n = normalise(top)
         candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
         candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
-        if candidates & self.declared or any(
-            d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in self.declared
-        ):
+        if candidates & declared or any(d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in declared):
             return True  # `mem0` from `mem0ai`, `requests_oauthlib` from `requests-oauthlib`
         # Fall back to installed distribution metadata (slow, so only when needed).
-        return bool({normalise(d) for d in self.installed_map.get(top, [])} & self.declared)
+        return bool({normalise(d) for d in self.installed_map.get(top, [])} & declared)
 
     def classify(self, top: str) -> str:
-        """Return the dependency classification for an imported package."""
+        """Return one of: stdlib, project, known, declared, dev-only, installed-undeclared, unknown."""
         if self.is_stdlib(top):
             return "stdlib"
         if top in self.project_packages:
@@ -1239,15 +1082,11 @@ class DependencyOracle:
         if top in self.extra_known:
             return "known"
 
-        n = normalise(top)
-        candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
-        candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
-
-        dev_only = self.dev_only
-        if candidates & dev_only:
-            return "dev-only"
-
         if self.is_declared(top):
+            # Only an exact name counts as dev-only: `django-redis` in `dev` says nothing about `redis`.
+            names = {normalise(a) for a in {top, *IMPORT_ALIASES.get(top, ())}}
+            if names & (self.declared - self.not_dev) and not self.is_declared(top, self.not_dev):
+                return "dev-only"
             return "declared"
         if self.is_installed(top):
             return "installed-undeclared"

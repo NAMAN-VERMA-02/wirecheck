@@ -762,6 +762,32 @@ def test_wc102_runtime_requirements_file_wins_over_dev_group(tmp_path):
     assert not findings_for(repo.check(), "WC102")
 
 
+_DEV_FLASK = '[project]\nname = "app"\ndependencies = []\n[dependency-groups]\ndev = ["flask"]\n'
+
+
+@pytest.mark.parametrize(
+    ("files", "package"),
+    [
+        ({"pyproject.toml": _DEV_FLASK, "requirements-prod.txt": "flask\n"}, "flask"),
+        ({"pyproject.toml": _DEV_FLASK, "environment.yml": "dependencies:\n  - flask\n"}, "flask"),
+        ({"pyproject.toml": _DEV_FLASK, "pixi.toml": '[dependencies]\nflask = "*"\n'}, "flask"),
+        # the runtime dependencies are not in this file
+        ({"pyproject.toml": '[dependency-groups]\ndev = ["flask"]\n'}, "flask"),
+        ({"pyproject.toml": _DEV_FLASK.replace("dependencies = []", 'dynamic = ["dependencies"]')}, "flask"),
+        # a similar name in `dev` says nothing about the package itself
+        ({"pyproject.toml": _DEV_FLASK.replace("= []", '= ["redis"]').replace("flask", "django-redis")}, "redis"),
+        (
+            {"pyproject.toml": _DEV_FLASK.replace("= []", '= ["psycopg2-binary"]').replace("flask", "psycopg2")},
+            "psycopg2",
+        ),
+    ],
+)
+def test_wc102_any_other_declaration_wins_over_the_dev_group(tmp_path, files, package):
+    repo = Repo(tmp_path).write({**files, "app/__init__.py": ""}).commit()
+    repo.write({"app/pay.py": f"import {package}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_allows_dev_dependency_imported_only_for_type_checking(tmp_path):
     repo = (
         Repo(tmp_path)
