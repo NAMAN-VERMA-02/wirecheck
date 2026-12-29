@@ -302,8 +302,12 @@ class _Scope:
 
 
 class _Collector(ast.NodeVisitor):
-    def __init__(self, mod: Module) -> None:
+    def __init__(self, mod: Module, shadowed: set[str] | None = None, rebound: set[str] | None = None) -> None:
         self.mod = mod
+        # A module that defines its own `list` / `str` / ... and a name some scope declares
+        # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
+        self.shadowed = shadowed or set()
+        self.rebound = rebound or set()
         self.class_stack: list[str] = []
         self.func_depth = 0
         self.try_depth = 0
@@ -501,9 +505,11 @@ class _Collector(ast.NodeVisitor):
         self.guards.pop()
         self.envs.pop()
         self.scope = outer_scope
-        self.mod.builtin_attrs.extend(
+        self.mod.typed_attrs.extend(
             TypedAttr(name, attr, line, typ)
-            for name, attr, line, typ in pyfacts.builtin_attr_refs(node, node.body, self_type)
+            for name, attr, line, typ in pyfacts.typed_attr_refs(
+                node, node.body, self_type, self.shadowed, self.rebound
+            )
         )
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -1248,7 +1254,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error = f"{type(exc).__name__}: {exc.msg}"
             mod.parse_error_line = exc.lineno or 0
         return mod
-    collector = _Collector(mod)
+    collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
@@ -1261,8 +1267,11 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         if use.name in mod.bound_names and scope.binder(use.name) is None
     ]
     module_level = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-    mod.builtin_attrs.extend(
-        TypedAttr(name, attr, line, typ) for name, attr, line, typ in pyfacts.builtin_attr_refs(None, module_level)
+    mod.typed_attrs.extend(
+        TypedAttr(name, attr, line, typ)
+        for name, attr, line, typ in pyfacts.typed_attr_refs(
+            None, module_level, "", collector.shadowed, collector.rebound
+        )
     )
     # A read whose every local binding in the same function comes below it: the name is a local of
     # that function, so the read cannot fall back to the module, and it raises UnboundLocalError.
