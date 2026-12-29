@@ -1625,7 +1625,7 @@ def _check_status(tmp_path, claim, *calls):
     entries = [_user("fix it")]
     for i, (name, inp, out, *error) in enumerate(calls):
         entries += [_tool(str(i), name, inp), _result(str(i), out, *error)]
-    report, _, _, runs, _coverage = C.read_task(_transcript(tmp_path, *entries, _say(claim)))
+    report, _, _, runs = C.read_task(_transcript(tmp_path, *entries, _say(claim)))
     (v,) = [v for v in C.check_report(report, ev(check_runs=runs))[0] if v.claim.kind == "check_pass"]
     return v.status
 
@@ -1685,9 +1685,7 @@ def test_check_claims_against_the_session(tmp_path, claim, calls, status):
 
 def test_a_linter_run_is_still_no_test_run(tmp_path):
     log = [_user("fix it"), _tool("1", "Bash", {"command": "ruff check ."}), _result("1", _RUFF_OK)]
-    report, _, runs, checks, _coverage = C.read_task(
-        _transcript(tmp_path, *log, _say("All tests pass and ruff is clean."))
-    )
+    report, _, runs, checks = C.read_task(_transcript(tmp_path, *log, _say("All tests pass and ruff is clean.")))
     verdicts = C.check_report(report, ev(test_runs=runs, check_runs=checks))[0]
     assert {v.claim.kind: v.status for v in verdicts} == {"check_pass": "backed", "tests_pass": "contradicted"}
 
@@ -1828,81 +1826,3 @@ def test_a_version_from_clause_still_needs_its_number_in_the_change():
 )
 def test_tests_pass_phrasing(message, expected):
     assert (("tests_pass", "", "") in kinds(message)) is expected
-
-
-# ------------------------------------------------------------- coverage
-def test_a_coverage_number_is_a_claim():
-    assert kinds("Test coverage is now 95%.") == [("coverage", "", "95")]
-    assert kinds("Coverage went up to 96.3%, and the parser handles the rest.") == [("coverage", "", "96.3")]
-    assert kinds("96.3% line coverage now.") == [("coverage", "", "96.3")]
-
-
-def test_a_coverage_target_is_not_a_claim():
-    for message in (
-        "Coverage should reach 95%.",
-        "We aim for 95% coverage.",
-        "The target is 95% coverage.",
-        "Coverage is at least 95%.",
-        "Coverage is not 95%.",
-        "Coverage needs to reach 95%.",
-    ):
-        assert [c for c in C.extract_claims(message) if c.kind == "coverage"] == [], message
-
-
-def _coverage(percent: float, after: bool = True) -> C.CoverageReport:
-    return C.CoverageReport(percent, after)
-
-
-@pytest.mark.parametrize(
-    "claim, reports, status",
-    [
-        ("Test coverage is now 95%.", [_coverage(95.0)], "backed"),
-        ("Test coverage is now 95%.", [_coverage(91.0)], "contradicted"),
-        ("Test coverage is now 95%.", [_coverage(91.0), _coverage(94.6)], "backed"),  # 94.6 rounds to 95
-        ("Test coverage is now 95%.", [_coverage(91.0), _coverage(94.4)], "contradicted"),
-        ("Test coverage is now 96.3%.", [_coverage(96.3)], "backed"),
-        ("Test coverage is now 96.3%.", [_coverage(96.0)], "contradicted"),
-        ("Test coverage is now 95%.", [], "unbacked"),
-        ("Test coverage is now 95%.", None, "unknown"),
-    ],
-)
-def test_coverage_claims_against_the_session(claim, reports, status):
-    (v,) = [v for v in C.check_report(claim, C.Evidence(coverage_reports=reports))[0] if v.claim.kind == "coverage"]
-    assert v.status == status
-
-
-def test_an_unbacked_coverage_claim_is_a_finding():
-    _, findings = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=[]))
-    (f,) = findings
-    assert f.rule == C.UNBACKED and "coverage" in f.symbol
-
-
-def test_the_session_coverage_total_is_read_from_the_command_output(tmp_path):
-    t = _transcript(
-        tmp_path,
-        _user("Fix the parser"),
-        _tool("c1", "Bash", {"command": "python -m pytest --cov=src -q"}),
-        _result(
-            "c1",
-            "TOTAL                     1240     58    95%\n"
-            "Required test coverage of 90% reached. Total coverage: 95.32%\n",
-        ),
-        _say("Test coverage is now 95%."),
-    )
-    *_, coverage = C.read_task(t)
-    # The summary line is the total the session ended with; a table row is not reported twice.
-    assert coverage is not None and [round(r.percent, 2) for r in coverage] == [95.32]
-    (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
-    assert v.status == "backed"
-
-
-def test_a_session_without_a_coverage_report_leaves_the_claim_unbacked(tmp_path):
-    t = _transcript(
-        tmp_path,
-        _user("Fix the parser"),
-        _tool("c1", "Bash", {"command": "python -m pytest -q"}),
-        _result("c1", "120 passed in 3.4s"),
-        _say("Test coverage is now 95%."),
-    )
-    *_, coverage = C.read_task(t)
-    assert coverage == []
