@@ -1774,3 +1774,26 @@ def test_wc102_reports_near_miss_for_host_supplied_module(repo):
     repo.write({"app/api.py": "import bpy_helper\n"})
     (f,) = findings_for(repo.check(), "WC102")
     assert "bpy_helper" in f.message
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "def page():\n    return 1\n\n\napp.route('/z')(page)\n",
+        "def on(path):\n    made = app.route(path)\n    return made\n",
+        "@api.route('/i')\nclass Item(Resource): ...\n",
+        "@app.route('/q', endpoint=NAME)\ndef q(): ...\n",
+        "app.view_functions['z'] = print\n",
+    ],
+)
+def test_wc101_url_for_silent_when_an_endpoint_cannot_be_read(repo, extra):
+    view = "from flask import url_for\n\n\n@app.get('/cart')\ndef cart():\n    return url_for('missing')\n\n\n"
+    repo.write({"app/web.py": view})
+    assert findings_for(repo.check(), "WC101")
+    repo.write({"app/web.py": view + extra})
+    assert not [f for f in findings_for(repo.check(), "WC101") if "url_for" in f.message]
+
+
+def test_wc101_url_for_silent_when_the_project_has_no_view(repo):
+    repo.write({"app/links.py": "from flask import url_for\n\n\ndef home():\n    return url_for('index')\n"})
+    assert not findings_for(repo.check(), "WC101")

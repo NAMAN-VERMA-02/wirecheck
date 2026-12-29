@@ -443,21 +443,31 @@ def _flask_url_for_names(tree: ast.AST) -> set[str]:
 
 def _has_dynamic_flask_routing(tree: ast.AST) -> bool:
     """Return True if the module uses Flask routing patterns we cannot statically enumerate."""
+    on_functions = {
+        id(dec)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for dec in node.decorator_list
+    }
     for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "view_functions":
+            return True
         if isinstance(node, ast.Call):
+            # `app.route(p)(view)`, a helper around it, or a class as in Flask-RESTX
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "route" and id(node) not in on_functions:
+                return True
+            if (
+                isinstance(node.func, ast.Call)
+                and isinstance(node.func.func, ast.Attribute)
+                and node.func.func.attr in _FLASK_ROUTE_ATTRS
+            ):
+                return True
             if isinstance(node.func, ast.Attribute) and node.func.attr in {"add_resource", "endpoint"}:
                 return True
             if isinstance(node.func, ast.Name) and node.func.id == "Rule":
                 return True
             if isinstance(node.func, ast.Attribute) and node.func.attr == "Rule":
                 return True
-        elif (
-            isinstance(node, ast.Return)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Attribute)
-            and node.value.func.attr == "route"
-        ):
-            return True
     return False
 
 
@@ -471,7 +481,7 @@ def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
             source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
             tree = ast.parse(source)
         except (OSError, SyntaxError):
-            continue
+            return None
         if _has_dynamic_flask_routing(tree):
             return None
         for node in ast.walk(tree):
@@ -484,8 +494,9 @@ def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
                     ):
                         ep = next((kw.value for kw in dec.keywords if kw.arg == "endpoint"), None)
                         ep_name = _const_str(ep) if ep is not None else node.name
-                        if ep_name:
-                            views.add(ep_name)
+                        if ep_name is None:
+                            return None
+                        views.add(ep_name)
             elif (
                 isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_url_rule"
             ):
@@ -502,14 +513,13 @@ def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
                     views.add(ep_name)
                 else:
                     return None
-    return views
+    # Without a single view the app lives somewhere else, e.g. in an installed package.
+    return views if len(views) > 1 else None
 
 
 def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: `flask.url_for("name")` referencing a Flask view that does not exist."""
-    views = _collect_flask_views(ctx)
-    if views is None:
-        return
+    calls: list[tuple[Module, int, str]] = []
     changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
     for path in sorted(changed):
         mod = ctx.index.by_path.get(path)
@@ -531,19 +541,26 @@ def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
             if not node.args or not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, node.lineno)):
                 continue
             target = _const_str(node.args[0])
-            if target is None or "." in target or target in views:
-                continue
-            best = close_matches(target, sorted(views))
-            hint = "Did you mean " + ", ".join(f"`{b}`" for b in best) + "?" if best else ""
-            yield finding(
-                "WC101",
-                Severity.ERROR,
-                mod,
-                node.lineno,
-                f"`url_for({target!r})` references view `{target}`, which does not exist",
-                hint,
-                target,
-            )
+            if target is not None and "." not in target:
+                calls.append((mod, node.lineno, target))
+    # Reading every module is slow, so only when there is a new call to look up.
+    views = _collect_flask_views(ctx) if calls else None
+    if views is None:
+        return
+    for mod, line, target in calls:
+        if target in views:
+            continue
+        best = close_matches(target, sorted(views))
+        hint = "Did you mean " + ", ".join(f"`{b}`" for b in best) + "?" if best else ""
+        yield finding(
+            "WC101",
+            Severity.ERROR,
+            mod,
+            line,
+            f"`url_for({target!r})` references view `{target}`, which does not exist",
+            hint,
+            target,
+        )
 
 
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
