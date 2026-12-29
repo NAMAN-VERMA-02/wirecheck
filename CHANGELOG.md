@@ -23,6 +23,8 @@
   cases (#407).
 
 **Catches more**
+- WC201 reports a method that takes no parameter at all, so calling it on an instance raises
+  `TypeError` (#429).
 - WC104 reports a local variable that is read above every line that sets it, so it raises
   `UnboundLocalError` (#411).
 - WC503 reports a new `except Exception` or `except BaseException` that does nothing (`pass`, `...` or `continue`),
