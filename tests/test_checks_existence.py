@@ -100,6 +100,62 @@ def test_wc101_silent_when_stdlib_named_module_is_only_modified(repo):
     assert not findings_for(repo.check(), "WC101")
 
 
+def test_wc101_url_for_unknown_flask_view(repo):
+    repo.write(
+        {
+            "app/routes.py": """
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                def link():
+                    return url_for("crat")
+            """
+        }
+    )
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/routes.py"
+    assert "crat" in f.message
+
+
+def test_wc101_url_for_silent_for_valid_views_static_blueprints_and_dynamic_add_url_rule(repo):
+    repo.write(
+        {
+            "app/routes.py": """
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                @app.route("/checkout", endpoint="custom_ep")
+                def checkout():
+                    return "checkout"
+
+                def links():
+                    return (
+                        url_for("cart"),
+                        url_for("custom_ep"),
+                        url_for("static"),
+                        url_for("auth.login"),
+                    )
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+    repo.write(
+        {
+            "app/dynamic.py": """
+                app.add_url_rule("/dyn", endpoint=dynamic_name)
+
+                def broken():
+                    return url_for("missing")
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_import_of_missing_name(repo):
     repo.write({"app/api.py": "from app.users import fetch_user\n\nfetch_user(1)\n"})
     (f,) = findings_for(repo.check(), "WC101")

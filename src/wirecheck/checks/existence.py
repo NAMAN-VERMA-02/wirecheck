@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import os
 import re
@@ -402,10 +403,103 @@ def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+_FLASK_ROUTE_ATTRS = frozenset({"route", "get", "post", "put", "delete", "patch"})
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
+    """Return known Flask endpoint names, or None if unreadable add_url_rule is present."""
+    views: set[str] = {"static"}
+    for mod in ctx.index.modules.values():
+        if mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    if (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and dec.func.attr in _FLASK_ROUTE_ATTRS
+                    ):
+                        ep = next((kw.value for kw in dec.keywords if kw.arg == "endpoint"), None)
+                        ep_name = _const_str(ep) if ep is not None else node.name
+                        if ep_name:
+                            views.add(ep_name)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_url_rule"
+            ):
+                ep = next((kw.value for kw in node.keywords if kw.arg == "endpoint"), None)
+                if ep is not None:
+                    ep_name = _const_str(ep)
+                    if ep_name is None:
+                        return None
+                    views.add(ep_name)
+                elif len(node.args) >= 2:
+                    ep_name = _const_str(node.args[1])
+                    if ep_name is None:
+                        return None
+                    views.add(ep_name)
+                else:
+                    return None
+    return views
+
+
+def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: `url_for("name")` referencing a Flask view that does not exist."""
+    views = _collect_flask_views(ctx)
+    if views is None:
+        return
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            is_url_for = (isinstance(node.func, ast.Name) and node.func.id == "url_for") or (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "url_for"
+            )
+            if not is_url_for or not node.args:
+                continue
+            target = _const_str(node.args[0])
+            if target is None or "." in target or target in views:
+                continue
+            best = close_matches(target, sorted(views))
+            hint = "Did you mean " + ", ".join(f"`{b}`" for b in best) + "?" if best else ""
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                mod,
+                node.lineno,
+                f"`url_for({target!r})` references view `{target}`, which does not exist",
+                hint,
+                target,
+            )
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
     yield from stdlib_module_shadowing(ctx)
+    yield from missing_url_for_views(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
