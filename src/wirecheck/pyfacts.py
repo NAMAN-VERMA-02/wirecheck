@@ -170,6 +170,18 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "not production ready",
         re.compile(r"\bnot (?:yet )?production[- ]ready\b", re.IGNORECASE),
     ),
+    (
+        "your code goes here",
+        re.compile(r"\b(?:your code goes here|add your code here)\b", re.IGNORECASE),
+    ),
+    (
+        "real call would go here",
+        re.compile(r"\b(?:the )?real call would go here\b", re.IGNORECASE),
+    ),
+    (
+        "skipping validation for now",
+        re.compile(r"\bskip(?:ping)? validation for now\b(?!-)", re.IGNORECASE),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
@@ -549,14 +561,23 @@ def constant_return(node: FunctionNode) -> str:
     return ""
 
 
+_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
 def _walk_own(nodes: list[ast.stmt]):
-    """Walk statements without descending into nested functions, classes or lambdas."""
+    """Walk statements without descending into nested functions, classes or lambdas.
+
+    A scope that appears in the list itself is yielded and not walked: its body belongs to the
+    nested scope, which is walked on its own.
+    """
     stack: list[ast.AST] = list(reversed(nodes))
     while stack:
         node = stack.pop()
         yield node
+        if isinstance(node, _SCOPE_NODES):
+            continue
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if isinstance(child, _SCOPE_NODES):
                 continue
             stack.append(child)
 
@@ -1335,6 +1356,229 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bind(node.name, "")
     return {name: (next(iter(types)) if len(types) == 1 else "") for name, types in seen.items()}
+
+
+_BUILTIN_TYPES = ("list", "dict", "str", "tuple", "set", "frozenset", "int", "float", "bool", "bytes")
+
+
+def literal_type(value: ast.expr) -> str:
+    """The builtin type of a literal, or "" when the value is not one."""
+    if isinstance(value, ast.List | ast.ListComp):
+        return "list"
+    if isinstance(value, ast.Dict | ast.DictComp):
+        return "dict"
+    if isinstance(value, (ast.Set, ast.SetComp)):
+        return "set"
+    if isinstance(value, ast.Tuple):
+        return "tuple"
+    if isinstance(value, ast.JoinedStr):
+        return "str"
+    if isinstance(value, ast.Constant):
+        v = value.value
+        if isinstance(v, bool):
+            return "bool"
+        if isinstance(v, str):
+            return "str"
+        if isinstance(v, int):
+            return "int"
+        if isinstance(v, float):
+            return "float"
+        if isinstance(v, bytes):
+            return "bytes"
+    return ""
+
+
+def builtin_receiver_types(
+    func: FunctionNode | None,
+    body: list[ast.stmt],
+    self_type: str = "",
+    shadowed: Container[str] = (),
+    rebound: Container[str] = (),
+) -> dict[str, str]:
+    """Names of one scope whose value is a builtin of a known type.
+
+    A name counts only when it is bound exactly once in the scope, by a literal or by a
+    plain builtin annotation. Anything else (`x = other`, a second assignment, a loop
+    target, a `match` capture, a `with` or an unpacking) makes the type unknown, so the
+    checks stay silent.
+
+    ``shadowed`` holds the names this module binds that hide a builtin, so an annotation of
+    such a name is the project's own class. ``rebound`` holds the names a nested scope
+    declares `global` or `nonlocal`: another scope can replace the value.
+    """
+    bindings: dict[str, list[str]] = {}
+
+    def bind(name: str, typ: str) -> None:
+        bindings.setdefault(name, []).append(typ)
+
+    def annotate(node: ast.expr | None) -> str:
+        typ = annotation_type(node)
+        return "" if typ in shadowed else typ
+
+    for name in rebound:
+        bind(name, "")
+
+    if func is not None:
+        params = func.args.posonlyargs + func.args.args + func.args.kwonlyargs
+        decos = {dotted(d) for d in func.decorator_list}
+        for i, a in enumerate(func.args.posonlyargs + func.args.args + func.args.kwonlyargs):
+            if (
+                i == 0
+                and self_type
+                and "staticmethod" not in decos
+                and a in params[: len(func.args.posonlyargs) + len(func.args.args)]
+            ):
+                continue  # `self` / `cls`
+            bind(a.arg, annotate(a.annotation))
+        for extra in (func.args.vararg, func.args.kwarg):
+            if extra is not None:
+                bind(extra.arg, "")
+    for node in _walk_own(body):
+        if isinstance(node, ast.Assign):
+            typ = _value_type(node.value)
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    bind(t.id, typ)
+                else:
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            bind(n.id, "")
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            # The value wins over the annotation: `c: dict = Counter()` does not hold a plain dict.
+            bind(node.target.id, _value_type(node.value) if node.value is not None else annotate(node.annotation))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            for n in ast.walk(node.target):
+                if isinstance(n, ast.Name):
+                    bind(n.id, "")
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            for n in ast.walk(node.optional_vars):
+                if isinstance(n, ast.Name):
+                    bind(n.id, "")
+        elif isinstance(node, ast.NamedExpr) or isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            bind(node.target.id, "")
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:  # a `match` capture: `case [x]`, `case {"k": x}`, `case [*rest]`
+                bind(node.name, "")
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bind(node.rest, "")
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bind(node.name, "")
+        elif isinstance(node, ast.Delete):
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name):
+                    bind(n.id, "")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bind((alias.asname or alias.name).split(".")[0], "")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for n in node.names:
+                bind(n, "")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(node.name, "")
+    # An annotation can be narrower than the values the code accepts: `proxy_url: str` that the
+    # body also tests with `isinstance(proxy_url, Pool)` is not a `str` for every call.
+    checked: set[str] = set()
+    for node in _walk_own(body):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("isinstance", "type")
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+        ):
+            checked.add(node.args[0].id)
+    return {
+        name: types[0]
+        for name, types in bindings.items()
+        if len(types) == 1 and types[0] in _BUILTIN_TYPES and name not in checked
+    }
+
+
+def typed_attr_refs(
+    func: FunctionNode | None,
+    body: list[ast.stmt],
+    self_type: str = "",
+    shadowed: Container[str] = (),
+    rebound: Container[str] = (),
+) -> list[tuple[str, str, int, str]]:
+    """(name, attr, line, builtin type) for `name.attr` where `name` holds a builtin of a known type.
+
+    Every such access is kept, whether or not the type has that attribute. `dir()` answers for
+    the interpreter that runs the check, so the comparison belongs there rather than in a parse
+    a cache may have written under another Python.
+    """
+    types = builtin_receiver_types(func, body, self_type, shadowed, rebound)
+    guarded = {receiver for receiver, _ in guarded_members(body)}
+    risky = _probed_lines(body)  # the access may be probed on purpose
+    out: list[tuple[str, str, int, str]] = []
+    for node in _walk_own(body):
+        if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
+            continue
+        if node.lineno in risky or node.attr.startswith("__"):
+            continue
+        if isinstance(node.value, ast.Name):
+            name = node.value.id
+            typ = types.get(name)
+            if typ is None or name in guarded:
+                continue
+        else:
+            typ = literal_type(node.value)  # `" a ".trim()`, `{}.has_key("a")`
+            if not typ:
+                continue
+            name = ast.unparse(node.value)[:40]
+        out.append((name, node.attr, node.lineno, typ))
+    return out
+
+
+def _probed_lines(body: list[ast.stmt]) -> set[int]:
+    """Lines where a missing attribute is expected: inside a `try`, `raises` or `suppress`."""
+    lines: set[int] = set()
+    for node in _walk_own(body):
+        expects = isinstance(node, ast.Try | ast.TryStar) or (
+            isinstance(node, ast.With | ast.AsyncWith)
+            and any(_expects_attribute_error(item.context_expr) for item in node.items)
+        )
+        if expects:
+            lines.update(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+    return lines
+
+
+def _expects_attribute_error(expr: ast.expr) -> bool:
+    """`pytest.raises(AttributeError)` or `suppress(AttributeError)`: the block expects the miss."""
+    if not isinstance(expr, ast.Call):
+        return False
+    if dotted(expr.func).rsplit(".", 1)[-1] not in ("raises", "suppress"):
+        return False
+    return any(_names_attribute_error(arg) for arg in expr.args)
+
+
+def _value_type(value: ast.expr) -> str:
+    """The builtin type of an assigned value: a literal, or a call to a builtin constructor."""
+    typ = literal_type(value)
+    if typ:
+        return typ
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in _BUILTIN_TYPES:
+        return value.func.id
+    return ""
+
+
+def shadowed_builtin_names(tree: ast.AST) -> set[str]:
+    """Names this module binds that hide a builtin, so an annotation of that name is the project's own."""
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                out.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            out.add(node.id)
+    return out & set(_BUILTIN_TYPES)
+
+
+def rebound_names(tree: ast.AST) -> set[str]:
+    """Names a nested scope declares `global` or `nonlocal`: another scope can replace the value."""
+    return {name for node in ast.walk(tree) if isinstance(node, ast.Global | ast.Nonlocal) for name in node.names}
 
 
 def give_up_markers(text: str) -> list[str]:

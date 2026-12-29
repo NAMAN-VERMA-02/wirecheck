@@ -346,6 +346,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# not production ready", "not production ready"),
         ("# Not production-ready yet", "not production ready"),
         ("# this is not yet production ready", "not production ready"),
+        ("# your code goes here", "your code goes here"),
+        ("# Add your code here", "your code goes here"),
+        ("# the real call would go here", "real call would go here"),
+        ("# skipping validation for now", "skipping validation for now"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -388,6 +392,13 @@ def test_give_up_markers(text, label):
         "# stub out the clock in this test",
         "# the build is production ready",
         "# ship a production-ready image",
+        "# the code goes here in the template",
+        "# the real call goes through the proxy",
+        "# the real call would go through the proxy",
+        "# skipping validation is allowed for admins",
+        "# your code here runs in a sandbox",
+        "# if your code here raises, the hook retries",
+        "# skip validation for now-deleted rows",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):

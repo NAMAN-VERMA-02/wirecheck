@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from functools import cache
 from pathlib import PurePosixPath
 
 from ..deps import _NEWER_STDLIB
@@ -473,7 +474,20 @@ def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, 
     return f"`{info.name}` ({mod.path}:{info.line}) has no member `{attr}`", hint, f"{cls}.{attr}"
 
 
-_SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
+# Tools supply their own packages when loading these conventional files.
+_TOOL_FILE_PACKAGES = {
+    "setup.py": frozenset({"setuptools", "pkg_resources", "wheel"}),
+    "noxfile.py": frozenset({"nox"}),
+    "tasks.py": frozenset({"invoke"}),
+    "fabfile.py": frozenset({"fabric"}),
+    "SConstruct": frozenset({"SCons"}),
+    "conanfile.py": frozenset({"conans", "conan"}),
+}
+
+
+def _is_tool_supplied_package(path: str, top: str) -> bool:
+    """Whether the tool running this file supplies the imported package."""
+    return top in _TOOL_FILE_PACKAGES.get(PurePosixPath(path).name, ())
 
 
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
@@ -481,20 +495,18 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
     tops: set[str] = set()
     for m in ctx.index.by_path.values():
         changed = m.path in ctx.changes.changed_files
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
             top = imp.module.split(".")[0]
-            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+            if _is_tool_supplied_package(m.path, top):
                 continue
             tops.add(top)
     for m in ctx.index.scripts.values():
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if not imp.level and imp.module and m.path not in ctx.changes.changed_files:
                 top = imp.module.split(".")[0]
-                if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                if _is_tool_supplied_package(m.path, top):
                     continue
                 tops.add(top)
     return tops
@@ -557,7 +569,6 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
         too_new: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
@@ -565,8 +576,8 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
-            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
-                continue  # pip supplies setuptools/wheel for legacy setup.py builds
+            if _is_tool_supplied_package(m.path, top):
+                continue
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
@@ -595,6 +606,16 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                     message = f"`{top}` was removed from the standard library in Python {version}"
                     hint = f"Use {instead} instead." if instead else "The standard library has no replacement for it."
                 yield finding("WC102", Severity.WARNING if relaxed else Severity.ERROR, m, imp.line, message, hint, top)
+            elif kind == "dev-only" and ctx.is_library(m) and not imp.type_checking:
+                yield finding(
+                    "WC102",
+                    Severity.WARNING,
+                    m,
+                    imp.line,
+                    f"package `{top}` is declared only as a development dependency",
+                    "Move it to the project's runtime dependencies if application code requires it.",
+                    top,
+                )
             elif kind == "installed-undeclared" and declared_any and not imp.type_checking:
                 yield finding(
                     "WC102",
@@ -768,11 +789,101 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A method from another language, or from an old Python, and the real one for the same job.
+_BUILTIN_ALIASES: dict[str, dict[str, str]] = {
+    "list": {
+        "push": "`append`",
+        "push_back": "`append`",
+        "add": "`append`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "count_of": "`count`",
+        "removeAt": "`pop`",
+        "remove_at": "`pop`",
+        "contains": "`in`",
+        "includes": "`in`",
+        "isEmpty": "`not items`",
+        "forEach": "a `for` loop",
+    },
+    "dict": {
+        "has_key": "`key in d`",
+        "hasKey": "`key in d`",
+        "containsKey": "`key in d`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "remove": "`pop`",
+        "push": "`d[key] = value`",
+    },
+    "str": {
+        "trim": "`strip`",
+        "trimStart": "`lstrip`",
+        "trimEnd": "`rstrip`",
+        "toUpperCase": "`upper`",
+        "toLowerCase": "`lower`",
+        "startsWith": "`startswith`",
+        "endsWith": "`endswith`",
+        "includes": "`sub in s`",
+        "contains": "`sub in s`",
+        "length": "`len()`",
+        "size": "`len()`",
+        "substr": "a slice",
+        "substring": "a slice",
+    },
+    "tuple": {"size": "`len()`", "length": "`len()`", "push": "`+`", "append": "`+`"},
+    "set": {"size": "`len()`", "length": "`len()`", "push": "`add`", "contains": "`in`"},
+    "int": {"toString": "`str()`", "to_s": "`str()`", "abs": "`abs()`"},
+    "float": {"toString": "`str()`", "to_s": "`str()`"},
+}
+
+
+def builtin_members(ctx: CheckContext) -> Iterator[Finding]:
+    """WC105: a method or attribute that the builtin a name holds does not have.
+
+    The parse keeps every attribute access on a name of a known builtin type; whether the type
+    has that attribute is decided here, so the answer comes from the interpreter that runs the
+    check and not from the one that wrote the parse cache.
+    """
+    for m in ctx.changed_modules():
+        reported: set[tuple[str, str]] = set()
+        for ref in m.typed_attrs:
+            if (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
+                continue
+            known = _builtin_attrs(ref.type_name)
+            if ref.attr in known:
+                continue
+            reported.add((ref.base, ref.attr))
+            alias = _BUILTIN_ALIASES.get(ref.type_name, {}).get(ref.attr, "")
+            hint = f"`{ref.type_name}` has no `{ref.attr}`. Use {alias} instead."
+            if not alias:
+                near = did_you_mean(ref.attr, known)
+                hint = (
+                    near
+                    or f"`{ref.type_name}` objects have no `{ref.attr}`. Check the real name in `dir({ref.type_name})`."
+                )
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                ref.line,
+                f"`{ref.base}.{ref.attr}`: `{ref.type_name}` has no `{ref.attr}`",
+                hint,
+                f"{ref.type_name}.{ref.attr}",
+            )
+
+
+@cache
+def _builtin_attrs(type_name: str) -> frozenset[str]:
+    cls = getattr(builtins, type_name, None)
+    return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
+
+
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
-    Also setterless properties and missing names in `patch.object` or `monkeypatch.setattr`.
+    Also setterless properties, missing names in `patch.object` or `monkeypatch.setattr`, and a
+    method that the builtin a name holds does not have.
     """
+    yield from builtin_members(ctx)
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():

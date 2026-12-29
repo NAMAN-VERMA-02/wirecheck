@@ -152,7 +152,7 @@ and severities, thresholds, `fail_on`.
 
 ### E. Dependency oracle (`deps.py`)
 Standard library, project packages, declared dependencies (PEP 621, Poetry, PDM, uv,
-dependency groups, requirements files, setup.cfg, setup.py, Pipfile, conda), installed
+dependency groups, requirements files, setup.cfg, setup.py, Pipfile, conda, Pixi), installed
 distributions, and an import-name ↔ distribution alias table.
 
 ### F. Contract miner (`conventions.py`)
