@@ -144,16 +144,23 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
 def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: a method that takes no parameter at all, so `instance.method()` raises TypeError."""
     idx = ctx.index
+    reads: set[tuple[str, str]] | None = None  # (class name, attribute) read anywhere, filled when needed
     for m in ctx.changed_modules():
         if {"getattr", "setattr", "vars", "globals", "locals"} & m.referenced_names:
             continue  # a name looked up at run time may be a method this class never calls directly
-        called = m.referenced_names  # a bare `total` reference is the class body calling it, or an alias
+        # A bare `total` is the class body calling it, or an alias. `Cart.total` is not bare: a class
+        # used as a namespace is legal, so it is looked for as an attribute instead.
+        bare = {use.name for use in m.name_loads}
         for cls in m.classes.values():
-            if cls.dynamic or any(base is None for base in idx.class_bases(f"{m.name}.{cls.name}")):
+            if cls.dynamic or not _plain_mro(idx, f"{m.name}.{cls.name}"):
                 continue  # a metaclass or a base we do not know may turn the name into something else
             for name, spec in cls.methods.items():
-                if spec is None or name.startswith("__") or name in called:
+                if spec is None or name.startswith("__") or name in bare:
                     continue
+                if reads is None:
+                    reads = {(ref.base, ref.attr) for mod in idx.modules.values() for ref in mod.attr_refs}
+                if (cls.name, name) in reads:
+                    continue  # `Cart.total()` from this or another module: the class is used as a namespace
                 if cls.method_kinds.get(name, "instance") != "instance":
                     continue
                 if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
@@ -172,6 +179,31 @@ def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
                     "instance.",
                     f"{cls.name}.{name}",
                 )
+
+
+def _plain_mro(idx, fq: str) -> bool:
+    """Every class up the bases is a plain project class: no metaclass, no base we cannot resolve.
+
+    A metaclass on any ancestor can make an attribute mean something else, so the whole chain has
+    to be plain before a method with no parameters is called wrong.
+    """
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind != "class":
+                continue
+            entry = idx.class_info(base.fq)
+            if entry is None or entry[1].dynamic:
+                return False
+            stack.append(base.fq)
+    return True
 
 
 def _names(m: Module, written: str, target: str) -> bool:
