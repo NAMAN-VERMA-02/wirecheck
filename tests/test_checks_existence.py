@@ -814,6 +814,73 @@ def test_wc104_silent_when_a_local_binding_may_already_hold_the_name(repo, sourc
     assert not findings_for(repo.check(), "WC104")
 
 
+def test_wc105_method_a_list_does_not_have(repo):
+    repo.write({"app/api.py": "def add():\n    items = []\n    items.push(1)\n"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`items.push`: `list` has no `push`" in f.message
+    assert "`append`" in f.hint
+
+
+def test_wc105_method_a_string_does_not_have(repo):
+    repo.write({"app/api.py": 'def clean():\n    text = " a "\n    text.trim()\n'})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`text.trim`: `str` has no `trim`" in f.message
+    assert "`strip`" in f.hint
+
+
+def test_wc105_method_a_dict_does_not_have(repo):
+    repo.write({"app/api.py": 'def load():\n    row = {}\n    row.has_key("a")\n'})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`row.has_key`: `dict` has no `has_key`" in f.message
+    assert "`key in d`" in f.hint
+
+
+def test_wc105_on_a_literal_and_an_annotated_parameter(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def clean():
+                    " a ".trim()
+
+
+                def show(count: int):
+                    return count.toString()
+            """
+        }
+    )
+    found = findings_for(repo.check(), "WC105")
+    assert {f.message for f in found} == {
+        "`' a '.trim`: `str` has no `trim`",
+        "`count.toString`: `int` has no `toString`",
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def add():\n    items = []\n    items.append(1)\n",
+        "def add():\n    items = []\n    items = [1]\n    items.push(1)\n",
+        "def add(make):\n    items = make()\n    items.push(1)\n",
+        "def add(items: Unknown):\n    items.push(1)\n",
+        "def add():\n    items = []\n    try:\n        items.push(1)\n    except AttributeError:\n        pass\n",
+        'def add():\n    items = []\n    if hasattr(items, "push"):\n        items.push(1)\n',
+        "def add():\n    items = []\n    return items.__class__\n",
+    ],
+    ids=[
+        "real method",
+        "assigned twice",
+        "from a call",
+        "unknown annotation",
+        "inside a try",
+        "probed with hasattr",
+        "dunder",
+    ],
+)
+def test_wc105_silent_when_the_builtin_type_is_not_certain(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC105")
+
+
 # A name that a function binds itself is not the module of that name.
 @pytest.mark.parametrize(
     "body",
