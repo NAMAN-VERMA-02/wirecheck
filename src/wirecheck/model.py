@@ -242,6 +242,16 @@ class HiddenUse:
 
 
 @dataclass
+class TypedAttr:
+    """`name.attr` where `name` holds a builtin of a known type."""
+
+    base: str
+    attr: str
+    line: int
+    type_name: str
+
+
+@dataclass
 class EarlyUse:
     """A read of a name that the same function binds, but only below the read."""
 
@@ -274,6 +284,7 @@ class Module:
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
     hidden_loads: list[HiddenUse] = field(default_factory=list)
     early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
+    builtin_attrs: list[TypedAttr] = field(default_factory=list)  # `name.attr` on a builtin of a known type
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
