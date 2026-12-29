@@ -445,6 +445,55 @@ def _git_actions_in(command: str) -> list[str]:
     return actions
 
 
+_READ_ONLY_GIT = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "rev-parse",
+    "remote",
+    "fetch",
+    "ls-files",
+    "config",
+    "version",
+    "--version",
+    "help",
+    "check-ignore",
+    "describe",
+}
+_OPAQUE_GIT_CMD = re.compile(r"(?:^|[;&|\n]\s*)(?:\./\S+|(?:ba|z)?sh\b|\S+\.sh\b|gh\b)", re.M)
+_OPAQUE_GIT_FLOW = re.compile(r"\b(?:for|while|until)\b.*\bdo\b|\$\(|`", re.S)
+
+
+def _is_opaque_git_command(command: str) -> bool:
+    """Whether a shell command could commit/push indirectly (scripts, gh, loops, aliases, cherry-pick)."""
+    if _OPAQUE_GIT_CMD.search(command) or (_OPAQUE_GIT_FLOW.search(command) and "git" in command):
+        return True
+    if "git" not in command:
+        return False
+    try:
+        words = _shell_words(command)
+    except ValueError:
+        return True
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word)
+            continue
+        args = _without_wrappers(args)
+        if args:
+            cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if cmd == "git":
+                i = 1
+                while i < len(args) and args[i].startswith("-"):
+                    i += 2 if args[i] in {"-C", "-c"} else 1
+                if i < len(args) and args[i] not in {"commit", "push"} and args[i] not in _READ_ONLY_GIT:
+                    return True
+        args = []
+    return False
+
+
 def _git_action_ok(action: str, text: str, is_error: bool) -> bool:
     """Whether a git commit or push succeeded based on tool output."""
     if action == "commit":
@@ -460,6 +509,7 @@ def read_git_runs(path: str | Path) -> list[GitRun] | None:
     git_results: dict[str, tuple[str, bool]] = {}
     incomplete = False
     has_prompt = False
+    has_opaque = False
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
         for raw in stream:
             if not raw.strip():
@@ -488,31 +538,35 @@ def read_git_runs(path: str | Path) -> list[GitRun] | None:
             ):
                 has_prompt = True
                 incomplete = False
+                has_opaque = False
                 git_calls.clear()
                 git_results.clear()
                 continue
             for c in blocks:
                 if role == "assistant" and c.get("type") == "tool_use":
                     name, inp, tid = c.get("name"), c.get("input"), str(c.get("id") or "")
-                    if (
-                        isinstance(inp, dict)
-                        and isinstance(name, str)
-                        and name in _SHELL_TOOLS
-                        and (actions := _git_actions_in(str(inp.get("command") or "")))
-                    ):
-                        git_calls[tid] = actions
+                    if isinstance(inp, dict) and isinstance(name, str) and name in _SHELL_TOOLS:
+                        cmd_str = str(inp.get("command") or "")
+                        if actions := _git_actions_in(cmd_str):
+                            git_calls[tid] = actions
+                        if _is_opaque_git_command(cmd_str):
+                            has_opaque = True
+                    elif isinstance(name, str) and (_DELEGATES.search(name) or name.startswith("mcp__")):
+                        has_opaque = True
                 elif c.get("type") == "tool_result":
                     tid = str(c.get("tool_use_id") or "")
                     if tid in git_calls:
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         git_results[tid] = (text, bool(c.get("is_error")))
-    if incomplete or (not has_prompt and not git_calls):
+    if incomplete or (not has_prompt and not git_calls and not has_opaque):
         return None
     runs: list[GitRun] = []
     for tid, actions in git_calls.items():
         res = git_results.get(tid)
         for action in actions:
             runs.append(GitRun(action, _git_action_ok(action, *res) if res is not None else None))
+    if has_opaque:
+        runs.append(GitRun("maybe", None))
     return runs
 
 
@@ -1890,6 +1944,8 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "unknown", f"`git {claim.target}` outcome is inconclusive")
         if matching:
             return Verdict(claim, "unbacked", f"`git {claim.target}` failed in the session")
+        if any(r.action == "maybe" for r in ev.git_runs):
+            return Verdict(claim, "unknown", "a delegated tool, script, or other git command ran")
         return Verdict(claim, "unbacked", f"the transcript shows no `git {claim.target}` for this task")
     if claim.kind == "compat":
         if ev.broken_callers:

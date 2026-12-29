@@ -1877,6 +1877,27 @@ def test_git_claims_unknown_without_transcript():
 
 
 @pytest.mark.parametrize(
+    "tool_name, tool_input",
+    [
+        ("Task", {"prompt": "commit and push"}),
+        ("mcp__github__push_files", {"branch": "main"}),
+        ("Bash", {"command": "./release.sh"}),
+        ("Bash", {"command": "git cherry-pick abc123"}),
+        ("Bash", {"command": "git ci -m 'fix'"}),
+        ("Bash", {"command": "for i in 1 2 3; do git push && break; done"}),
+        ("Bash", {"command": "gh pr create --fill"}),
+    ],
+)
+def test_git_claims_unknown_when_indirect_or_delegated_command_runs(tmp_path, tool_name, tool_input):
+    log = [_user("ship it"), _tool("1", tool_name, tool_input), _result("1", "done")]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [v.status for v in verdicts] == ["unknown", "unknown"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
     "message, target",
     [
         ("Bumped the version from 1.1.0 to 1.2.0", "1.2.0"),
