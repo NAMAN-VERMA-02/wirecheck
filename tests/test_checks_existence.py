@@ -1592,10 +1592,20 @@ def test_wc105_still_reports_an_annotated_name_with_no_value(repo):
 
 
 def test_wc105_reads_the_attributes_from_the_running_interpreter(repo):
+    # `float.from_number` is real from 3.14 on, so the answer has to come from this interpreter
+    # and not from a name list written down here.
     repo.write({"app/api.py": "def f(count: float):\n    return count.from_number(1)\n"})
+    found = findings_for(repo.check(), "WC105")
+    if hasattr(float, "from_number"):
+        assert not found
+    else:
+        assert [f.message for f in found] == ["`count.from_number`: `float` has no `from_number`"]
+
+
+def test_wc105_reports_an_attribute_no_python_version_has(repo):
+    repo.write({"app/api.py": "def f(count: float):\n    return count.from_text(1)\n"})
     (f,) = findings_for(repo.check(), "WC105")
-    assert "`count.from_number`: `float` has no `from_number`" in f.message
-    assert "float.from_number" in f.message or "from_number" in f.hint
+    assert "`count.from_text`: `float` has no `from_text`" in f.message
 
 
 def test_wc105_finding_survives_the_parse_cache(repo):
