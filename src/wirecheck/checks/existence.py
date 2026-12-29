@@ -538,7 +538,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                     message = f"`{top}` was removed from the standard library in Python {version}"
                     hint = f"Use {instead} instead." if instead else "The standard library has no replacement for it."
                 yield finding("WC102", Severity.WARNING if relaxed else Severity.ERROR, m, imp.line, message, hint, top)
-            elif kind == "dev-only" and ctx.is_library(m):
+            elif kind == "dev-only" and ctx.is_library(m) and not imp.type_checking:
                 yield finding(
                     "WC102",
                     Severity.WARNING,

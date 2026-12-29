@@ -615,6 +615,93 @@ def test_wc102_warns_for_dev_dependency_imported_by_application_code(tmp_path):
     assert "pytest" in f.message
 
 
+def test_wc102_runtime_dependency_wins_over_similarly_named_dev_dependency(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dependencies = ["requests", "pydantic"]
+
+                    [dependency-groups]
+                    dev = ["requests-mock", "pydantic-factories"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write(
+        {
+            "app/pay.py": """
+                import requests
+                import pydantic
+            """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_runtime_requirements_file_wins_over_dev_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "requirements.txt": "flask>=3.0\n",
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dev_dependency_imported_only_for_type_checking(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write(
+        {
+            "app/pay.py": """
+                from typing import TYPE_CHECKING
+
+                if TYPE_CHECKING:
+                    import pytest
+            """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_warns_for_dependency_included_from_dev_group(tmp_path):
     repo = (
         Repo(tmp_path)

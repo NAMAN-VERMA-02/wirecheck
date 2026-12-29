@@ -910,28 +910,32 @@ class DependencyOracle:
         non_dev_names: set[str] = set()
 
         for files in self._manifests:
+            for path, content in files.items():
+                if PurePosixPath(path).name == "requirements.txt":
+                    non_dev_names |= _names_from_requirements(content.splitlines())
+
             with contextlib.suppress(ValueError):
                 dev_names |= _pyproject_dev_distributions(files)
 
-                if "pyproject.toml" not in files:
-                    continue
+            if "pyproject.toml" not in files:
+                continue
 
-                try:
-                    data = tomllib.loads(files["pyproject.toml"])
-                except (tomllib.TOMLDecodeError, OSError):
-                    continue
+            try:
+                data = tomllib.loads(files["pyproject.toml"])
+            except (tomllib.TOMLDecodeError, OSError):
+                continue
 
-                project = data.get("project", {})
-                if isinstance(project, dict):
-                    non_dev_names |= _walk_dep_tables(project.get("dependencies", []))
-                    for group in project.get("optional-dependencies", {}).values():
-                        non_dev_names |= _walk_dep_tables(group)
+            project = data.get("project", {})
+            if isinstance(project, dict):
+                non_dev_names |= _walk_dep_tables(project.get("dependencies", []))
+                for group in project.get("optional-dependencies", {}).values():
+                    non_dev_names |= _walk_dep_tables(group)
 
-                poetry = data.get("tool", {}).get("poetry", {})
-                if isinstance(poetry, dict):
-                    non_dev_names |= {normalise(name) for name in poetry.get("dependencies", {})}
-                    for group in poetry.get("extras", {}).values():
-                        non_dev_names |= _walk_dep_tables(group)
+            poetry = data.get("tool", {}).get("poetry", {})
+            if isinstance(poetry, dict):
+                non_dev_names |= {normalise(name) for name in poetry.get("dependencies", {})}
+                for group in poetry.get("extras", {}).values():
+                    non_dev_names |= _walk_dep_tables(group)
 
         return dev_names - non_dev_names
 
@@ -1067,7 +1071,7 @@ class DependencyOracle:
         candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
 
         dev_only = self.dev_only
-        if candidates & dev_only or any(d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in dev_only):
+        if candidates & dev_only:
             return "dev-only"
 
         if self.is_declared(top):
