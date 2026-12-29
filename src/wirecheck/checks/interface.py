@@ -123,6 +123,7 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
 
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: new calls to project callables with arguments they do not accept."""
+    yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
@@ -138,6 +139,39 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
                 if close:
                     hint = f"{close} {hint}"
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
+
+
+def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a method that takes no parameter at all, so `instance.method()` raises TypeError."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        if {"getattr", "setattr", "vars", "globals", "locals"} & m.referenced_names:
+            continue  # a name looked up at run time may be a method this class never calls directly
+        called = m.referenced_names  # a bare `total` reference is the class body calling it, or an alias
+        for cls in m.classes.values():
+            if cls.dynamic or any(base is None for base in idx.class_bases(f"{m.name}.{cls.name}")):
+                continue  # a metaclass or a base we do not know may turn the name into something else
+            for name, spec in cls.methods.items():
+                if spec is None or name.startswith("__") or name in called:
+                    continue
+                if cls.method_kinds.get(name, "instance") != "instance":
+                    continue
+                if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
+                    continue
+                sym = m.symbols.get(f"{cls.name}.{name}")
+                if sym is None or sym.decorators or sym.stub or not ctx.is_new_line(m, sym.line):
+                    continue  # a stub is a placeholder that a subclass or a later change fills in
+                yield finding(
+                    "WC201",
+                    Severity.ERROR,
+                    m,
+                    sym.line,
+                    f"`{cls.name}.{name}` takes no `self`",
+                    f"`{cls.name}().{name}()` raises `TypeError`, because an instance method gets the instance as its "
+                    "first parameter. Add `self`, or decorate the method with `@staticmethod` if it never uses the "
+                    "instance.",
+                    f"{cls.name}.{name}",
+                )
 
 
 def _names(m: Module, written: str, target: str) -> bool:
