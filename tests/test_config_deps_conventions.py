@@ -231,6 +231,44 @@ def test_pixi_dependencies_from_pixi_toml(tmp_path):
     assert "numpy" not in names
 
 
+def test_pixi_dependencies_from_target_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [target.linux-64.dependencies]
+                numpy = "*"
+
+                [feature.gpu.target.linux-64.pypi-dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"numpy", "cupy"} <= names
+
+
+def test_pixi_dependencies_from_host_and_build_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [host-dependencies]
+                python = "3.12.*"
+
+                [build-dependencies]
+                cmake = "*"
+
+                [package.run-dependencies]
+                rich = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"python", "cmake", "rich"} <= names
+    assert "numpy" not in names
+
+
 def test_pixi_dependencies_from_pyproject_tool_pixi(tmp_path):
     write(
         tmp_path,
