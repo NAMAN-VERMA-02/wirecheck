@@ -529,6 +529,7 @@ def _conda_dependencies(text: str) -> set[str]:
 _MANIFEST_PATTERNS = (
     "pyproject.toml",
     "hatch.toml",
+    "pixi.toml",
     "setup.cfg",
     "setup.py",
     "Pipfile",
@@ -632,6 +633,22 @@ def _lowest_python(spec: object) -> tuple[int, int] | None:
     return max(limits, default=None)
 
 
+def _pixi_dependencies(table: object) -> set[str]:
+    """Names from a Pixi dependency table, including the ones under `feature.<name>`."""
+    names: set[str] = set()
+    if not isinstance(table, dict):
+        return names
+    for key in ("dependencies", "pypi-dependencies"):
+        deps = table.get(key)
+        if isinstance(deps, dict):
+            names |= {normalise(name) for name in deps}
+    features = table.get("feature")
+    if isinstance(features, dict):
+        for feature in features.values():
+            names |= _pixi_dependencies(feature)
+    return names
+
+
 def declared_distributions(root: Path) -> set[str]:
     return _parse_manifests(_manifest_files(root))
 
@@ -686,6 +703,10 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
             hatch_envs = hatch.get("envs")
         build = data.get("build-system", {}).get("requires", [])
         names |= _walk_dep_tables(build)
+        names |= _pixi_dependencies(data.get("tool", {}).get("pixi", {}))
+    if "pixi.toml" in files:
+        with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
+            names |= _pixi_dependencies(tomllib.loads(files["pixi.toml"]))
     if "hatch.toml" in files:
         try:
             # Hatch shallow-merges its standalone configuration over tool.hatch.
