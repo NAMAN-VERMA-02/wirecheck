@@ -1623,6 +1623,9 @@ def _workflow(step: str) -> dict:
         "      - run: python -m pytest -q || :",
         "      - run: |\n          ruff check .\n          pytest -q || true",
         "      - run: pytest\n        continue-on-error: true",
+        "      - run: pytest\n        if: false",
+        "      - run: pytest\n        if: ${{ false }}",
+        "      - run: pytest\n        if: '${{ false }}'",
     ],
 )
 def test_wc403_masked_test_step_is_reported(repo, step):
@@ -1642,6 +1645,10 @@ def test_wc403_masked_test_step_is_reported(repo, step):
         "      - run: pytest || true  # wirecheck: ignore[WC403]",
         "      - run: pytest\n        continue-on-error: ${{ matrix.experimental }}",
         "      - run: pytest\n        continue-on-error: false",
+        "      - run: pytest\n        if: github.event_name == 'push'",
+        "      - run: pytest\n        if: true",
+        "      - run: echo done\n        if: false",
+        "      - run: pytest\n        if: false  # wirecheck: ignore[WC403]",
     ],
 )
 def test_wc403_ordinary_test_step_is_quiet(repo, step):
@@ -1981,6 +1988,9 @@ def test_wc403_cases_survive_the_cache_and_an_old_cache_is_reparsed(repo):
         ("assert charge(1) == []", "assert not charge(1)"),
         ("assert type(charge(1)) == int", "assert isinstance(charge(1), int)"),
         ("assert charge(1) == 3.0", "assert math.isclose(charge(1), 3.0)"),
+        ("assert charge(1) == [1, 2]", "assert np.array_equal(charge(1), [1, 2])"),
+        ("assert charge(1) == frame", "assert charge(1).equals(frame)"),
+        ("assert charge(1) == saved", "assert filecmp.cmp(charge(1), saved)"),
         ("self.assertEqual(charge(1), True)", "self.assertTrue(charge(1))"),
     ],
 )
@@ -1988,4 +1998,73 @@ def test_wc403_cleanup_rewrites_stay_silent(repo, before, after):
     text = dedent(BASE["tests/test_pay.py"]).replace("assert charge(1) == 100", before)
     repo.write({"tests/test_pay.py": "import math\n" + text}).commit()
     repo.write({"tests/test_pay.py": "import math\n" + text.replace(before, after)})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("path", "command"),
+    [
+        ("Makefile", "pytest || true"),
+        ("Makefile", "pytest ; true"),
+        ("Makefile", "-pytest"),
+        ("Makefile", "@-pytest"),
+        ("justfile", "pytest || true"),
+        ("justfile", "pytest ; true"),
+    ],
+)
+def test_wc403_masked_recipe_is_reported(repo, path, command):
+    repo.write({path: "test:\n\tpytest\n"}).commit()
+    repo.write({path: f"test:\n\t{command}\n"})
+
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == path
+    assert f.line == 2
+    assert f.severity == "warning"
+
+
+@pytest.mark.parametrize("path", ["Makefile", "justfile"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "-rm -rf build",
+        "ruff check . || true",
+        "pytest",
+        "pytest -q && echo done",
+        "# pytest || true",
+    ],
+)
+def test_wc403_ordinary_recipe_is_quiet(repo, path, command):
+    repo.write({path: f"test:\n\t{command}\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize("path", ["vendor/Makefile", "node_modules/x/Makefile"])
+def test_wc403_excluded_recipe_is_quiet(repo, path):
+    repo.write(
+        {
+            ".wirecheck.toml": 'exclude = ["vendor/*", "node_modules/*"]\n',
+            path: "test:\n\tpytest || true\n",
+            "Makefile": "test:\n\tpytest || true\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert {f.path for f in found} == {"Makefile"}
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        "test:\n\t  pytest || true\n",
+        "other:\n\techo done\n\ntest:\n\tpytest || true\n",
+    ],
+)
+def test_wc403_existing_masked_recipe_is_quiet(repo, new):
+    repo.write({"Makefile": "test:\n\tpytest || true\n\nother:\n\techo done\n"}).commit()
+    repo.write({"Makefile": new})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("path", ["Makefile", "justfile"])
+def test_wc403_recipe_inline_comment_is_quiet(repo, path):
+    repo.write({path: "test:\n\tpytest  # was pytest || true\n"})
     assert not findings_for(repo.check(), "WC403")

@@ -16,6 +16,8 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**
+- The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
+  only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
 - WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
   one that another copy of the module defines, such as a file next to a script (#279).
@@ -23,8 +25,14 @@
   cases (#407).
 
 **Catches more**
+- WC201 reports a method that takes no parameter at all, so calling it on an instance raises
+  `TypeError` (#429).
+- WC105 reports a method that the builtin a name holds does not have, such as `items.push(1)` on a
+  list or `text.trim()` on a string (#413).
 - WC104 reports a local variable that is read above every line that sets it, so it raises
   `UnboundLocalError` (#411).
+- WC503 reports a new `except Exception` or `except BaseException` that does nothing (`pass`, `...` or `continue`),
+  unless the project does this often (#410).
 - WC401 warns when the real body of an existing function became a single `return` of a constant, such as
   `return True` (#106).
 
