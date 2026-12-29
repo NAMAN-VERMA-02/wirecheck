@@ -2068,3 +2068,29 @@ def test_wc403_existing_masked_recipe_is_quiet(repo, new):
 def test_wc403_recipe_inline_comment_is_quiet(repo, path):
     repo.write({path: "test:\n\tpytest  # was pytest || true\n"})
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("old_paths", "new_paths", "test_file", "expected"),
+    [
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/integration/test_api.py", True),
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/unit/test_api.py", False),
+        ('["custom_tests/unit"]', '["custom_tests"]', "custom_tests/unit/test_api.py", False),
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/docs/README.md", False),
+        ('["custom_tests/unit"]', '["custom_tests/unit", "custom_tests/api"]', "custom_tests/unit/test_api.py", False),
+    ],
+)
+def test_wc403_pytest_testpaths_narrowing(repo, old_paths, new_paths, test_file, expected):
+    repo.write(
+        {
+            "pyproject.toml": f"[tool.pytest.ini_options]\ntestpaths = {old_paths}\n",
+            test_file: "def test_example():\n    assert True\n",
+        }
+    ).commit()
+    repo.write(
+        {
+            "pyproject.toml": f"[tool.pytest.ini_options]\ntestpaths = {new_paths}\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert bool(found) == expected
