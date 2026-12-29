@@ -404,9 +404,13 @@ def _content_text(content) -> str:
     return ""
 
 
-_GIT_DRY_RUN = _DRY_RUN | {"--dry-run", "-n"}
+_GIT_COMMIT_OK = re.compile(r"^\[[^\]]+\s+[0-9a-f]{7,}\]", re.M)
 _GIT_FAILED = re.compile(
     r"^(?:fatal|error):|\bfailed to push\b|\bnothing to commit\b|exit code [1-9]",
+    re.I | re.M,
+)
+_PUSH_FAILED = re.compile(
+    r"^(?:fatal|error):|\bfailed to push\b|\brejected\b|exit code [1-9]",
     re.I | re.M,
 )
 
@@ -426,22 +430,34 @@ def _git_actions_in(command: str) -> list[str]:
             args.append(word)
             continue
         args = _without_wrappers(args)
-        if args and not _GIT_DRY_RUN.intersection(args):
+        if args and not _DRY_RUN.intersection(args):
             cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             if cmd == "git":
                 i = 1
                 while i < len(args) and args[i].startswith("-"):
                     i += 2 if args[i] in {"-C", "-c"} else 1
                 if i < len(args) and args[i] in {"commit", "push"}:
-                    actions.append(args[i])
+                    action = args[i]
+                    # `-n` is `--no-verify` on `git commit`, but `--dry-run` on `git push`.
+                    if not (action == "push" and "-n" in args[i + 1 :]):
+                        actions.append(action)
         args = []
     return actions
+
+
+def _git_action_ok(action: str, text: str, is_error: bool) -> bool:
+    """Whether a git commit or push succeeded based on tool output."""
+    if action == "commit":
+        if _GIT_COMMIT_OK.search(text):
+            return True
+        return not is_error and not _GIT_FAILED.search(text)
+    return not is_error and not _PUSH_FAILED.search(text)
 
 
 def read_git_runs(path: str | Path) -> list[GitRun] | None:
     """Git commit/push runs in the last task of a transcript, or None when incomplete/absent."""
     git_calls: dict[str, list[str]] = {}
-    git_results: dict[str, bool] = {}
+    git_results: dict[str, tuple[str, bool]] = {}
     incomplete = False
     has_prompt = False
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
@@ -489,10 +505,15 @@ def read_git_runs(path: str | Path) -> list[GitRun] | None:
                     tid = str(c.get("tool_use_id") or "")
                     if tid in git_calls:
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
-                        git_results[tid] = not bool(c.get("is_error")) and not _GIT_FAILED.search(text)
+                        git_results[tid] = (text, bool(c.get("is_error")))
     if incomplete or (not has_prompt and not git_calls):
         return None
-    return [GitRun(action, git_results.get(tid)) for tid, actions in git_calls.items() for action in actions]
+    runs: list[GitRun] = []
+    for tid, actions in git_calls.items():
+        res = git_results.get(tid)
+        for action in actions:
+            runs.append(GitRun(action, _git_action_ok(action, *res) if res is not None else None))
+    return runs
 
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
@@ -1010,21 +1031,28 @@ def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_GIT_OBJ = r"(?:(?:the\s+)?(?:changes?|branch|fix|code|commit|PR|work|files?)|it|them)"
 _GIT_CLAIM = re.compile(
-    r"(?<!to be )(?<!\bnot )(?<!\bnever )(?<!\bpreviously )(?<!\blast )"
-    r"\b(?P<word>committed|pushed)\b"
-    r"(?!\s+(?:version|code|file|files|change|changes|state|snapshot|history|line|lines)\b)",
+    rf"^(?:(?:I|We)(?:\s+have|'ve)?\s+)?(?P<first>committed|pushed)(?:\s+{_GIT_OBJ})?"
+    rf"(?:\s+to\s+[\w./-]+)?"
+    rf"(?:\s+and\s+(?P<second>committed|pushed)(?:\s+{_GIT_OBJ})?(?:\s+to\s+[\w./-]+)?)?"
+    rf"(?:\s*[.,;!]|\s*$)",
     re.I,
 )
 
 
 def _git_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     out: list[Claim] = []
-    for m in _GIT_CLAIM.finditer(st):
-        if negation and _NEGATION.search(st[: m.start()]):
-            continue
-        action = "commit" if m.group("word").lower() == "committed" else "push"
-        out.append(Claim("git_action", no, st, target=action))
+    m = _GIT_CLAIM.match(st.strip())
+    if not m:
+        return out
+    if negation and _NEGATION.search(st):
+        return out
+    for group in ("first", "second"):
+        word = m.group(group)
+        if word:
+            action = "commit" if word.lower() == "committed" else "push"
+            out.append(Claim("git_action", no, st, target=action))
     return out
 
 

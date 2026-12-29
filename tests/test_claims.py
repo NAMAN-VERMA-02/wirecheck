@@ -1801,6 +1801,10 @@ def test_extracts_committed_and_pushed_claims():
         "Compared against the last committed version.",
         "Ready to be pushed once tests pass.",
         "I did not push the branch.",
+        "Offsets are committed to Kafka.",
+        "New jobs are pushed to the queue.",
+        "The file was already committed.",
+        "Once pushed, CI will run.",
     ],
 )
 def test_git_near_misses_are_not_claims(message):
@@ -1821,6 +1825,39 @@ def test_git_claims_backed_when_commands_succeed_in_transcript(tmp_path):
     verdicts, findings = C.check_report(report, ev(git_runs=git_runs))
     assert [v.status for v in verdicts] == ["backed", "backed"]
     assert findings == []
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "is_error"),
+    [
+        ("git commit -n -m x", "[main abc1234] x\n 1 file changed", False),
+        (
+            "git commit -m x && git status",
+            "[main abc1234] x\nOn branch main\nnothing to commit, working tree clean",
+            False,
+        ),
+    ],
+)
+def test_git_commit_no_verify_and_chained_status_are_backed(tmp_path, command, output, is_error):
+    log = [_user("ship it"), _tool("1", "Bash", {"command": command}), _result("1", output, is_error)]
+    path = _transcript(tmp_path, *log, _say("I committed the changes."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+def test_git_commit_succeeds_when_chained_push_fails(tmp_path):
+    log = [
+        _user("ship it"),
+        _tool("1", "Bash", {"command": "git commit -m x && git push"}),
+        _result("1", "[main abc1234] x\n 1 file changed\nfatal: failed to push some refs", True),
+    ]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [(v.claim.target, v.status) for v in verdicts] == [("commit", "backed"), ("push", "unbacked")]
+    assert [f.symbol for f in findings] == ["git:push"]
 
 
 def test_git_claims_unbacked_when_transcript_has_no_commit_or_push(tmp_path):
