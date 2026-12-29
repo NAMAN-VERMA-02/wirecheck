@@ -793,7 +793,14 @@ def _pytest_testpaths(text: str, filename: str) -> tuple[list[str], int] | None:
 
 
 def _covered_by_testpaths(path: PurePosixPath, folders: list[str]) -> bool:
-    return any(path.is_relative_to(PurePosixPath(folder)) for folder in folders)
+    """`path` is relative to the settings file, as the entries are. An entry may be a glob."""
+    for folder in map(PurePosixPath, folders):
+        if any(
+            len(part.parts) == len(folder.parts) and (not folder.parts or part.match(str(folder)))
+            for part in (path, *path.parents)
+        ):
+            return True
+    return False
 
 
 def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_text: str) -> Iterator[Finding]:
@@ -807,12 +814,16 @@ def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_
     new_paths, line_no = new
     if not old_paths or not new_paths or _is_suppressed_wc403(new_text, line_no):
         return
+    if any("**" in entry or ".." in entry for entry in (*old_paths, *new_paths)):
+        return
 
+    root = PurePosixPath(path).parent
     excluded = []
     for module in ctx.index.modules.values():
         test_path = PurePosixPath(module.path)
-        if test_path.suffix != ".py" or not _is_test_file(module.path):
+        if test_path.suffix != ".py" or not _is_test_file(module.path) or not test_path.is_relative_to(root):
             continue
+        test_path = test_path.relative_to(root)
         if _covered_by_testpaths(test_path, old_paths) and not _covered_by_testpaths(test_path, new_paths):
             excluded.append(module.path)
 

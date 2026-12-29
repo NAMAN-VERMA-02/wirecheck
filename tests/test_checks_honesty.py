@@ -2094,3 +2094,27 @@ def test_wc403_pytest_testpaths_narrowing(repo, old_paths, new_paths, test_file,
     )
     found = findings_for(repo.check(), "WC403")
     assert bool(found) == expected
+
+
+@pytest.mark.parametrize(
+    ("folder", "old_paths", "new_paths", "expected"),
+    [
+        ("", '["checks"]', '["checks/*"]', False),
+        ("", '["checks/*"]', '["checks/unit"]', True),
+        ("pkg/", '["checks"]', '["checks/unit"]', True),
+        ("pkg/", '["other"]', '["checks"]', False),
+    ],
+)
+def test_wc403_testpaths_globs_and_subprojects(repo, folder, old_paths, new_paths, expected):
+    settings = "[tool.pytest.ini_options]\ntestpaths = {}\n"
+    test = "def test_example():\n    assert True\n"
+    repo.write(
+        {
+            f"{folder}pyproject.toml": settings.format(old_paths),
+            f"{folder}checks/unit/test_a.py": test,
+            f"{folder}checks/api/test_b.py": test,
+            "other/test_root.py": test,
+        }
+    ).commit()
+    repo.write({f"{folder}pyproject.toml": settings.format(new_paths)})
+    assert bool(findings_for(repo.check(), "WC403")) == expected
