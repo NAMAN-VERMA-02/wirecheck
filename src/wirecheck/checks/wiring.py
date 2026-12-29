@@ -318,7 +318,7 @@ def _existing_callables(ctx: CheckContext) -> tuple[dict[str, list[Symbol]], dic
 
 
 def duplicate_helpers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC306: new functions structurally identical to existing ones."""
+    """WC306: new functions structurally identical to existing or earlier new ones."""
     by_hash, _ = _existing_callables(ctx)
     for m in ctx.changed_modules(importable_only=True):
         if m.is_test:
@@ -338,6 +338,8 @@ def duplicate_helpers(ctx: CheckContext) -> Iterator[Finding]:
                     f"Reuse `{t.module}.{t.qualname}` instead of a copy.",
                     sym.qualname,
                 )
+            elif sym.body_hash and not sym.stub:
+                by_hash[sym.body_hash] = [sym]
 
 
 def reinvented_helpers(ctx: CheckContext) -> Iterator[Finding]:

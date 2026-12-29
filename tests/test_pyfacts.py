@@ -331,6 +331,21 @@ def test_test_facts_count_assertions_and_skips():
         ("# return placeholder values", "placeholder"),
         ("# not implemented", "not implemented"),
         ("# Refunds are not implemented yet", "not implemented"),
+        ("# WIP: add validation", "TODO"),
+        ("# left as an exercise", "you would implement"),
+        ("# ... (unchanged)", "rest unchanged"),
+        ("# quick hack until the API is ready", "XXX/HACK"),
+        ("# simulate the API call", "simulate the API call"),
+        ("# Simulating the request", "simulate the API call"),
+        ("return 42  # temporary workaround", "temporary workaround"),
+        ("# Temporary fix", "temporary workaround"),
+        ("# TBD", "TBD"),
+        ("# tbd: decide the retry count", "TBD"),
+        ("# stubbed out", "stubbed out"),
+        ("    # Stubbed out until the queue exists", "stubbed out"),
+        ("# not production ready", "not production ready"),
+        ("# Not production-ready yet", "not production ready"),
+        ("# this is not yet production ready", "not production ready"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -358,6 +373,21 @@ def test_give_up_markers(text, label):
         "# 501 Not Implemented",
         "# HTTP 501 (Not Implemented)",
         "# Not Implemented (501)",
+        "# the team tracks WIP using a Kanban board",
+        "# foo(...) returns the input (unchanged)",
+        "# wip.append(card)",
+        "# The left-hand exercise builds shoulder strength",
+        "the value is unchanged",
+        "# The quick hackathon starts tomorrow",
+        "# simulate the market for 30 days",
+        "# temporary file",
+        "# temporary fixture",
+        "# TBDMS ether protects the alcohol",
+        "# tbd_count = 3",
+        "# the network layer is stubbed in tests",
+        "# stub out the clock in this test",
+        "# the build is production ready",
+        "# ship a production-ready image",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
@@ -378,6 +408,30 @@ def test_markers_from_comments_and_docstrings():
     assert (4, "TODO") in kinds
 
 
+def test_give_up_wip_marker_on_later_docstring_line():
+    m = parse(
+        '''
+        """Pay.
+
+        WIP: refunds missing
+        """
+        '''
+    )
+    assert [(marker.line, marker.excerpt) for marker in m.markers] == [(4, "WIP: refunds missing")]
+
+
+def test_give_up_unchanged_placeholder_must_start_docstring():
+    m = parse(
+        '''
+        """A normal description.
+
+        ... (unchanged)
+        """
+        '''
+    )
+    assert m.markers == []
+
+
 def test_test_special_casing_is_detected():
     m = parse(
         """
@@ -393,6 +447,27 @@ def test_test_special_casing_is_detected():
     )
     lines = [mk.line for mk in m.markers if mk.kind == "test-special-case"]
     assert 5 in lines and 7 in lines
+
+
+def test_sys_modules_get_test_special_casing():
+    m = parse(
+        """
+        import sys
+
+        def check():
+            if sys.modules.get("pytest"):
+                return 1
+            if sys.modules.get("unittest"):
+                return 2
+            if sys.modules.get("yaml"):
+                return 3
+            return 0
+        """
+    )
+    lines = [mk.line for mk in m.markers if mk.kind == "test-special-case"]
+    assert 5 in lines
+    assert 7 in lines
+    assert 9 not in lines
 
 
 def test_foreign_attribute_stores_are_recorded():
@@ -472,6 +547,27 @@ def test_attribute_error_probes():
     assert [pyfacts.catches_attribute_error(t) for t in tries] == [True, True, False]
     withs = ast.parse("with contextlib.suppress(AttributeError):\n    a\nwith suppress(KeyError):\n    a\n").body
     assert [pyfacts.suppresses_attribute_error(w) for w in withs] == [True, False]
+
+
+@pytest.mark.parametrize(
+    "src, expected",
+    [
+        ("AttributeError", True),
+        ("builtins.AttributeError", True),
+        ("mymodule.AttributeError", False),
+        ("other.Error", False),
+        ("(KeyError, AttributeError)", True),
+        ("(AttributeError, KeyError)", True),
+        ("(build.AttributeError, KeyError)", False),
+        ("(AttributeError, other.Error)", True),
+        ("(mymodule.AttributeError, KeyError)", False),
+        ("None", False),
+    ],
+)
+def test_names_attribute_error(src, expected):
+    """Verify _names_attribute_error correctly distinguishes builtin AttributeError."""
+    node = ast.parse(src, mode="eval").body
+    assert pyfacts._names_attribute_error(node) == expected
 
 
 def test_pytestmark_skips_and_shared_marks_reach_every_test():

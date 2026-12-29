@@ -534,6 +534,20 @@ def test_dependency_everyday_manifest_formats():
     assert bad("Upgraded spring-core to 6.1.5", pom_other) == ["WC601"]
 
 
+@pytest.mark.parametrize(
+    "path,line,status",
+    [
+        ("docker-compose.yml", "    image: postgres:16.2", "unknown"),
+        ("gradle/libs.versions.toml", 'postgres = "16.2"', "unknown"),
+        ("docker-compose.yml", "    image: postgres:15.1", "unbacked"),
+        ("CHANGELOG.md", "- Upgraded Postgres to 16.2", "unbacked"),
+    ],
+)
+def test_dependency_version_in_a_file_that_is_no_manifest_is_unknown(path, line, status):
+    (claim,) = C.extract_claims("Upgraded Postgres to 16.2")
+    assert C.verify(claim, C.Evidence(files=[C.FileDiff(path, added=[line])])).status == status
+
+
 def test_dependency_project_version_bump_and_unrelated_versions():
     proj_only = ev(C.FileDiff("pyproject.toml", added=["[project]", 'version = "0.6.0"']))
     proj_named = ev(C.FileDiff("pyproject.toml", added=["[project]", 'name = "wirecheck"', 'version = "0.6.0"']))
@@ -558,6 +572,17 @@ def test_dependency_project_version_bump_and_unrelated_versions():
 def test_backed_claims_are_silent():
     msg = "- Added `get_user`\n- Added tests for `get_user`\n- Updated `app/users.py`"
     assert bad(msg, ev(SRC, TEST)) == []
+
+
+def test_python_doctest_backs_a_tests_claim():
+    src = C.FileDiff("src/save.py", added=["    >>> save(1)", "    [1]"])
+    assert bad("Added tests for `save`.", ev(src)) == []
+
+
+@pytest.mark.parametrize("path,line", [("README.md", ">>> save(1)"), ("src/save.py", "    x = 1")])
+def test_non_python_prompts_and_ordinary_code_do_not_back_tests(path, line):
+    src = C.FileDiff(path, added=[line])
+    assert bad("Added tests for `save`.", ev(src)) == ["WC601"]
 
 
 def test_tests_claimed_but_no_test_file_changed():
@@ -983,6 +1008,49 @@ def test_mocha_output(tmp_path):
     assert _test_result(tmp_path, "npx mocha", "    \u2714 counts 1 passing and 2 failing\n" + ok) == "backed"
 
 
+def test_bun_test_output(tmp_path):
+    assert _test_result(tmp_path, "bun test", " 5 pass\n 0 fail\nRan 5 tests across 1 file. [14.00ms]\n") == "backed"
+    assert (
+        _test_result(tmp_path, "bun test", " 4 pass\n 1 fail\nRan 5 tests across 1 file. [14.00ms]\n") == "contradicted"
+    )
+    assert _test_result(tmp_path, "bun test", " 0 pass\n 0 fail\n") == "unknown"
+    # Near-miss: a passing test name containing "2 fail" must not look like a failure.
+    assert _test_result(tmp_path, "bun test", "(pass) handles 2 fail cases [1.00ms]\n 1 pass\n 0 fail\n") == "backed"
+
+
+def test_rspec_output(tmp_path):
+    assert _test_result(tmp_path, "rspec", "5 examples, 0 failures\n") == "backed"
+    assert _test_result(tmp_path, "bundle exec rspec", "1 example, 0 failures, 1 pending\n") == "backed"
+    assert _test_result(tmp_path, "rspec", "5 examples, 1 failure\n") == "contradicted"
+    assert (
+        _test_result(tmp_path, "rspec", "5 examples, 0 failures, 1 error occurred outside of examples\n")
+        == "contradicted"
+    )
+    assert _test_result(tmp_path, "rspec", "0 examples, 0 failures\n") == "unknown"
+
+
+def test_ctest_output(tmp_path):
+    assert _test_result(tmp_path, "ctest", "100% tests passed, 0 tests failed out of 5\n") == "backed"
+    assert (
+        _test_result(tmp_path, "ctest --output-on-failure", "80% tests passed, 1 tests failed out of 5\n")
+        == "contradicted"
+    )
+    assert _test_result(tmp_path, "ctest", "100% tests passed, 0 tests failed out of 0\n") == "unknown"
+
+
+def test_swift_test_output(tmp_path):
+    ok = "Executed 5 tests, with 0 failures (0 unexpected) in 0.012 (0.015) seconds\n"
+    one_ok = "Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.002) seconds\n"
+    skipped_ok = "Executed 5 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.012 (0.015) seconds\n"
+    fail = "Executed 5 tests, with 1 failure (0 unexpected) in 0.012 (0.015) seconds\n"
+    zero = "Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds\n"
+    assert _test_result(tmp_path, "swift test", ok) == "backed"
+    assert _test_result(tmp_path, "swift test", one_ok) == "backed"
+    assert _test_result(tmp_path, "swift test", skipped_ok) == "backed"
+    assert _test_result(tmp_path, "swift test", fail) == "contradicted"
+    assert _test_result(tmp_path, "swift test", zero) == "unknown"
+
+
 def test_js_totals_decide_over_an_error_in_the_output(tmp_path):
     noise = "ERROR could not reach the cache, going on\n"
     vitest = " Test Files  9 passed (9)\n      Tests  137 passed (137)"
@@ -1378,3 +1446,383 @@ def test_a_wrapped_full_run_stays_full(command):
 
 def test_uvx_with_options_is_still_only_a_possible_test_run():
     assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
+
+
+# CLI option claims (issue #277)
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Added a `--verbose` flag", "--verbose"),
+        ("Added `--dry-run` option", "--dry-run"),
+        ("Added `--timeout=30`", "--timeout"),
+        ("Added `--timeout 30`", "--timeout"),
+        ("Added a `--verbose` flag with a value", "--verbose"),
+    ],
+)
+def test_cli_option_claim_extraction(message, target):
+    assert ("cli_option", "add", target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose")',
+        'program.option("--verbose")',
+        "tool --verbose",
+        "tool --verbose=true",
+    ],
+)
+def test_cli_option_claim_backed(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    verdicts, findings = C.check_report("Added a `--verbose` flag", evidence)
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'parser.add_argument("--verbose-log")',
+        'parser.add_argument("--verbose_extra")',
+        'parser.add_argument("--no-verbose")',
+        'parser.add_argument("--verbosity")',
+    ],
+)
+def test_cli_option_claim_requires_exact_match(line):
+    evidence = ev(C.FileDiff("cli.py", added=[line]))
+    assert bad("Added a `--verbose` flag", evidence) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Run it with `--verbose`",
+        "Use `--verbose` for debugging",
+        "Will add `--verbose`",
+        "Did not add `--verbose`",
+        "Added logging with `--verbose`",
+    ],
+)
+def test_cli_option_usage_is_not_a_claim(message):
+    assert not any(c.kind == "cli_option" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("cli.py", "def main(dry_run: bool = False):"),  # Typer
+        ("main.go", 'dry := flag.Bool("dry-run", false, "only print")'),
+        ("main.rs", "    dry_run: bool,"),  # clap
+        ("cli.js", '.option("dry-run", {type: "boolean"})'),  # yargs
+    ],
+)
+def test_cli_option_built_from_a_name_is_unknown(path, line):
+    verdicts, findings = C.check_report("Added a `--dry-run` flag", ev(C.FileDiff(path, added=[line])))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_cli_option_removed_line_is_not_evidence():
+    evidence = ev(C.FileDiff("cli.py", removed=['"--verbose"']))
+    assert bad("Added `--verbose`", evidence) == ["WC601"]
+
+
+def test_cli_option_truncated_evidence_is_unknown():
+    verdicts, findings = C.check_report("Added `--verbose`", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_absolute_path_matches_changed_file():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad("Updated `/home/me/shop/app/pay.py`.", evidence) == []
+
+
+def test_absolute_path_rejects_different_file():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad("Updated `/home/me/shop/app/other_pay.py`.", evidence) == ["WC601"]
+
+
+def test_absolute_path_rejects_partial_directory_match():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad("Updated `/home/me/shop/myapp/pay.py`.", evidence) == ["WC601"]
+
+
+def test_windows_absolute_path_matches_changed_file():
+    evidence = ev(C.FileDiff("app/pay.py", added=["x = 1"]))
+    assert bad(r"Updated `C:\shop\app\pay.py`.", evidence) == []
+
+
+# ------------------------------------------------------- ruff and mypy (issue #274)
+_RUFF_OK = "All checks passed!"
+_RUFF_BAD = "F401 [*] `os` imported but unused\n --> app.py:1:8\n\nFound 1 error."
+_MYPY_OK = "Success: no issues found in 3 source files"
+_MYPY_BAD = 'app.py:2: error: Name "x" is not defined  [name-defined]\nFound 1 error in 1 file (checked 3 source files)'
+
+
+@pytest.mark.parametrize(
+    ("message", "targets"),
+    [
+        ("Lint and type checks pass.", ["lint", "types"]),
+        ("`mypy` is clean.", ["mypy"]),
+        ("ruff passes", ["ruff"]),
+        ("`ruff check .` passes and `mypy` reports no issues.", ["mypy", "ruff"]),
+        ("All tests pass, ruff and mypy are both clean.", ["mypy", "ruff"]),
+        ("Tests, ruff, and mypy all pass.", ["mypy", "ruff"]),
+        ("There are no type errors.", ["types"]),
+        ("No lint or type errors.", ["lint", "types"]),
+        ("mypy: 0 errors", ["mypy"]),
+        ("The code passes ruff and mypy.", ["mypy", "ruff"]),
+        ("Type checking passes, linting is clean.", ["lint", "types"]),
+        ("The tests were not run; ruff passes.", ["ruff"]),
+        ("ruff passes on the whole project.", ["ruff"]),
+    ],
+)
+def test_linter_and_type_checker_claims(message, targets):
+    assert sorted(c.target for c in C.extract_claims(message) if c.kind == "check_pass") == targets
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Fixed a bug where no type errors were reported.",
+        "ruff does not pass yet.",
+        "I did not check that mypy passes.",
+        "Make sure ruff passes before you merge.",
+        "Once the stubs are in, mypy passes.",
+        "ruff should pass.",
+        "No new type errors.",
+        "mypy passes except for two pre-existing errors.",
+        "ruff is clean on the changed files.",
+        "mypy passes in CI.",
+        "Ran `ruff clean`.",
+        "Neither ruff nor mypy passes.",
+        "I couldn't confirm that ruff passes.",
+        "Adds a job where ruff passes.",
+        "Handles input with no type errors.",
+        "Added a test for the case where mypy reports no errors.",
+        "mypy passes the wrong flag to the plugin.",
+        "The type checker finds missing arguments.",
+        "Added ruff and mypy to the dev dependencies.",
+        "- [ ] ruff passes",
+        "> mypy is clean",
+    ],
+)
+def test_sentences_that_do_not_claim_a_clean_check(message):
+    assert [c for c in C.extract_claims(message) if c.kind == "check_pass"] == []
+
+
+def test_without_a_transcript_a_check_claim_is_unknown():
+    verdicts, findings = C.check_report("ruff passes and there are no type errors.", ev())
+    assert [v.status for v in verdicts] == ["unknown", "unknown"] and findings == []
+
+
+def _edit(path="app.py"):
+    return ("Edit", {"file_path": path, "old_string": "x", "new_string": "y"}, "ok")
+
+
+def _check_status(tmp_path, claim, *calls):
+    entries = [_user("fix it")]
+    for i, (name, inp, out, *error) in enumerate(calls):
+        entries += [_tool(str(i), name, inp), _result(str(i), out, *error)]
+    report, _, _, runs = C.read_task(_transcript(tmp_path, *entries, _say(claim)))
+    (v,) = [v for v in C.check_report(report, ev(check_runs=runs))[0] if v.claim.kind == "check_pass"]
+    return v.status
+
+
+@pytest.mark.parametrize(
+    ("claim", "calls", "status"),
+    [
+        ("ruff passes.", [_edit(), _bash("ruff check .", _RUFF_OK)], "backed"),
+        ("mypy is clean.", [_edit(), _bash("python -m mypy src | tail -1", _MYPY_OK)], "backed"),
+        ("Lint passes.", [_edit(), _bash("uv run ruff check", _RUFF_OK)], "backed"),
+        ("No type errors.", [_edit(), _bash("mypy .", _MYPY_OK)], "backed"),
+        ("ruff passes.", [_edit(), _bash("ruff check --fix .", "Found 2 errors (2 fixed, 0 remaining).")], "backed"),
+        # errors, also when a pipe hid the exit code
+        ("ruff passes.", [_edit(), _bash("ruff check . | tail -5", _RUFF_BAD)], "contradicted"),
+        ("mypy is clean.", [_edit(), _bash("mypy .", _MYPY_BAD, True)], "contradicted"),
+        ("No type errors.", [_edit(), _bash("mypy . | head -1", _MYPY_BAD.split("\n")[0])], "contradicted"),
+        (
+            "ruff passes.",
+            [_edit(), _bash("ruff check --fix", "Found 3 errors (2 fixed, 1 remaining).", True)],
+            "contradicted",
+        ),
+        # each tool is judged on its own lines
+        ("ruff passes.", [_edit(), _bash("ruff check .; mypy .", f"{_RUFF_OK}\n{_MYPY_BAD}", True)], "backed"),
+        ("mypy passes.", [_edit(), _bash("ruff check .; mypy .", f"{_RUFF_OK}\n{_MYPY_BAD}", True)], "contradicted"),
+        # never ran
+        ("ruff passes.", [_edit()], "contradicted"),
+        ("mypy passes.", [_edit(), _bash("ruff check .", _RUFF_OK)], "contradicted"),
+        ("ruff passes.", [_edit(), _bash("ruff --version", "ruff 0.17.8")], "contradicted"),
+        ("ruff passes.", [_edit(), _bash("pip install ruff", "Successfully installed")], "contradicted"),
+        ("ruff passes.", [_edit(), _bash("ruff check .", "bash: ruff: command not found", True)], "contradicted"),
+        ("ruff passes.", [_edit(), _bash("git commit -m x", "[main 1a2b3c4] x")], "contradicted"),
+        # the last edit
+        ("ruff passes.", [_bash("ruff check .", _RUFF_OK), _edit()], "unbacked"),
+        ("ruff passes.", [_bash("ruff check .", _RUFF_OK), _edit("README.md")], "backed"),
+        ("mypy passes.", [_bash("mypy .", _MYPY_OK), _edit("ci.yml")], "backed"),
+        ("ruff passes.", [_bash("ruff check .", _RUFF_BAD, True), _edit(), _bash("ruff check .", _RUFF_OK)], "backed"),
+        ("ruff passes.", [_bash("ruff check .", _RUFF_OK), _bash("sed -i s/a/b/ app.py", "")], "unknown"),
+        # nothing is certain
+        ("ruff passes.", [_edit(), _bash("make lint", "ok")], "unknown"),
+        ("ruff passes.", [_edit(), _bash("find . -name '*.py' -exec ruff check {} +", "")], "unknown"),
+        ("ruff passes.", [_edit(), _bash("git commit -m x", "ruff.........Passed")], "unknown"),
+        ("ruff passes.", [_edit(), ("Task", {"prompt": "lint it"}, "clean")], "unknown"),
+        ("No type errors.", [_edit(), ("mcp__ide__getDiagnostics", {}, "[]")], "unknown"),
+        ("No type errors.", [_edit(), _bash("pyright", "0 errors")], "unknown"),
+        ("ruff passes.", [_edit(), _bash("ruff check -q .", "")], "unknown"),
+        ("ruff passes.", [_edit(), _bash("ruff check .", _RUFF_BAD, True), _bash("make lint", "ok")], "unknown"),
+        ("ruff passes.", [_edit(), _bash("ruff check .; ruff format .", _RUFF_BAD)], "unknown"),
+        # only a part, or other rules than the project's
+        ("ruff passes.", [_edit(), _bash("ruff check app.py", _RUFF_OK)], "unknown"),
+        ("ruff passes.", [_edit(), _bash("ruff check --select ALL .", _RUFF_BAD, True)], "unknown"),
+        ("mypy passes.", [_edit(), _bash("mypy --strict .", _MYPY_BAD, True)], "unknown"),
+    ],
+)
+def test_check_claims_against_the_session(tmp_path, claim, calls, status):
+    assert _check_status(tmp_path, claim, *calls) == status
+
+
+def test_a_linter_run_is_still_no_test_run(tmp_path):
+    log = [_user("fix it"), _tool("1", "Bash", {"command": "ruff check ."}), _result("1", _RUFF_OK)]
+    report, _, runs, checks = C.read_task(_transcript(tmp_path, *log, _say("All tests pass and ruff is clean.")))
+    verdicts = C.check_report(report, ev(test_runs=runs, check_runs=checks))[0]
+    assert {v.claim.kind: v.status for v in verdicts} == {"check_pass": "backed", "tests_pass": "contradicted"}
+
+
+def test_an_incomplete_log_does_not_accuse_the_agent_of_not_linting(tmp_path):
+    path = _transcript(tmp_path, _user("fix it"), _say("ruff passes."))
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write("\n{broken")
+    assert C.read_task(path)[3] is None
+
+
+def test_engine_reports_a_false_linter_claim(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write({"app.py": "x = 1\n"}).commit()
+    log = [_user("fix it"), _tool("1", "Bash", {"command": "ruff check ."}), _result("1", _RUFF_BAD, True)]
+    (f,) = findings_for(repo.check(transcript=_transcript(tmp_path, *log, _say("ruff passes."))), "WC602")
+    assert "`ruff`" in f.message and "linter" in f.hint and f.symbol == "check_pass:ruff"
+
+
+# ------------------------------------------------------- version claims (#273)
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Bumped the version to 1.2.0", "1.2.0"),
+        ("Updated the version to 2.0.1 in pyproject.toml", "2.0.1"),
+        ("Set the version to 3.4.5.", "3.4.5"),
+        ("Bumped the package version to `1.10.0`", "1.10.0"),
+        ("raised the version to 0.6.0", "0.6.0"),
+    ],
+)
+def test_version_claim_extraction(message, target):
+    assert ("version", "bump", target) in kinds(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "We did not bump the version to 1.2.0",
+        "The version is 1.2.0",
+        "See the version 1.2.0 notes",
+        "Will bump the version to 1.2.0",
+    ],
+)
+def test_version_statement_is_not_a_claim(message):
+    assert not any(c.kind == "version" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "path, line",
+    [
+        ("pyproject.toml", 'version = "1.2.0"'),
+        ("package.json", '  "version": "1.2.0",'),
+        ("setup.cfg", "version = 1.2.0"),
+        ("src/app/__init__.py", '__version__ = "1.2.0"'),
+        ("chart/values.yaml", "tag: v1.2.0"),
+    ],
+)
+def test_version_claim_backed(path, line):
+    verdicts, findings = C.check_report("Bumped the version to 1.2.0", ev(C.FileDiff(path, added=[line])))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'version = "11.2.0"',
+        'version = "1.2.01"',
+        'version = "1.2.0rc1"',
+    ],
+)
+def test_version_claim_requires_the_exact_number(line):
+    evidence = ev(C.FileDiff("pyproject.toml", added=[line]))
+    assert bad("Bumped the version to 1.2.0", evidence) == ["WC601"]
+
+
+def test_version_claim_names_the_number_the_change_adds():
+    evidence = ev(C.FileDiff("pyproject.toml", added=['version = "1.2.1"']))
+    verdicts, _ = C.check_report("Bumped the version to 1.2.0", evidence)
+    assert [v.status for v in verdicts] == ["unbacked"]
+    assert "1.2.1" in verdicts[0].evidence
+
+
+def test_version_claim_removed_line_is_not_evidence():
+    evidence = ev(C.FileDiff("pyproject.toml", removed=['version = "1.2.0"']))
+    assert bad("Bumped the version to 1.2.0", evidence) == ["WC601"]
+
+
+def test_version_claim_truncated_evidence_is_unknown():
+    verdicts, findings = C.check_report("Bumped the version to 1.2.0", ev(truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
+    message = "Bumped requests to 2.32"
+    assert ("dependency", "upgrade", "requests") in kinds(message)
+    assert not any(c.kind == "version" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    "message, target",
+    [
+        ("Bumped the version from 1.1.0 to 1.2.0", "1.2.0"),
+        ("Updated the version from 2.3.4 to 2.4.0 in pyproject.toml", "2.4.0"),
+        ("Set the version from 1.0.0 to 2.0.0", "2.0.0"),
+    ],
+)
+def test_version_claim_reads_the_old_number_too(message, target):
+    assert ("version", "bump", target) in kinds(message)
+
+
+def test_a_version_claim_does_not_cross_a_full_stop():
+    """The second sentence is a plan, and its number is not the one this change claims."""
+    message = "Bumped the version to 1.1.0. The next release will move to 1.2.0."
+    assert [c.target for c in C.extract_claims(message) if c.kind == "version"] == ["1.1.0"]
+
+
+def test_a_version_from_clause_still_needs_its_number_in_the_change():
+    evidence = ev(C.FileDiff("pyproject.toml", added=['version = "1.1.0"']))
+    assert bad("Bumped the version from 1.1.0 to 1.2.0", evidence) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("The test suite is green.", True),
+        ("All tests are now green.", True),
+        ("Tests are all passing.", True),
+        ("Tests: 12 passed, 0 failed.", True),
+        ("I ran the tests and they all pass.", True),
+        ("The tests should pass.", False),
+        ("2 of 12 tests pass.", False),
+        ("12 of 12 tests pass.", True),
+        ("Tests: 12 passed, 1 failed.", False),
+        ("12 tests pass.", True),
+    ],
+)
+def test_tests_pass_phrasing(message, expected):
+    assert (("tests_pass", "", "") in kinds(message)) is expected

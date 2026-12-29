@@ -88,10 +88,17 @@ class Symbol:
     body_size: int = 0  # number of AST statements in the body
     params: ParamSpec | None = None
     stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
+    constant_return: str = ""  # e.g. "return True" when the body starts with it; not a stub, a new function may do that
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
     test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
+    test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
+    hidden_tests: list[int] = field(default_factory=list)  # lines of earlier tests that this one replaces
+    param_cases: int = 0  # cases written out in `parametrize` decorators (0 = none, or not known)
     property_value: str = ""  # definite literal or simple return annotation for a property getter
+    # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
+    call_result: str = ""
+    is_generator: bool = False  # the body yields and the name is not assigned again
 
     @property
     def is_dunder(self) -> bool:
@@ -121,6 +128,7 @@ class ClassInfo:
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
+    read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
 
     def own_members(self) -> set[str]:
         return set(self.methods) | self.class_attrs | self.instance_attrs
@@ -135,6 +143,10 @@ class CallSite:
     kwstar: bool = False  # **kwargs at the call
     expects_error: bool = False  # inside `with pytest.raises(TypeError)` and friends: a bad call on purpose
     end_line: int = 0  # last line of a call written over several lines
+    # What happens to the result: "await", "value" (dropped, or used in a way that fails or means something
+    # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
+    result_use: str = ""
+    with_statement: str = ""  # "with" | "async with" when the call is what the statement enters
 
     @property
     def checkable(self) -> bool:
@@ -155,7 +167,8 @@ class MemberAccess:
     """`receiver.attr` where the receiver's class is known locally."""
 
     receiver: str  # as written, e.g. "self" or "self.repo" or "user"
-    type_expr: str  # dotted class name as written in this module, or "@class:Name" for self
+    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class.
+    type_expr: str
     attr: str
     line: int
     call: CallSite | None = None
@@ -165,7 +178,7 @@ class MemberAccess:
 @dataclass
 class Marker:
     line: int
-    kind: str  # "give-up" | "test-special-case" | "custom-test-env"
+    kind: str  # "give-up" | "debugger" | "test-special-case" | "custom-test-env"
     text: str
     excerpt: str = ""  # the source text the marker was found in, trimmed
 
@@ -183,6 +196,7 @@ class ImportRef:
     in_try: bool = False  # inside try/except (optional dependency)
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
+    version_checked: bool = False  # only reached after the code looked at the Python version
 
 
 @dataclass
@@ -192,6 +206,17 @@ class DynamicImport:
     module: str
     line: int
     in_try: bool = False
+
+
+@dataclass
+class PatchTarget:
+    """A dotted patch target, or an attribute name with a separate receiver."""
+
+    target: str
+    line: int  # of the string, which may stand below the start of the call
+    in_try: bool = False  # inside `try` or `pytest.raises(AttributeError)`: it may fail on purpose
+    receiver: str = ""  # as written, for patch.object and monkeypatch.setattr
+    is_setattr: bool = False
 
 
 @dataclass
@@ -210,6 +235,15 @@ class NameUse:
 @dataclass
 class HiddenUse:
     """A load of a name that the module binds, but only in a scope the load cannot see."""
+
+    name: str
+    line: int
+    bound_line: int
+
+
+@dataclass
+class EarlyUse:
+    """A read of a name that the same function binds, but only below the read."""
 
     name: str
     line: int
@@ -239,6 +273,7 @@ class Module:
     name_loads: list[NameUse] = field(default_factory=list)
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
     hidden_loads: list[HiddenUse] = field(default_factory=list)
+    early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
@@ -251,17 +286,24 @@ class Module:
     has_module_getattr: bool = False
     dynamic_imports: bool = False  # importlib / pkgutil / __import__ usage
     dynamic_import_calls: list[DynamicImport] = field(default_factory=list)
+    patch_targets: list[PatchTarget] = field(default_factory=list)
     uses_logging: bool = False
     print_calls: list[int] = field(default_factory=list)
     bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`
+    swallowed_excepts: list[int] = field(default_factory=list)  # `except Exception` whose body does nothing
+    has_except: bool = False  # any `except`, whatever it catches
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
     file_suppressions: set[str] = field(default_factory=set)  # whole-file rule ids ("*" = all)
     lines: int = 0
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
+    member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
+    nameerror_guarded: set[tuple[str, int]] = field(
+        default_factory=set
+    )  # (name, line) refs guarded by except NameError
 
     def top_level(self) -> list[Symbol]:
         return [s for s in self.symbols.values() if "." not in s.qualname]
@@ -276,9 +318,21 @@ class Finding:
     message: str
     hint: str = ""
     symbol: str = ""
+    # In a notebook, `line` is a line of the JSON file. People see cells, counted from 1 over all cells.
+    cell: int = 0
+    cell_line: int = 0
+
+    @property
+    def cell_label(self) -> str:
+        return f"cell {self.cell}, line {self.cell_line}" if self.cell else ""
+
+    @property
+    def located_message(self) -> str:
+        """The message, led by the cell and its line in a notebook."""
+        return f"{self.cell_label}: {self.message}" if self.cell else self.message
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "rule": self.rule,
             "severity": self.severity.value,
             "path": self.path,
@@ -287,3 +341,6 @@ class Finding:
             "hint": self.hint,
             "symbol": self.symbol,
         }
+        if self.cell:
+            data.update(cell=self.cell, cell_line=self.cell_line)
+        return data

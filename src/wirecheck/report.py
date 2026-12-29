@@ -90,7 +90,7 @@ def summary_line(result: Any) -> str:
     where = f"{files} file{'s' if files != 1 else ''} checked in {dur:.2f}s"
     if not any(c.values()):
         if not files and not getattr(result, "claim_verdicts", None) and not result.stats.get("deleted_files"):
-            return "wirecheck: no findings, because no Python file changed (to check commits, use --base)"
+            return "wirecheck: no findings, because no Python file changed (to check your last commits: wirecheck check --base HEAD~5)"
         return f"wirecheck: no findings ({where})"
     parts = ", ".join(_plural(c[s.value], s.value) for s in _SEVERITY_ORDER)
     return f"wirecheck: {parts} ({where})"
@@ -134,7 +134,7 @@ def render_text(result: Any, color: bool = False) -> str:
         for f in items:
             sev = _severity(f).value
             loc = f"{path}:{f.line}"
-            lines.append(f"  {loc}  {paint(f.rule, sev)}  {paint(sev, sev)}  {f.message}")
+            lines.append(f"  {loc}  {paint(f.rule, sev)}  {paint(sev, sev)}  {f.located_message}")
             if f.hint:
                 hint_lines = f.hint.splitlines() or [""]
                 lines.append(paint(f"      fix: {hint_lines[0]}", "dim"))
@@ -225,7 +225,7 @@ def to_sarif_obj(result: Any) -> dict:
     root = getattr(result, "root", None)
     results = []
     for f in findings:
-        text = f.message + (f"\nFix: {f.hint}" if f.hint else "")
+        text = f.located_message + (f"\nFix: {f.hint}" if f.hint else "")
         res: dict[str, Any] = {
             "ruleId": f.rule,
             "ruleIndex": index_of[f.rule],
@@ -282,7 +282,7 @@ def render_gitlab(result: Any) -> str:
         seen[key] += 1
         entries.append(
             {
-                "description": f.message,
+                "description": f.located_message,
                 "check_name": f.rule,
                 "fingerprint": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
                 "severity": _GITLAB_SEVERITY[_severity(f).value],
@@ -326,9 +326,9 @@ def render_junit(result: Any) -> str:
             file=path,
             line=str(line),
         )
-        detail = f.message + (f"\nFix: {f.hint}" if f.hint else "")
+        detail = f.located_message + (f"\nFix: {f.hint}" if f.hint else "")
         if _severity(f) is Severity.ERROR:
-            failure = ET.SubElement(case, "failure", message=f.message, type=f.rule)
+            failure = ET.SubElement(case, "failure", message=f.located_message, type=f.rule)
             failure.text = detail
         else:
             # Warnings and info stay visible in the report without failing the build.
@@ -361,7 +361,7 @@ def render_github(result: Any) -> str:
             props = title
         else:
             props = f"file={gh_escape_property(_relpath(f.path, root))},line={max(1, int(f.line or 1))},{title}"
-        msg = f.message + (f"\nFix: {f.hint}" if f.hint else "")
+        msg = f.located_message + (f"\nFix: {f.hint}" if f.hint else "")
         lines.append(f"::{_GH_LEVEL[_severity(f).value]} {props}::{gh_escape_data(msg)}")
     lines.append(summary_line(result))
     return "\n".join(lines) + "\n"
@@ -398,7 +398,7 @@ def render_markdown(result: Any, max_rows: int = 50) -> str:
     for f in findings[:max_rows]:
         out.append(
             f"| {_severity(f).value} | `{_md_cell(_relpath(f.path, root))}:{f.line}` | {_md_cell(_rule_label(f.rule))}"
-            f" | {_md_cell(f.message)} |"
+            f" | {_md_cell(f.located_message)} |"
         )
     if len(findings) > max_rows:
         out.append("")
@@ -415,7 +415,7 @@ def render_markdown(result: Any, max_rows: int = 50) -> str:
                 out.append(f"**`{path}`**")
                 out.append("")
                 current = path
-            out.append(f"- line {f.line}, {f.rule}: {_md_cell(f.hint)}")
+            out.append(f"- {f.cell_label or f'line {f.line}'}, {f.rule}: {_md_cell(f.hint)}")
         out.append("")
         out.append("</details>")
     out.append("")
@@ -455,7 +455,9 @@ _MAX_LISTED = 25
 def _agent_items(findings: Iterable[Finding], root: Any) -> list[str]:
     items = []
     for i, f in enumerate(findings, 1):
-        head = f"{i}. {_relpath(f.path, root)}:{f.line} [{_rule_label(f.rule)}, {_severity(f).value}] {f.message}"
+        head = (
+            f"{i}. {_relpath(f.path, root)}:{f.line} [{_rule_label(f.rule)}, {_severity(f).value}] {f.located_message}"
+        )
         items.append(head)
         if f.hint:
             items.append(f"   Ground truth / fix: {' '.join(f.hint.split())}")

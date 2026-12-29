@@ -5,7 +5,8 @@ Claude Code hook protocol (https://code.claude.com/docs/en/hooks):
 * The hook command reads one JSON object on stdin. Common fields include ``cwd``,
   ``session_id`` and ``hook_event_name``. ``Stop`` adds ``stop_hook_active`` (true when
   Claude is already continuing because a Stop hook blocked); ``PostToolUse`` adds
-  ``tool_name``, ``tool_input`` (``file_path`` for Edit/Write/MultiEdit) and ``tool_response``.
+  ``tool_name``, ``tool_input`` (``file_path`` for Edit/Write/MultiEdit, ``notebook_path``
+  for NotebookEdit) and ``tool_response``.
 * On exit 0 the hook may print one JSON object: ``{"decision": "block", "reason": ...}``
   for Stop and PostToolUse, ``hookSpecificOutput.additionalContext`` for non-blocking
   context, and ``systemMessage`` for a warning shown to the user.
@@ -54,7 +55,7 @@ from typing import IO, Any
 from .model import Severity
 
 STATE_FILE = "stop_state.json"
-PY_SUFFIXES = (".py", ".pyi")
+PY_SUFFIXES = (".py", ".pyi", ".ipynb")
 
 
 # ------------------------------------------------------------------ helpers
@@ -322,7 +323,7 @@ def _post_tool(payload: dict, make_payload: Any, session: str, error_key: str = 
 
 
 def claude_post_tool(payload: dict) -> dict | None:
-    """Fast check after a Claude Code Edit/Write/MultiEdit."""
+    """Fast check after a Claude Code Edit/Write/MultiEdit/NotebookEdit."""
     from . import report
 
     return _post_tool(payload, report.claude_post_tool_payload, _session(payload))
@@ -538,7 +539,7 @@ def install_claude(root: Path, command: str | None = None) -> InstallResult:
     """Merge our Stop and PostToolUse hooks into `.claude/settings.json`, keeping everything else."""
     wanted = [
         ("Stop", None, "hook claude-stop", 180),
-        ("PostToolUse", "Edit|Write|MultiEdit", "hook claude-post-tool", 60),
+        ("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit", "hook claude-post-tool", 60),
     ]
     return _install_hooks(root, ".claude", wanted, command)
 

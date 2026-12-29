@@ -235,7 +235,7 @@ def test_install_claude_creates_settings(tmp_path):
     stop = data["hooks"]["Stop"]
     assert stop == [{"hooks": [{"type": "command", "command": "wirecheck hook claude-stop", "timeout": 180}]}]
     post = data["hooks"]["PostToolUse"][0]
-    assert post["matcher"] == "Edit|Write|MultiEdit"
+    assert post["matcher"] == "Edit|Write|MultiEdit|NotebookEdit"
     assert post["hooks"][0]["command"] == "wirecheck hook claude-post-tool"
 
 

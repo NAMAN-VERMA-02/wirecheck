@@ -52,6 +52,54 @@ def repo(tmp_path):
 
 
 # WC101 ------------------------------------------------------------------------------
+@pytest.mark.parametrize("name", ["json", "logging", "random"])
+def test_wc101_new_stdlib_module_at_repository_root(repo, name):
+    repo.write({f"{name}.py": "VALUE = 1\n"})
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == f"{name}.py"
+    assert f.severity.value == "warning"
+    assert name in f.message
+
+
+def test_wc101_new_stdlib_module_at_detected_src_root(repo):
+    repo.write(
+        {
+            "src/app/__init__.py": "",
+            "src/random.py": "VALUE = 1\n",
+        }
+    )
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "src/random.py"
+    assert "random" in f.message
+
+
+def test_wc101_new_stdlib_package_at_source_root(repo):
+    repo.write({"json/__init__.py": "VALUE = 1\n"})
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "json/__init__.py"
+    assert "json" in f.message
+
+
+def test_wc101_silent_for_stdlib_named_module_inside_package(repo):
+    repo.write({"app/json.py": "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize("name", ["test", "this"])
+def test_wc101_silent_for_intentionally_harmless_stdlib_names(repo, name):
+    repo.write({f"{name}.py": "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_silent_when_stdlib_named_module_is_only_modified(repo):
+    repo.write({"json.py": "VALUE = 1\n"}).commit("existing module")
+    repo.write({"json.py": "VALUE = 2\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_import_of_missing_name(repo):
     repo.write({"app/api.py": "from app.users import fetch_user\n\nfetch_user(1)\n"})
     (f,) = findings_for(repo.check(), "WC101")
@@ -110,6 +158,46 @@ def test_wc101_missing_module_next_to_a_cython_one(repo, code):
     repo.write({"app/api.py": code})
     (f,) = findings_for(repo.check(), "WC101")
     assert "slow" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app._native import parse\nparse()\n",
+        "from ._native import parse\nparse()\n",
+        "from app import _native\n_native.parse()\n",
+        "import app._native\napp._native.parse()\n",
+        "import importlib\nimportlib.import_module('app._native')\n",
+    ],
+)
+def test_wc101_silent_for_maturin_module(repo, code):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.maturin]\nmodule-name = "app._native"\n'})
+    repo.commit("maturin")
+    repo.write({"app/api.py": code})
+    assert not {"WC101", "WC103"} & set(repo.rules())
+
+
+def test_wc101_maturin_does_not_hide_missing_module_next_to_it(repo):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.maturin]\nmodule-name = "app._native"\n'})
+    repo.commit("maturin")
+    repo.write({"app/api.py": "from app._nativ import parse\nfrom app import missing\n"})
+    findings = findings_for(repo.check(), "WC101")
+    assert len(findings) == 2
+    assert any("app._nativ" in f.message for f in findings)
+    assert any("missing" in f.message for f in findings)
+
+
+def test_wc101_maturin_reads_staged_manifest(repo):
+    repo.write(
+        {
+            "pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.maturin]\nmodule-name = "app._native"\n',
+            "app/api.py": "from app import _native\n",
+        }
+    )
+    repo.git("add", "-A")
+    repo.write({"pyproject.toml": BASE["pyproject.toml"]})
+    assert not findings_for(repo.check(staged=True), "WC101")
+    assert findings_for(repo.check(), "WC101")
 
 
 def test_wc101_module_name_in_the_wrong_case(repo):
@@ -204,6 +292,188 @@ def test_wc101_silent_when_the_import_is_expected_to_fail(repo, guard):
     assert {f.path for f in findings_for(repo.check(), "WC101")} == {"tests/test_other.py"}
 
 
+PATCHED = {
+    "app/__init__.py": "from .Net import Net\nfrom . import store\n",
+    "app/Net.py": "class Net:\n    def make(self): ...\n",
+    "app/store.py": """
+        import json
+        import os
+
+        from app import users
+        from app.users import UserRepository as Repo
+
+
+        class Base:
+            def ping(self): ...
+
+
+        class Client(Base):
+            timeout = 3
+
+            def __init__(self):
+                self.session = None
+
+            def get(self): ...
+
+
+        class Encoder(json.JSONEncoder): ...
+
+
+        class Proxy:
+            def __getattr__(self, name): ...
+
+
+        client = Client()
+
+
+        def save(user): ...
+    """,
+    "app/star.py": "from app.users import *\n",
+    "app/lazy.py": "def __getattr__(name): ...\n",
+    "app/state.py": "def setup():\n    global ready\n    ready = True\n",
+    "app/setup.py": "from app import state\n\nstate.extra = 1\n",
+    "space/part/mod.py": "def go(): ...\n",
+}
+
+
+def patch_findings(repo, body):
+    """WC101 findings for a new test file; `PATCHED` is committed before it."""
+    repo.write(PATCHED).commit("modules")
+    repo.write({"tests/test_store.py": body})
+    return findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize(
+    ("target", "message", "hint"),
+    [
+        ("app.store.svae", "`svae` is not defined in `app.store` (app/store.py)", "`save`"),
+        ("app.stroe.save", "`app.stroe` is not a module in this project", "`store`"),
+        ("app.gone", "`gone` is not defined in `app` (app/__init__.py)", "Check `app/__init__.py`"),
+        ("app.gone.save", "`app.gone` is not a module in this project", "wirecheck map"),
+        ("app.store.Clinet.get", "`Clinet` is not defined in `app.store`", "`Client`"),
+        ("app.store.Client.gte", "`Client` (app/store.py:12) has no member `gte`", "`get`"),
+        ("app.store.Client.pnig", "`Client` (app/store.py:12) has no member `pnig`", "`ping`"),
+        ("app.store.Client.open", "`Client` (app/store.py:12) has no member `open`", "Check `app/store.py`"),
+        ("app.store.users.get_usr", "`get_usr` is not defined in `app.users`", "`get_user`"),
+        ("app.store.Repo.svae", "`UserRepository` (app/users.py:1) has no member `svae`", "`save`"),
+        ("space.part.mdo.go", "`space.part.mdo` is not a module in this project", "`mod`"),
+        ("space.part.mdo", "`mdo` does not exist in `space.part`", "`mod`"),
+        ("space.part.mod.og", "`og` is not defined in `space.part.mod`", "Check `space/part/mod.py`"),
+    ],
+)
+def test_wc101_mock_patch_target_that_does_not_exist(repo, target, message, hint):
+    (f,) = patch_findings(repo, f'from unittest import mock\n\nwith mock.patch("{target}"):\n    pass\n')
+    assert message in f.message
+    assert hint in f.hint
+    assert f.line == 3
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "app.store.save",
+        "app.store.client",
+        "app.store",
+        "app.store.json",  # an imported name is an attribute too
+        "app.store.os.path.exits",  # what a library has is not ours to judge
+        "app.store.users.get_user",
+        "app.store.Client.get",
+        "app.store.Client.ping",  # inherited
+        "app.store.Client.timeout",
+        "app.store.Client.__init__",
+        "app.store.Client.get.cache",
+        "app.store.Encoder.anything",  # the base class is not ours
+        "app.store.Proxy.anything",
+        "app.store.client.anything",  # a variable
+        "app.store.save.anything",
+        "app.store.open",  # mock creates the names of builtins in a module
+        "app.store.__name__",
+        "app.star.anything",
+        "app.lazy.anything",
+        "app.state.ready",
+        "app.state.extra",  # set from another module
+        "app.Net.make",  # the class or the module: depends on the Python version
+        "space.part.mod.go",
+        "json.lodas",
+        "requests.gte",
+        "unknown_library.name",
+        "app",
+        "app.",
+    ],
+)
+def test_wc101_silent_for_mock_patch_target_that_exists_or_may(repo, target):
+    assert not patch_findings(repo, f'from unittest import mock\n\nwith mock.patch("{target}"):\n    pass\n')
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'from unittest.mock import patch\n\n@patch("app.store.svae")\ndef test_a(m): ...\n',
+        'from unittest.mock import patch as p\n\np("app.store.svae").start()\n',
+        'import unittest.mock\n\nunittest.mock.patch("app.store.svae", new=1).start()\n',
+        'import unittest.mock as um\n\num.patch(target="app.store.svae").start()\n',
+        'import mock\n\nmock.patch("app.store.svae", create=False).start()\n',
+        'def test_a(mocker):\n    x = 1\n    mocker.patch("app.store.svae")\n',
+        'from unittest.mock import patch\nwith patch("app.store.save"), \\\n        patch("app.store.svae"): ...\n',
+        'from unittest.mock import patch\npatch(\n    "app.store.svae",\n)\n',
+    ],
+)
+def test_wc101_every_way_to_call_mock_patch(repo, body):
+    (f,) = patch_findings(repo, body)
+    assert "`svae` is not defined in `app.store`" in f.message
+    assert f.line == 3
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'with patch("app.store.svae", create=True): ...',
+        'with patch("app.store.svae", 1, None, True): ...',
+        'with patch("app.store.svae", create=flag): ...',
+        'with patch("app.store.svae", **options): ...',
+        "with patch(*options): ...",
+        'with patch(f"app.store.{name}"): ...',
+        "with patch(name): ...",
+        'with patch.dict("app.store.svae"): ...',
+        'client.patch("app.store.svae")',
+        'def f(patch):\n    patch("app.store.svae")',
+        'try:\n    patch("app.store.svae").start()\nexcept AttributeError:\n    pass',
+        'with pytest.raises(AttributeError):\n    patch("app.store.svae").start()',
+        'with pytest.raises(AttributeError), patch("app.store.svae"): ...',
+        'with suppress(ImportError):\n    patch("app.stroe.save").start()',
+        'patch("app.store.svae").start()  # wirecheck: ignore[WC101]',
+    ],
+)
+def test_wc101_silent_for_mock_patch_that_may_miss_or_is_something_else(repo, body):
+    assert not patch_findings(repo, f"from unittest.mock import patch\n\n{body}\n")
+
+
+def test_wc101_silent_for_a_function_named_patch(repo):
+    assert not patch_findings(repo, 'from app.http import patch  # wirecheck: ignore\n\npatch("app.store.svae")\n')
+
+
+def test_wc101_mock_patch_only_on_new_lines_and_from_the_cache(repo):
+    old = 'from unittest.mock import patch\n\npatch("app.store.svae").start()\n'
+    repo.write({**PATCHED, "tests/test_store.py": old}).commit("old")
+    repo.write({"tests/test_store.py": old + 'patch("app.store.laod").start()\n'})
+    for _ in range(2):  # the second run reads the parse cache
+        (f,) = findings_for(repo.check(use_cache=True), "WC101")
+        assert f.line == 4 and "`laod`" in f.message
+
+
+def test_wc101_mock_patch_in_a_package_that_exists_twice(repo):
+    """Monorepos: another package of the same name may have the name."""
+    copy = {
+        "other/app/__init__.py": "",
+        "other/app/store.py": "class Client:\n    def fetch(self): ...\ndef load(): ...\n",
+    }
+    repo.write(copy)
+    body = (
+        'from unittest.mock import patch\n\npatch("app.store.load").start()\npatch("app.store.Client.fetch").start()\n'
+    )
+    assert not patch_findings(repo, body)
+
+
 # WC102 ------------------------------------------------------------------------------
 def test_wc102_hallucinated_package(repo):
     repo.write({"app/api.py": "import fastjsonxyz_not_real\n"})
@@ -279,6 +549,57 @@ def test_wc103_silent_when_attribute_is_assigned_at_runtime(repo):
         }
     )
     assert not findings_for(repo.check(), "WC103")
+
+
+_NET = "class Net:\n    @classmethod\n    def make(cls):\n        return cls()\n"
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from .Net import Net\n",
+        "from app.Net import Net\n",
+        "from .Net import *\n",
+        "from .Net import Net as _Net\n\nNet = _Net\n",
+        "def Net():\n    pass\n",
+    ],
+)
+def test_wc103_silent_when_a_package_hands_out_a_class_named_like_its_file(repo, init):
+    repo.write({"app/__init__.py": init, "app/Net.py": _NET}).commit()
+    repo.write({"app/api.py": "from app import Net\n\nprint(Net.make())\n"})
+    assert not findings_for(repo.check(), "WC103")
+
+
+@pytest.mark.parametrize("init", ["", "from . import Net\n", "import app.Net\n", "from .other import *\n"])
+def test_wc103_still_reads_the_file_when_the_package_does_not_replace_it(repo, init):
+    repo.write({"app/__init__.py": init, "app/Net.py": _NET, "app/other.py": "y = 1\n"}).commit()
+    repo.write({"app/api.py": "from app import Net\n\nprint(Net.make())\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert "`Net.make`" in f.message
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "if hasattr(users, 'extra'):\n    print(users.extra)",
+        "try:\n    print(users.extra)\nexcept AttributeError:\n    pass",
+        "with contextlib.suppress(AttributeError):\n    print(users.extra)",
+        "with pytest.raises(AttributeError):\n    print(users.extra)",
+    ],
+)
+def test_wc103_silent_when_the_attribute_may_be_missing_on_purpose(repo, use):
+    repo.write({"app/api.py": f"import contextlib\n\nimport pytest\n\nfrom app import users\n\n{use}\n"})
+    assert not findings_for(repo.check(), "WC103")
+    repo.write({"app/api.py": f"import contextlib\n\nimport pytest\n\nfrom app import users\n\n{use}\nusers.nope()\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert "`users.nope`" in f.message
+
+
+def test_wc103_silent_for_a_file_next_to_the_script(repo):
+    repo.write({"helper.py": "def other():\n    pass\n", "my-tools/helper.py": "def nice():\n    pass\n"}).commit()
+    repo.write({"my-tools/run.py": "import helper\n\nhelper.nice()\nhelper.nope()\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert "`helper.nope`" in f.message
 
 
 # WC104 ------------------------------------------------------------------------------
@@ -402,7 +723,282 @@ def test_wc104_silent_for_other_scopes_when_names_can_be_injected(repo, header):
     assert not findings_for(repo.check(), "WC104")
 
 
+@pytest.mark.parametrize("handler", ["NameError", "(NameError, AttributeError)", "builtins.NameError"])
+def test_wc104_silent_for_a_name_guarded_by_name_error(repo, handler):
+    source = f"import builtins\n\n\ndef probe():\n    try:\n        return get_ipython()\n    except {handler}:\n        return misspeled\n"
+    repo.write({"app/api.py": source})
+    for _ in range(2):  # the second run reads the parse cache
+        (f,) = findings_for(repo.check(), "WC104")
+        assert "`misspeled`" in f.message
+
+
+@pytest.mark.parametrize("handler", ["Exception", "mymodule.NameError"])
+def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
+    source = f"import mymodule\n\ntry:\n    x = misspeled\nexcept {handler}:\n    x = None\n"
+    repo.write({"app/api.py": source})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`misspeled`" in f.message
+
+
+def test_wc104_read_before_the_line_that_sets_the_local(repo):
+    repo.write({"app/api.py": "def total():\n    print(price)\n    price = 3\n    return price\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here, before the line that gives it a value" in f.message
+    assert "line 3" in f.hint
+
+
+def test_wc104_walrus_in_a_condition_binds_before_the_line_above_it(repo):
+    repo.write(
+        {
+            "app/x.py": "import re\n\n\ndef f(s):\n    return (\n        m.group(1)\n"
+            "        if (m := re.match('a', s))\n        else None\n    )\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
+def test_wc104_read_before_a_conditional_assignment(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def total(flag):
+                    print(price)
+                    if flag:
+                        price = 3
+                    return price
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here" in f.message
+    assert "line 4" in f.hint
+
+
+def test_wc104_one_finding_for_a_name_read_twice_before_its_local(repo):
+    repo.write(
+        {"app/api.py": "def total():\n    first = price\n    second = price\n    price = 3\n    return first, second\n"}
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here" in f.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def total():\n    price = 3\n    return price\n",
+        "def total(items):\n    for item in items:\n        print(price)\n        price = item\n",
+        "def total():\n    try:\n        print(price)\n        price = 3\n    except OSError:\n        pass\n",
+        "def total():\n    def show():\n        return price\n    price = 3\n    return show\n",
+        "def total(price):\n    print(price)\n    price = 3\n    return price\n",
+        "PRICE = 0\n\n\ndef total():\n    print(PRICE)\n    global PRICE\n    PRICE = 3\n",
+        "print(price)\nprice = 3\n",
+        "def total():\n    try:\n        return price\n    except NameError:\n        price = 3\n    return price\n",
+        "def outer():\n    price = 1\n\n    def inner():\n        return price\n    return inner\n",
+        "def total(items):\n    return [price for price in items]\n",
+    ],
+    ids=[
+        "assigned first",
+        "assigned in a loop",
+        "read inside a try",
+        "read in a nested function",
+        "parameter",
+        "global name",
+        "module level",
+        "guarded by except NameError",
+        "local of the enclosing function",
+        "comprehension variable",
+    ],
+)
+def test_wc104_silent_when_a_local_binding_may_already_hold_the_name(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC104")
+
+
+# A name that a function binds itself is not the module of that name.
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def f(config):\n    config.load(1)\n    return config.debug\n",
+        "def f(rows):\n    key, config = rows[0]\n    config.load(1)\n    return config.debug\n",
+        "def f(rows):\n    for config in rows:\n        config.load(config.debug)\n",
+        "def f(rows):\n    return [config.load(config.debug) for config in rows]\n",
+        "def f(path):\n    with open(path) as config:\n        config.load(config.debug)\n",
+        "def f(config):\n    def inner():\n        config.load(1)\n        return config.debug\n\n    return inner\n",
+        "def f():\n    try:\n        return 1\n    except ValueError as config:\n        return config.debug\n",
+        "def f(load):\n    return load(1)\n",
+        "config = config.load()\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "for config in ():\n    print(config.debug)\n",
+    ],
+)
+def test_a_local_name_hides_the_import(repo, body):
+    repo.write({"app/__init__.py": "", "app/config.py": "def load():\n    return 1\n"}).commit()
+    repo.write({"app/use.py": "from app import config\nfrom app.config import load\n\n\n" + body})
+    for _ in range(2):  # the second run reads the parse cache
+        assert not {"WC103", "WC201"} & set(repo.rules())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from app import config\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "from app import config\n\n\ndef g(config):\n    return config\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "def f():\n    from app import config\n\n    config.load(1)\n    return config.debug\n",
+        "def f():\n    try:\n        return 1\n    except ValueError as exc:\n        from app import config\n\n        config.load(1)\n        return config.debug, exc\n",
+        "from app import config\n\n\nclass A:\n    config = 1\n\n    def f(self):\n        config.load(1)\n        return config.debug\n",
+    ],
+    ids=["plain", "hidden elsewhere", "local import", "import in a handler", "class attribute"],
+)
+def test_the_import_is_still_checked_where_nothing_hides_it(repo, body):
+    repo.write({"app/__init__.py": "", "app/config.py": "def load():\n    return 1\n"}).commit()
+    repo.write({"app/use.py": body})
+    assert {"WC103", "WC201"} <= set(repo.rules())
+
+
+# New tests for WC105 attribute error suppression
+def test_wc105_silent_for_builtins_attribute_error(repo):
+    """Qualified `except builtins.AttributeError` should suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import builtins
+
+                from app.e import M
+
+                def g(m: M):
+                    try:
+                        m.nope()
+                    except builtins.AttributeError:
+                        pass
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_custom_module_attribute_error_does_not_suppress(repo):
+    """A custom exception named AttributeError from another module must NOT suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import mymodule
+
+                from app.e import M
+
+                def g(m: M):
+                    try:
+                        m.nope()
+                    except mymodule.AttributeError:
+                        pass
+            """,
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`m.nope`" in f.message
+
+
+def test_wc105_contextlib_suppress_builtins_attribute_error(repo):
+    """contextlib.suppress(builtins.AttributeError) should suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import contextlib
+                import builtins
+
+                from app.e import M
+
+                def g(m: M):
+                    with contextlib.suppress(builtins.AttributeError):
+                        m.nope()
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 # WC105 ------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("call", "missing", "suggestion"),
+    [
+        ('monkeypatch.setattr(store, "svae", fake)', "svae", "save"),
+        ('patch.object(Client, "gett")', "gett", "get"),
+        ('monkeypatch.setattr(store.Client, "pign", fake, raising=True)', "pign", "ping"),
+        ('mock.patch.object(store, "svae", create=False)', "svae", "save"),
+    ],
+)
+def test_wc105_missing_patch_attribute(repo, call, missing, suggestion):
+    repo.write(PATCHED).commit("modules")
+    repo.write(
+        {
+            "tests/test_store.py": f"""
+        from unittest import mock
+        from unittest.mock import patch
+        from app import store
+        from app.store import Client
+
+        def test_store(monkeypatch, fake):
+            {call}
+    """
+        }
+    )
+    result = repo.check()
+    (f,) = findings_for(result, "WC105")
+    assert missing in f.message
+    assert suggestion in f.hint
+    assert not findings_for(result, "WC101")
+
+
+def test_wc105_patch_alias_only_on_new_lines_and_from_cache(repo):
+    old = 'from unittest.mock import patch as p\nimport app.store as db\np.object(db, "old")\n'
+    repo.write(PATCHED).write({"tests/test_store.py": old}).commit("existing patch")
+    repo.write({"tests/test_store.py": old + 'p.object(db,\n    "svae")\n'})
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC105")
+        assert f.line == 5 and "save" in f.hint
+
+
+def test_wc105_silent_for_valid_or_uncertain_patch_attributes(repo):
+    repo.write(PATCHED).commit("modules")
+    repo.write(
+        {
+            "tests/test_store.py": """
+        from unittest.mock import patch
+        import os
+        import pytest
+        from app import store, lazy, Net
+        from app.store import Client
+
+        def test_store(monkeypatch, fake, flag, options, name):
+            monkeypatch.setattr(store, "save", fake)
+            patch.object(Client, "ping")
+            monkeypatch.setattr(store, "svae", fake, raising=False)
+            monkeypatch.setattr(Client, "gett", fake, False)
+            patch.object(Client, "gett", create=True)
+            patch.object(store, "svae", fake, None, True)
+            patch.object(store, "svae", create=flag)
+            monkeypatch.setattr(store, "svae", fake, raising=flag)
+            patch.object(Client, "gett", **options)
+            monkeypatch.setattr(store, name, fake)
+            patch.object(Client, f"get{name}")
+            patch.object(store.client, "gett")
+            patch.object(os, "svae")
+            patch.object(lazy, "svae")
+            patch.object(store, "open")
+            patch.object(Net, "make")  # package exports the class, not the module
+            with pytest.raises(AttributeError):
+                patch.object(Client, "gett")
+
+        def test_shadowed(store, patch, monkeypatch, fake):
+            monkeypatch.setattr(store, "svae", fake)
+            patch.object(Client, "gett")
+    """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(
         {
@@ -628,3 +1224,194 @@ def test_python_files_that_are_test_data_are_not_judged(tmp_path):
     # A folder that is imported as a package holds code, and so does `data` outside the tests.
     repo.write({"tests/data/__init__.py": "", "tests/data/b.py": case, "app/data/c.py": case})
     assert {f.path for f in findings_for(repo.check(), "WC104")} == {"tests/data/b.py", "app/data/c.py"}
+
+
+CART = """
+import contextlib
+from functools import cached_property
+
+
+class Cart:
+    @property
+    def vat(self):
+        return 2
+"""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def reset(cart: Cart):\n    cart.vat = 0\n",
+        "def raise_it(cart: Cart):\n    cart.vat += 1\n",
+        "def build():\n    cart = Cart()\n    cart.vat = 0\n",
+        "def spread(cart: Cart):\n    cart.vat, other = 0, 1\n",
+        "class Basket(Cart):\n    def clear(self):\n        self.vat = 0\n",
+    ],
+)
+def test_wc105_assigning_a_property_without_a_setter(repo, code):
+    repo.write({"app/cart.py": f"{CART}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "cannot be assigned: `Cart.vat` (app/cart.py:7) is a property with no setter" in f.message
+    assert "@vat.setter" in f.hint
+
+
+@pytest.mark.parametrize("accessor", ["getter", "deleter"])
+def test_wc105_a_getter_or_deleter_does_not_make_a_property_writable(repo, accessor):
+    code = f"{CART}\n    @vat.{accessor}\n    def vat(self):\n        return 3\n\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"
+    repo.write({"app/cart.py": code})
+    assert len(findings_for(repo.check(), "WC105")) == 1
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # something makes the write work
+        "    @vat.setter\n    def vat(self, value):\n        pass\n",
+        "    if True:\n        @vat.setter\n        def vat(self, value):\n            pass\n",
+        "    vat = vat.setter(print)\n",
+        "    def __setattr__(self, name, value):\n        pass\n",
+        "\n\nclass Open(Cart):\n    @Cart.vat.setter\n    def vat(self, value):\n        pass\n",
+        "\n\nclass Open(Cart):\n    vat = 3\n",
+        "\n\nclass Open(Cart):\n    def __setattr__(self, name, value):\n        pass\n",
+    ],
+)
+def test_wc105_a_property_that_may_be_writable_is_silent(repo, code):
+    repo.write({"app/cart.py": f"{CART}{code}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # the write fails on purpose, or assigns nothing
+        "def test_read_only(cart: Cart):\n    with pytest.raises(AttributeError):\n        cart.vat = 0\n",
+        "def reset(cart: Cart):\n    with contextlib.suppress(AttributeError):\n        cart.vat = 0\n",
+        "def reset(cart: Cart):\n    try:\n        cart.vat = 0\n    except AttributeError:\n        pass\n",
+        "def declare(cart: Cart):\n    cart.vat: int\n",
+        "def patch():\n    Cart.vat = 0\n",
+    ],
+)
+def test_wc105_an_intended_or_empty_write_is_silent(repo, code):
+    repo.write({"app/cart.py": f"import pytest\n{CART}\n\n{code}"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "class_code",
+    [
+        "from functools import cached_property\n\n\nclass Cart:\n    @cached_property\n    def vat(self):\n        return 2\n",
+        "from ext import Model\n\n\nclass Cart(Model):\n    @property\n    def vat(self):\n        return 2\n",
+        "from typing import Protocol\n\n\nclass Cart(Protocol):\n    @property\n    def vat(self) -> int: ...\n",
+        "from abc import abstractmethod\n\n\nclass Cart:\n    @property\n    @abstractmethod\n    def vat(self): ...\n",
+    ],
+)
+def test_wc105_property_writes_that_cannot_be_judged_are_silent(repo, class_code):
+    repo.write({"app/cart.py": f"{class_code}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_an_old_property_write_is_not_reported(repo):
+    repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n"}).commit()
+    repo.write({"app/cart.py": f"{CART}\n\ndef reset(cart: Cart):\n    cart.vat = 0\n\n\nX = 1\n"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+SUPER_CART = """class Shelf:
+    def close(self):
+        return 0
+
+
+class Cart(Shelf):
+    def total(self, vat):
+        return 1
+"""
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        "class Child(Cart):\n    def pay(self):\n        return super().totl(2)\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl\n",
+        "class Child(Cart):\n    def totl(self):\n        return super().totl(2)\n",  # only the override has the name
+        "class Child(Cart):\n    @classmethod\n    def make(cls):\n        return super().totl(2)\n",
+        "class Child(Cart, ABC):\n    def pay(self):\n        return super().totl(2)\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl(2)\n\n\nclass Kid(Child):\n    totl = 1\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl(2)\n\n\nclass Other(Cart, dict):\n    pass\n",
+    ],
+)
+def test_wc105_a_wrong_name_after_super(repo, child):
+    head = "from abc import ABC\n\nfrom app.cart import Cart\n\n\n"
+    repo.write({"app/cart.py": SUPER_CART, "app/child.py": head + child})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`super().totl`: `Cart` (app/cart.py:6) has no member `totl`" in f.message
+    assert "total(vat)" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Child(Cart):\n    def pay(self):\n        return super().total(2), super().close()\n",
+        # the final class decides what comes after `Child`
+        "class Child(Cart, Extra):\n    def pay(self):\n        return super().totl()\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl()\n\n\nclass Final(Child, Extra):\n    pass\n",
+        "class Child(Cart):\n    def pay(self):\n        return super().totl()\n\n\nclass Mid(Child):\n    pass\n\n\n"
+        "class Final(Mid, Extra):\n    pass\n",
+        "class CartMixin(Cart):\n    def pay(self):\n        return super().totl()\n",
+        # a base that cannot be read, or none at all
+        "class Child(ext.Model):\n    def pay(self):\n        return super().totl()\n",
+        "class Mid(ext.Model):\n    pass\n\n\nclass Child(Mid):\n    def pay(self):\n        return super().totl()\n",
+        "class Dyn:\n    def __getattr__(self, name):\n        return name\n\n\n"
+        "class Child(Dyn):\n    def pay(self):\n        return super().totl()\n",
+        "class Child:\n    def pay(self):\n        return super().totl()\n",
+        "class Bag(dict):\n    pass\n\n\nclass Child(Bag):\n    def pay(self):\n        return super().items()\n",
+        "@ext.rebuild\nclass Child(Cart):\n    def pay(self):\n        return super().totl()\n",
+        # the code expects that the name may be missing
+        "class Child(Cart):\n    def pay(self):\n        if hasattr(super(), 'totl'):\n            return super().totl()\n",
+        "class Child(Cart):\n    def pay(self):\n        return getattr(super(), 'totl', None) and super().totl()\n",
+        "class Child(Cart):\n    def pay(self):\n        try:\n            return super().totl()\n"
+        "        except AttributeError:\n            return 0\n",
+        # `super()` belongs to the inner class, or is not the builtin
+        "class Child(Cart):\n    def pay(self):\n        class Inner(Extra):\n            def go(self):\n"
+        "                return super().totl()\n\n        return Inner\n",
+        "from ext import super\n\n\nclass Child(Cart):\n    def pay(self):\n        return super().totl()\n",
+    ],
+)
+def test_wc105_after_super_is_silent_when_the_name_exists_or_cannot_be_known(repo, code):
+    extra = "class Extra:\n    def totl(self):\n        return 1\n"
+    repo.write({"app/cart.py": f"import ext\n\n\n{SUPER_CART}\n\n{extra}\n\n{code}"})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc104_databricks_notebook_globals_are_silent(repo):
+    repo.write(
+        {
+            "app/nb.py": (
+                "# Databricks notebook source\n"
+                'df = spark.table("orders")\n'
+                "display(df)\n"
+                'displayHTML("<b>ok</b>")\n'
+                "sc.version\n"
+                "dbutils.fs.ls('/')\n"
+                'sqlContext.sql("SELECT 1")\n'
+                'table("orders")\n'
+                "nope()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert f.symbol == "nope"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'df = spark.table("orders")\ndisplay(df)\n',
+        '# Databricks notebook\ndf = spark.table("orders")\ndisplay(df)\n',
+        'x = 1\n# Databricks notebook source\ndf = spark.table("orders")\n',
+    ],
+    ids=["no-header", "partial-header", "header-on-line-2"],
+)
+def test_wc104_databricks_near_misses_still_report(repo, code):
+    repo.write({"app/nb.py": code})
+    symbols = {f.symbol for f in findings_for(repo.check(), "WC104")}
+    assert "spark" in symbols

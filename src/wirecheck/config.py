@@ -32,6 +32,8 @@ DEFAULT_EXCLUDE = [
     "node_modules/*",
     "*.egg-info/*",
     "*/__pycache__/*",
+    ".ipynb_checkpoints/*",
+    "*/.ipynb_checkpoints/*",
     ".wirecheck/*",
     "site-packages/*",
     "*/site-packages/*",
@@ -146,7 +148,8 @@ RULE_DOCS = {
     "Example: `def f(:` left behind by an interrupted edit. Reported as information only when the file "
     "did not parse before the change either.",
     "WC101": "An import names a project module or symbol that does not exist. "
-    "Example: `from app.users import fetch_user` when app/users.py defines `get_user`.",
+    "Example: `from app.users import fetch_user` when app/users.py defines `get_user`. "
+    'The target of `mock.patch("app.users.fetch_user")` is checked the same way.',
     "WC102": "A third-party package is imported that is neither installed nor declared as a dependency "
     "(error), or installed but undeclared (warning). Hallucinated package names are a supply-chain risk. "
     "Example: `import fastjsonx`.",
@@ -155,12 +158,14 @@ RULE_DOCS = {
     "WC104": "A name is used that is never defined, imported or a builtin in that module. "
     "Example: calling `slugify(title)` without importing it.",
     "WC105": "A method or attribute is used on an object whose project class does not have it. "
-    "Example: `self.repo.find_by_email(e)` when UserRepository only has `get_by_email`.",
+    "Example: `self.repo.find_by_email(e)` when UserRepository only has `get_by_email`. "
+    "Also a wrong name after `super()`, and an assignment to a property that has no setter.",
     "WC201": "A project function, method or class is called with arguments it does not accept: an unknown "
     "keyword, too many positional arguments, or a missing required argument. "
     "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
     "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
-    "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`.",
+    "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`. "
+    "Also a function that becomes async while an old call does not await it, and the other way round.",
     "WC203": "The change removes or renames a symbol or module that other code still imports or calls, or a name "
     "that the `__all__` of its module still lists. "
     "Example: renaming `get_user` to `fetch_user` while api.py still imports `get_user`.",
@@ -178,17 +183,20 @@ RULE_DOCS = {
     "WC307": "A new function has the same name and arity as an existing project function elsewhere. "
     "Example: a second `format_money(amount)` in views.py while utils.format_money exists.",
     "WC401": "A new function's body is only `pass`, `...`, a docstring, `raise NotImplementedError` or `raise NotImplemented` and it is not "
-    "abstract. Example: `def refund(order): pass`.",
+    "abstract. Also an existing function whose real body became such a placeholder, or a single `return` of a "
+    "constant (always a warning). Example: `def refund(order): pass`.",
     "WC402": "New comments or docstrings show the work was left unfinished or faked: TODO, 'in a real "
     "implementation', 'for simplicity', 'placeholder', 'mock data', '... existing code ...'.",
     "WC403": "The change weakens tests: deletes a test, adds skip/xfail, removes assertions, or monkeypatches a "
-    "function and asserts directly on it. Example: adding `@pytest.mark.skip` to the failing test.",
+    "function and asserts directly on it. A new test without any assertion is reported as info, one that hides a test with "
+    "the same name as a warning. "
+    "Example: adding `@pytest.mark.skip` to the failing test.",
     "WC404": "Library code checks whether it runs under a test, a classic way to fake a passing test. "
     "Example: `if os.environ.get('PYTEST_CURRENT_TEST'): return 42`.",
     "WC501": "A new name breaks the naming style the project consistently uses for that kind of symbol. "
     "Example: `def getUser()` in a snake_case codebase.",
     "WC502": "New `print()` in library code of a project that logs. Example: `print('saved')` instead of `logger.info`.",
-    "WC503": "New bare `except:` in a project that never uses them.",
+    "WC503": "New bare `except:`, or `except Exception: pass`, in a project that avoids them.",
     "WC504": "A relative import where the project uses absolute imports, or the reverse.",
     "WC505": "A new module has no paired test file where the project pairs every module with `test_<module>.py`.",
     "WC506": "A new public function has no docstring where the project documents nearly all of them (off by default).",

@@ -184,6 +184,15 @@ def mine(index: ProjectIndex, exclude_paths: set[str] | None = None) -> Conventi
     if c:
         conv.items[c.key] = c
 
+    # --- broad except that does nothing ---------------------------------------
+    # Only modules with an `except` show how the project treats errors.
+    swallowing = Counter(
+        "swallowed" if m.swallowed_excepts or m.bare_excepts else "not_swallowed" for m in lib if m.has_except
+    )
+    c = _majority(swallowing, "errors.swallowed")
+    if c:
+        conv.items[c.key] = c
+
     # --- docstrings and type hints on public functions -----------------------
     docs: Counter = Counter()
     hints: Counter = Counter()
@@ -284,6 +293,7 @@ def render_markdown(conv: Conventions, min_support: int, min_confidence: float) 
         "imports.intra_project": "Imports between project modules",
         "output.library": "Output from library code",
         "errors.bare_except": "Exception handling",
+        "errors.swallowed": "Ignored errors",
         "docs.public_functions": "Public function docstrings",
         "types.public_functions": "Public function type hints",
         "tests.per_module": "Tests",
@@ -296,6 +306,8 @@ def render_markdown(conv: Conventions, min_support: int, min_confidence: float) 
         value = {
             "no_bare_except": "never use a bare `except:`",
             "bare_except": "bare `except:` appears in this codebase",
+            "not_swallowed": "never ignore every error with `except Exception: pass`",
+            "swallowed": "`except Exception: pass` or a bare `except:` appears in this codebase",
             "logging": "use the `logging` module, not `print()`",
             "print": "`print()` is used for output",
             "paired": "each module `x.py` has a `test_x.py`",

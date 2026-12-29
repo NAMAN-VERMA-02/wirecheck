@@ -279,7 +279,7 @@ def test_cache_deferred_fields_are_positional_rows(tmp_path):
     first.save_cache()
     raw = json.loads(index_mod._cache_path(tmp_path).read_text(encoding="utf-8"))
     for entry in raw["files"].values():
-        for field_name in ("attr_refs", "name_loads", "name_calls", "member_accesses"):
+        for field_name in ("attr_refs", "name_loads", "name_calls", "member_accesses", "member_stores"):
             assert all(isinstance(row, list) for row in entry[field_name])
     second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
     assert second.stats["parsed"] == 0

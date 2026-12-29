@@ -6,7 +6,7 @@ model, and checks each one against evidence:
 
 * the diff (added and removed lines per file), from git or from a PR's patches;
 * the agent's transcript, when there is one: which files its tools edited, and whether a
-  test command ran after the last edit and passed.
+  test command, ruff or mypy ran after the last edit and passed.
 
 It is language-neutral: it looks at diff lines and paths, not at Python syntax.
 
@@ -56,9 +56,18 @@ class TestRun:
 
 
 @dataclass
+class CheckRun:
+    tool: str  # ruff | mypy | lint (another linter) | types (another type checker) | maybe (a command that may run any)
+    ok: bool | None  # None when there is no conclusive result
+    after_last_edit: bool
+    partial: bool = False  # only named files or selected rules
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
+    check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
     known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
@@ -152,7 +161,8 @@ _ONE_TEST_FILE = re.compile(r"::|(?:^|[/\\])(?:test_[^/\\]*|[^/\\]*_test)\.(?:py
 _PROSE = (".md", ".rst", ".txt", ".adoc")
 _TEST_FAILED = re.compile(
     r"\b[1-9]\d* (?:failed|errors?|failures?)\b|^FAILED\b|^ERROR\b|test result: FAILED|"
-    r"^[ \t]*[1-9]\d* failing\s*$|"  # Mocha: a line of its own, unlike a test title that ends in "2 failing"
+    r"^[ \t]*[1-9]\d* (?:fail|failing)\s*$|"  # Bun and Mocha: a line of its own, unlike a test title ending in "2 failing"
+    r"\b[1-9]\d* tests? failed out of [1-9]\d*\b|"  # CTest summary
     r"^FAIL\b|^--- FAIL|^Failed!|^[#ℹ] fail [1-9]|\bAssertionError\b|\bnpm ERR!|exit code [1-9]|(?:Failures|Errors):\s*[1-9]",
     re.MULTILINE,
 )
@@ -167,23 +177,48 @@ _JS_TOTALS = re.compile(r"^\s*Tests:?\s+(.*\b[1-9]\d* (?:passed|failed)\b.*)$", 
 _TEST_PASSED = re.compile(
     r"\b[1-9]\d* (?:passed|passing|successes)\b|^OK(?:\s|$)|^ok\s+(?!\| 0 passed)|^PASS\b|"
     r"test result: ok(?!\. 0 passed)|"
-    r"^Tests run: [1-9]\d*, Failures: 0, Errors: 0|^BUILD SUCCESS(?:FUL)?\b|^Passed!|^[#ℹ] pass [1-9]",
+    r"^Tests run: [1-9]\d*, Failures: 0, Errors: 0|^BUILD SUCCESS(?:FUL)?\b|^Passed!|^[#ℹ] pass [1-9]|"
+    r"^[ \t]*[1-9]\d* pass\s*$|"  # Bun summary line
+    r"\b[1-9]\d* examples?, 0 failures\b|"  # RSpec summary
+    r"\b100% tests passed, 0 tests failed out of [1-9]\d*\b|"  # CTest summary
+    r"\bExecuted [1-9]\d* tests?, with (?:\d+ tests? skipped and )?0 failures\b",  # Swift XCTest summary
     re.MULTILINE,
 )
 _DRY_RUN = {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--listTests", "--dry-run", "--no-run"}
 _EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "str_replace_editor"}
 
 
-def _test_command(command: str) -> tuple[str, bool, bool] | None:
-    """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
-    if not _TEST_WORD.search(command):
-        return None
+def _shell_words(command: str) -> list[str]:
+    """Words and separators of a shell command. ValueError for quoting we cannot follow."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.escape = ""  # preserve backslashes in Windows executable paths
+    return list(lexer)
+
+
+def _without_wrappers(args: list[str]) -> list[str]:
+    """The command that `env X=1`, `timeout 60`, `uv run` or `uvx` starts."""
+    while args and (args[0] in {"env", "npx", "time", "exec", "sudo"} or re.match(r"^\w+=", args[0])):
+        args = args[1:]
+    if args and args[0] == "timeout":
+        args = args[next((i + 1 for i, a in enumerate(args) if a[:1].isdigit()), 1) :]
+    if (len(args) > 1 and args[0] in _RUN_PREFIXES and args[1] == "run") or args[:2] in (
+        ["pnpm", "exec"],
+        ["bundle", "exec"],
+    ):
+        args = args[2:]
+    if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
+        args = args[1:]
+    return args
+
+
+def _test_command(command: str) -> tuple[str, bool, bool] | None:
+    """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
+    if not _TEST_WORD.search(command):
+        return None
     try:
-        words = list(lexer)
+        words = _shell_words(command)
     except ValueError:  # a heredoc or quoting we cannot follow
         return ("a shell command", False, False) if _MAYBE_TESTS.search(command) else None
     maybe = None
@@ -192,17 +227,7 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
         if word.strip(";&|\n"):
             args.append(word)
             continue
-        while args and (args[0] in {"env", "npx", "time", "exec", "sudo"} or re.match(r"^\w+=", args[0])):
-            args.pop(0)
-        if args and args[0] == "timeout":
-            args = args[next((i + 1 for i, a in enumerate(args) if a[:1].isdigit()), 1) :]
-        if (len(args) > 1 and args[0] in _RUN_PREFIXES and args[1] == "run") or args[:2] in (
-            ["pnpm", "exec"],
-            ["bundle", "exec"],
-        ):
-            args = args[2:]
-        if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
-            args = args[1:]
+        args = _without_wrappers(args)
         if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] == "-c":
             inner = _test_command(args[2])  # the quoted command is one word: split it again
             if inner and inner[1]:
@@ -242,6 +267,128 @@ def _test_outcome(text: str, is_error: bool, known: bool) -> bool | None:
     return True if _TEST_PASSED.search(text) else None
 
 
+# Linters and type checkers. Only the output of ruff and mypy is read.
+_OTHER_CHECKERS = {
+    **dict.fromkeys(("flake8", "pylint", "eslint", "biome", "oxlint", "black", "isort", "prettier"), "lint"),
+    **dict.fromkeys(("pyright", "basedpyright", "pyre", "pytype", "ty", "tsc", "vue-tsc"), "types"),
+}
+# A wrapper such as `make lint`, `pre-commit run` or `./ci.sh` may run them.
+_MAYBE_CHECKS = re.compile(
+    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|\bci\b|quality|style|format|\bfmt\b|pre-commit|"
+    r"^(?:make|just|task|tox|nox|invoke|poe|prek|hatch)\b|^\S+\.(?:sh|ps1|bat|cmd)\b",
+    re.I,
+)
+# No command without one of these words can start any of them. Splitting a long command is slow.
+_CHECK_WORD = re.compile(
+    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|quality|style|format|flake8|biome|black|isort|prettier|pyright|pyre|tsc|"
+    r"\.(?:sh|ps1|bat|cmd)\b|\b(?:ci|fmt|pre-commit|make|just|task|tox|nox|invoke|poe|prek|hatch|ty)\b",
+    re.I,
+)
+# Git hooks run linters too. Only then does the output of a commit look like this.
+_HOOK_OUTPUT = re.compile(r"\.{4,}\s*\(?.*(?:Passed|Failed|Skipped)|ruff|mypy|lint", re.I)
+# These choose other rules than the project does, so an error may be one that nobody asked about.
+_OTHER_RULES = {
+    *("--select", "--extend-select", "--ignore", "--extend-ignore", "--config", "--config-file", "--isolated"),
+    *("--preview", "--strict", "--python-version", "--platform"),
+}
+_NAMED_FILE = re.compile(r"\.(?:pyi?|ipynb)$", re.I)
+_RUFF_FIXED = re.compile(r"^Found [1-9]\d* errors? \(\d+ fixed, 0 remaining\)", re.M)
+_RUFF_PASSED = re.compile(r"^All checks passed!", re.M)
+_RUFF_FAILED = re.compile(
+    r"^Found [1-9]\d* errors?(?:\.| \(\d+ fixed, [1-9]\d* remaining\))|"
+    r"^\S.*?:\d+:\d+: (?:[A-Z]+\d{3,4}|invalid-syntax)\b|"  # cut-off output, `--output-format concise`
+    r"^(?:[A-Z]+\d{3,4}|invalid-syntax)\b.*\n\s*--> ",
+    re.M,
+)
+_MYPY_PASSED = re.compile(r"^Success: no issues found in [1-9]\d* source files?", re.M)
+_MYPY_FAILED = re.compile(r"^Found [1-9]\d* errors? in \d+ files?|^\S.*?:\d+(?::\d+)?: error: .*\[[a-z-]+\]\s*$", re.M)
+_NO_PYTHON_FILES = re.compile(r"No Python files found", re.I)
+# Only Python code and settings change what ruff and mypy say.
+_CHECKED_FILES = (".py", ".pyi", ".pyw", ".ipynb", ".toml", ".cfg", ".ini")
+
+
+def _check_commands(command: str) -> dict[str, tuple[bool, bool]]:
+    """{tool: (partial, other rules)} for the linters and type checkers a shell command runs, in order.
+
+    Besides the tools of `CheckRun` there is `format`, for a `ruff format` that rewrites files, and
+    `git`, for a commit or push that may start hooks.
+    """
+    found: dict[str, tuple[bool, bool]] = {}
+    word_found = _CHECK_WORD.search(command)
+    if not word_found and not re.search(r"\bgit\b", command):
+        return found
+    try:
+        words = _shell_words(command)
+    except ValueError:  # a heredoc or quoting we cannot follow
+        return {"maybe" if word_found else "git": (False, False)}
+
+    def add(tool: str, partial: bool = False, other_rules: bool = False) -> None:
+        old = found.pop(tool, (False, False))  # the last run decides the order
+        found[tool] = (old[0] or partial, old[1] or other_rules)
+
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word.strip("()") or word)
+            continue
+        args = _without_wrappers(args)
+        if args[:3] == ["uv", "tool", "run"] or args[:2] == ["pipx", "run"]:
+            args = args[args.index("run") + 1 :]
+        if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] in {"-c", "-lc"}:
+            for tool, flags in _check_commands(args[2]).items():
+                add(tool, *flags)
+            args = []
+        if len(args) > 2 and re.fullmatch(r"(?:.*[/\\])?(?:py|python[\d.]*)(?:\.exe)?", args[0]) and args[1] == "-m":
+            args = args[2:]
+        if not args or _DRY_RUN.intersection(args):
+            args = []
+            continue
+        program = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe").split("@")[0]
+        rest, line = args[1:], " ".join([program, *args[1:]])
+        options = {a.split("=")[0] for a in rest}
+        other_rules = bool(_OTHER_RULES & options)
+        partial = other_rules or any(_NAMED_FILE.search(a) for a in rest)
+        if program == "ruff":
+            if "check" in rest:
+                add("ruff", partial, other_rules)
+            elif "format" in rest and not {"--check", "--diff"} & options:
+                add("format")
+        elif program == "mypy":
+            add("mypy", partial or bool({"-c", "-m", "-p"} & options), other_rules)
+        elif program in _OTHER_CHECKERS:
+            add(_OTHER_CHECKERS[program])
+        elif program == "git":
+            if {"commit", "push"} & set(rest):
+                add("git")
+        else:
+            installs = program in _PACKAGE_MANAGERS and _INSTALLS.intersection(rest[:2])
+            # A plain test run is no linter, whatever its test files are called.
+            tests = re.match(r"(?:pytest|py\.test|unittest)\b", program) and not re.search(r"ruff|mypy", line)
+            never = _NEVER_TESTS.fullmatch(program) and not re.search(r"-exec|\$\(|`", line)  # find -exec ruff check
+            if not never and not installs and not tests and _MAYBE_CHECKS.search(line):
+                add("maybe")
+        args = []
+    return found
+
+
+def _check_outcome(tool: str, text: str) -> bool | None:
+    """Whether ruff or mypy was clean; None when the output does not settle it.
+
+    The exit code is no help: it belongs to the whole command, and `| tail` hides it.
+    """
+    if re.search(
+        rf"No module named ['\"]?{tool}\b|\b{tool}: (?:command )?not found|\b{tool}['\"]? is not recognized", text
+    ):
+        return False
+    if tool == "ruff":
+        passed, failed = _RUFF_PASSED.search(text) or _RUFF_FIXED.search(text), _RUFF_FAILED.search(text)
+        if _NO_PYTHON_FILES.search(text):
+            return None
+    else:
+        passed, failed = _MYPY_PASSED.search(text), _MYPY_FAILED.search(text)
+    return None if bool(passed) == bool(failed) else bool(passed)
+
+
 def _content_text(content) -> str:
     if isinstance(content, str):
         return content
@@ -251,13 +398,20 @@ def _content_text(content) -> str:
 
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
-    """Read the last task in one pass. Incomplete logs cannot prove that no tests ran."""
+    """The report, the edits and the test runs of the last task."""
+    return read_task(path)[:3]
+
+
+def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None]:
+    """Read the last task in one pass. Incomplete logs cannot prove that no tests or linters ran."""
     from .trust import _written
 
     report = ""
     changes: list[tuple[int, str, dict]] = []
     calls: dict[str, tuple[int, str, bool, bool]] = {}
     results: dict[str, bool | None] = {}
+    checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]] = {}
+    check_output: dict[str, str] = {}
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
@@ -293,6 +447,8 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                 changes.clear()
                 calls.clear()
                 results.clear()
+                checks.clear()
+                check_output.clear()
                 failed_edits.clear()
                 continue
             if role == "assistant":
@@ -321,8 +477,13 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                             shell_edit = i
                         if cmd := _test_command(command):
                             calls[tid] = (i, *cmd)
+                        if tools := _check_commands(command):
+                            checks[tid] = (i, tools)
                     elif _DELEGATES.search(name):
                         calls[tid] = (i, name, False, False)
+                        checks[tid] = (i, {"maybe": (False, False)})
+                    elif re.search(r"diagnostic|lint|type_?check", name, re.I):  # an editor's own type checker
+                        checks[tid] = (i, {"maybe": (False, False)})
                 elif c.get("type") == "tool_result":
                     tid = str(c.get("tool_use_id") or "")
                     if c.get("is_error"):
@@ -330,14 +491,18 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
+                    if tid in checks:
+                        check_output[tid] = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
     edits: dict[str, FileDiff] = {}
-    last_edit = -1
+    last_edit = last_checked_edit = -1
     for pos, tid, inp in changes:
         if tid in failed_edits:
             continue
         p = str(inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or "")
         if not p.lower().endswith(_PROSE):
             last_edit = pos
+        if not p or p.lower().endswith(_CHECKED_FILES):
+            last_checked_edit = pos
         if not p:
             continue
         fd = edits.setdefault(p, FileDiff(path=p))
@@ -358,19 +523,46 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
         if ok and pos < shell_edit:
             ok = None
         runs.append(TestRun(cmd, ok, pos > last_edit, partial))
-    if incomplete or (not has_prompt and not calls):
-        return report, list(edits.values()), None
-    return report, list(edits.values()), runs
+    check_runs = _check_runs(checks, check_output, last_checked_edit, shell_edit)
+    return (
+        report,
+        list(edits.values()),
+        None if incomplete or (not has_prompt and not calls) else runs,
+        None if incomplete or (not has_prompt and not check_runs) else check_runs,
+    )
+
+
+def _check_runs(
+    checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]], output: dict[str, str], last_edit: int, shell_edit: int
+) -> list[CheckRun]:
+    runs: list[CheckRun] = []
+    for tid, (pos, tools) in checks.items():
+        text = output.get(tid, "")
+        for tool, (partial, other_rules) in tools.items():
+            if tool == "format":  # it may have fixed what ruff reported before
+                for run in runs:
+                    if run.tool == "ruff" and run.ok is False:
+                        run.ok = None
+                continue
+            if tool == "git":
+                if not _HOOK_OUTPUT.search(text):
+                    continue
+                tool = "maybe"
+            ok = _check_outcome(tool, text) if tool in ("ruff", "mypy") else None
+            if pos < shell_edit or (ok is False and other_rules):
+                ok = None
+            runs.append(CheckRun(tool, ok, pos > last_edit, partial))
+    return runs
 
 
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat | no_deps | dependency
+    kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
-    target: str = ""  # file path, symbol name, or doc kind
+    target: str = ""  # file path, symbol name, doc kind, or ruff | mypy | lint | types
     target2: str = ""  # rename: new name
     count: int | None = None
 
@@ -425,7 +617,7 @@ _EXTS = (
     r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in|"
     r"vue|svelte|ipynb|proto|tf|xml|gradle|csv|graphql|ps1|svg|(?<=env\.)example"  # `shop.example` is a host
 )
-_PATH = re.compile(rf"`?((?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
+_PATH = re.compile(rf"`?((?:(?<![\w./@*-])/)?(?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
 _PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
@@ -435,8 +627,11 @@ _STOP_WORDS = re.compile(
     re.IGNORECASE,
 )
 _TESTS_PASS = re.compile(
-    r"\b(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+(now\s+)?(pass(es|ed|ing)?|are\s+passing|succeed\w*|"
-    r"(are\s+)?green)\b|\btest suite pass\w*|\bpytest pass\w*|\ball checks pass\w*",
+    r"\b(all\s+)?((?:(?P<passed>\d+)\s+of\s+)?(?P<total>\d+)\s+)?(unit\s+|existing\s+)?tests?\s+"
+    r"(now\s+)?(pass(es|ed|ing)?|are\s+(all\s+)?passing|succeed\w*|(are\s+(now\s+)?)?green)\b"
+    r"|\btest suite (pass\w*|is green\b)|\bpytest pass\w*|\ball checks pass\w*"
+    r"|\btests:\s*\d+\s+passed,\s*0\s+failed\b"
+    r"|\btests\s+and\s+they\s+all\s+pass\b",
     re.IGNORECASE,
 )
 _COMPAT = re.compile(
@@ -464,6 +659,7 @@ _DEP_VERB = (
     r"bump(?:s|ed|ing)?|downgrad(?:e|es|ed|ing)|pinn?(?:s|ed|ing)?)"
 )
 _DEP_VER = r"v?(\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?)"
+_DEP_VER_TOKEN = re.compile(r"(?<![\w.])v?\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.]+)?(?![\w.])")
 _DEP_CLAIM = re.compile(
     rf"\b({_DEP_VERB})\s+"
     r"`?(@?[A-Za-z0-9][A-Za-z0-9_./-]*)`?\s+"
@@ -473,6 +669,16 @@ _DEP_CLAIM = re.compile(
 )
 _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
 _SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
+# "Bumped the version to 1.2.0": the project's own version, not a package's.
+# "Bumped the version from 1.1.0 to 1.2.0" names the old number first, and its
+# dots end a plain [^.;:] search, so the from-clause is matched as a whole.
+_BUMP_VERSION = re.compile(
+    r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
+    r"[^.;:\n]{0,30}?\bversion\b"
+    r"(?:[^.;:\n]{0,10}?\bfrom\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?)?"
+    r"[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
+    re.IGNORECASE,
+)
 _NON_PACKAGES = {
     "version",
     "project",
@@ -550,6 +756,12 @@ def _code_objects(clause: str) -> list[str]:
     return [m.group(1).strip() for m in _CODE.finditer(head)]
 
 
+def _cli_option(token: str) -> str | None:
+    """Extract a long CLI option, optionally followed by a value."""
+    match = re.fullmatch(r"(--[A-Za-z0-9][\w-]*)(?:[=\s]+.+)?", token.strip())
+    return match.group(1) if match else None
+
+
 def _symbol_name(token: str) -> str | None:
     tok = re.sub(r"\(.*\)$", "", token.strip()).strip()
     if not tok or " " in tok or tok.startswith(("-", ".", "@")) or "/" in tok or _PATH.fullmatch(tok):
@@ -574,6 +786,94 @@ def _is_package_token(raw: str) -> bool:
             return len(rest) == 1 and bool(rest[0])
         return "." in head and all(rest)
     return True
+
+
+_CHECK_NAMES = {
+    "ruff": r"ruff(?:\s+check)?(?:\s+\.)?",
+    "mypy": r"mypy(?:\s+\.)?",
+    "lint": r"lint(?:ing|ers?|s)?(?:\s+checks?)?",
+    "types": r"type[- ]?check(?:s|ing|ers?)?",
+}
+_ANY_CHECK = "(?:" + "|".join(_CHECK_NAMES.values()) + ")"
+# "Lint and type checks pass", "tests, ruff and mypy are green": other names may stand in the list.
+_CHECK_ITEM = (
+    rf"(?:{_ANY_CHECK}|(?:unit\s+)?tests?|pytest|ruff\s+format(?:\s+--check)?|format(?:ting|ter)?(?:\s+checks?)?|"
+    r"pyright|build)"
+)
+_AND = r"(?:\s*(?:,\s*and|,|/|&|\+)\s*|\s+and\s+)(?:the\s+)?"
+_CHECK_LIST = rf"(?<![\w./-]){_CHECK_ITEM}(?:{_AND}{_CHECK_ITEM})*"
+_FOUND = r"(?:errors?|issues?|problems?|violations?|warnings?)"
+_CHECK_END = r"(?=\s*(?:$|[.,;:!?()]|[\u2013\u2014✅✓]|-\s|(?:and|but|while|with|on|for|in|after|now|again|too|as|cleanly|successfully|locally)\b))"
+_CHECKS_PASS = re.compile(
+    rf"({_CHECK_LIST})\s*(?::|(?:\s(?:is|are|was|were|now|all|both|also|still|runs?|comes?|came|back|reports?|reported|"
+    rf"shows?|finds?|found|has|have))*)[\s-]\s*(?:pass(?:es|ed|ing)?|clean(?:ly)?|green|succeed(?:s|ed)?|"
+    rf"(?:no|zero|0)\s+(?:(?:type|lint)\s+)?{_FOUND}){_CHECK_END}",
+    re.I,
+)
+_PASSES_CHECKS = re.compile(rf"\bpass(?:es|ed)?\s+(?:both\s+)?({_CHECK_LIST}){_CHECK_END}", re.I)
+_ERROR_OF = r"(?:type|typing|type[- ]check(?:ing|er)?|mypy|ruff|lint(?:ing|er)?)"
+_NO_CHECK_ERRORS = re.compile(
+    rf"\b(?:no|zero|0)\s+({_ERROR_OF}(?:(?:\s+{_FOUND})?\s*(?:,|/|\bor\b|\band\b)\s*{_ERROR_OF})*)\s+{_FOUND}"
+    r"(?=\s*(?:$|[.,;:!()]|[\u2013\u2014]|(?:and|or|but|remain(?:ing)?|left|found|reported|anywhere)\b))",
+    re.I,
+)
+# "There are no type errors" is about this change; "handles input with no type errors" is not.
+_STATES_NO_ERRORS = re.compile(
+    r"\W*(?:(?:there|are|is|were|was|now|still|currently|also|has|have|i|we|it|the|code|project|codebase|change|"
+    r"reports?|reported|shows?|found|finds?|got|mypy|ruff|pyright)\b\W*)*",
+    re.I,
+)
+# A condition, a wish or a purpose: "if ruff passes", "make sure mypy passes", "so that lint passes".
+_NOT_DONE_YET = re.compile(
+    r"\b(?:if|when|where|once|until|unless|whether|before|previously|ensur\w+|make sure|makes?|making|so|expect\w*|"
+    r"requir\w+|goal|let|lets|please)\b|^\W*run\b",
+    re.I,
+)
+# Claims about some files, about another place or with an exception: the transcript cannot settle them.
+_CHECK_SCOPE = re.compile(
+    r"\b(?:except|apart from|other than|aside from|besides|pre-?existing|baseline|if|when|once|until|unless|before|"
+    r"CI|pipelines?|workflows?|GitHub Actions)\b|"
+    r"\b(?:on|for|in)\s+(?!(?:the\s+)?(?:whole|entire|full|all|everything|repo|repository|project|codebase)\b)",
+    re.I,
+)
+
+
+def _version_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that the project's own version was raised to a number."""
+    out: list[Claim] = []
+    for m in _BUMP_VERSION.finditer(st):
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", st[: m.start()])[-1]
+        if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:never|neither|nor)\b", clause, re.I)):
+            continue
+        out.append(Claim("version", no, st, verb="bump", target=m.group(1)))
+    return out
+
+
+def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that ruff, mypy, "lint" or "type checks" passed. "No type errors" is not a negation."""
+    if re.search(r"`ruff clean`", st, re.I):  # a command that empties its cache
+        return []
+    text = st.replace("`", "").replace("**", "")
+    out: list[Claim] = []
+    for pattern in (_CHECKS_PASS, _PASSES_CHECKS, _NO_CHECK_ERRORS):
+        for m in pattern.finditer(text):
+            before = text[: m.start()]
+            clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", before)[-1]
+            if _NOT_DONE_YET.search(before) or (
+                pattern is _NO_CHECK_ERRORS and not _STATES_NO_ERRORS.fullmatch(clause)
+            ):
+                continue
+            if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:neither|nor)\b", clause, re.I)):
+                continue
+            # The scope ends with the clause: "ruff passes, and the parser handles it in one pass".
+            after = re.split(r"[,;]|\b(?:and|but)\b", text[m.end() :])[0]
+            if _CHECK_SCOPE.search(after):
+                continue
+            named = re.sub(r"\bruff\s+format\b", "", m.group(1), flags=re.I)
+            for target, name in _CHECK_NAMES.items():
+                if re.search(rf"\b{name}\b" if target != "types" else r"\btyp(?:e|ing)\b|\btypecheck", named, re.I):
+                    out.append(Claim("check_pass", no, st, target=target))
+    return out
 
 
 def _dep_verb(word: str) -> str:
@@ -637,11 +937,15 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         # Dependency claims handle negation per match so a negated second claim doesn't drop the first.
         for dep_claim in _dep_claims_in(no, st, negation=negation):
             add(dep_claim)
+        for version_claim in _version_claims_in(no, st, negation=negation):
+            add(version_claim)
+        for check_claim in _check_claims_in(no, st, negation=negation):
+            add(check_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
-        if _TESTS_PASS.search(st):
+        if any(m["passed"] is None or m["passed"] == m["total"] for m in _TESTS_PASS.finditer(st)):
             add(Claim("tests_pass", no, st))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:
@@ -720,6 +1024,9 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(Claim("file", no, st, verb=verb, target=p))
         if verb in ("add", "remove"):
             for tok in _code_objects(rest):
+                if verb == "add" and (option := _cli_option(tok)):
+                    add(Claim("cli_option", no, st, verb=verb, target=option))
+                    continue
                 name = _symbol_name(tok)
                 if name:
                     add(Claim("symbol", no, st, verb=verb, target=name))
@@ -740,6 +1047,8 @@ _TEST_DEF = re.compile(
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
+# Python doctest prompts in source files can provide executable examples.
+_PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
 # Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
 _RUST_TEST = re.compile(r"^\s*#\[(?:tokio::)?test\]")
 _DOC_PATH = re.compile(r"(^|/)(docs?|documentation)/|\.(md|rst|adoc|txt)$|(^|/)mkdocs\.ya?ml$", re.IGNORECASE)
@@ -761,8 +1070,17 @@ class Verdict:
 
 
 def _path_matches(claimed: str, actual: str) -> bool:
+    is_absolute = claimed.startswith("/")
     c = claimed.lower().removeprefix("./").lstrip("/")
     a = actual.lower()
+
+    if is_absolute and a:
+        claimed_parts = c.split("/")
+        actual_parts = a.split("/")
+
+        if claimed_parts[-len(actual_parts) :] == actual_parts:
+            return True
+
     return a == c or a.endswith("/" + c) or (("/" not in c) and a.rsplit("/", 1)[-1] == c)
 
 
@@ -1155,6 +1473,18 @@ def _match_docker_version_arg(lines: list[str], target_pkg: str, target_ver: str
 
 
 def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
+    verdict = _dependency_verdict(claim, ev)
+    if verdict.status == "unbacked":
+        # A version can live in files that are not read as manifests: a compose file, a Gradle catalog, a workflow.
+        for f in ev.files:
+            if f.path.endswith(".py") or _DEP_PATH.search(f.path) or _DOC_PATH.search(f.path):
+                continue
+            if any(_has_target_version(line, claim.target2) for line in f.added):
+                return Verdict(claim, "unknown", f"`{f.path}` adds `{claim.target2}`, but it is not read as a manifest")
+    return verdict
+
+
+def _dependency_verdict(claim: Claim, ev: Evidence) -> Verdict:
     dep_files = [f for f in ev.files if _DEP_PATH.search(f.path)]
     if not dep_files:
         if py_ver_file := _is_py_version_bump(ev.files, claim.target2):
@@ -1226,6 +1556,33 @@ def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
     return Verdict(claim, "unbacked", f"no added line in a dependency file sets `{claim.target}` to `{claim.target2}`")
 
 
+def _verify_check(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
+    """Did the linter or type checker run after the last edit, and what did it say?"""
+    if runs is None:
+        return Verdict(claim, "unknown", "no transcript or incomplete history")
+    tools = {"lint": ("ruff", "lint"), "types": ("mypy", "types")}.get(claim.target, (claim.target,))
+    what = {"lint": "linter", "types": "type checker"}.get(claim.target, f"`{claim.target}`")
+    own = [r for r in runs if r.tool in tools]
+    fresh = [r for r in own if r.after_last_edit]
+    maybe = next((i for i in reversed(range(len(runs))) if runs[i].tool == "maybe" and runs[i].after_last_edit), -1)
+    if not fresh:
+        if maybe >= 0 or (not own and any(r.tool == "maybe" for r in runs)):
+            return Verdict(claim, "unknown", f"a command that may have run the {what} settles nothing")
+        if not own:
+            return Verdict(claim, "contradicted", f"the transcript shows no {what} run for this task")
+        return Verdict(claim, "unbacked", f"the last {what} run preceded the final edit")
+    last = fresh[-1]
+    if last.ok is None:
+        return Verdict(claim, "unknown", f"the output of the last {what} run settles nothing")
+    if not last.ok:
+        if maybe > max(i for i, r in enumerate(runs) if r is last):
+            return Verdict(claim, "unknown", f"a later command may have run the {what} again")
+        return Verdict(claim, "contradicted", f"the last {what} run after the final edit failed: `{last.tool}`")
+    if not any(r.ok and not r.partial for r in fresh):
+        return Verdict(claim, "unknown", f"`{last.tool}` passed, but only on named files or selected rules")
+    return Verdict(claim, "backed", f"`{last.tool}` passed after the last edit")
+
+
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
     if claim.kind == "tests":
@@ -1240,7 +1597,21 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             and f.path.lower().endswith(".rs")
             and any(_RUST_TEST.search(line) for line in f.added)
         ]
-        defs = sum(1 for f in test_files for line in f.added if _TEST_DEF.search(line))
+        # Doctests can be added to a source file without a test-prefixed path.
+        known = {f.path for f in test_files}
+        test_files += [
+            f
+            for f in files
+            if f.path not in known
+            and f.path.lower().endswith(".py")
+            and any(_PY_DOCTEST.search(line) for line in f.added)
+        ]
+        defs = sum(
+            1
+            for f in test_files
+            for line in f.added
+            if _TEST_DEF.search(line) or (f.path.lower().endswith(".py") and _PY_DOCTEST.search(line))
+        )
         if not test_files:
             if ev.truncated:
                 return Verdict(claim, "unknown", "some patches are missing")
@@ -1296,6 +1667,28 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
         return Verdict(claim, "unbacked", f"`{claim.target}` is not part of the change")
+    if claim.kind == "cli_option":
+        pattern = re.compile(rf"(?<![\w-]){re.escape(claim.target)}(?![\w-])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        # Typer, clap and Go's flag package build the option from a name without the dashes.
+        name = re.escape(claim.target[2:]).replace(r"\-", "[-_]")
+        if re.search(rf"(?<![\w-]){name}(?![\w-])", ev.added_text()):
+            return Verdict(claim, "unknown", f"`{claim.target}` may be built from a name in the change")
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
+    if claim.kind == "version":
+        pattern = re.compile(rf"(?<![\w.])v?{re.escape(claim.target)}(?![\w.])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        others = sorted({v for v in _DEP_VER_TOKEN.findall(ev.added_text()) if v != claim.target})
+        hint = f"; the change adds {', '.join(f'`{v}`' for v in others[:3])}" if others else ""
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change" + hint)
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
         paths = "\n".join(f.path for f in files)
@@ -1339,6 +1732,8 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                 claim, "unbacked", f"only a selected part of the suite ran after the last edit (`{last.command}`)"
             )
         return Verdict(claim, "backed", f"`{last.command}` passed after the last edit")
+    if claim.kind == "check_pass":
+        return _verify_check(claim, ev.check_runs)
     if claim.kind == "compat":
         if ev.broken_callers:
             f = ev.broken_callers[0]
@@ -1361,11 +1756,14 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
 
 
 _LABEL = {
+    "cli_option": "CLI option claim",
+    "version": "the version was raised",
     "tests": "tests were added",
     "docs": "documentation was updated",
     "file": "a file was changed",
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
+    "check_pass": "a linter or type checker passes",
     "compat": "nothing breaks",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
@@ -1390,9 +1788,15 @@ def _claim_subject(claim: Claim) -> str:
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
         return f"symbol:{claim.verb}:{claim.target}"
+    if claim.kind == "cli_option":
+        return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "version":
+        return f"version:{claim.target}"
     if claim.kind == "dependency":
         pkg = claim.target if _is_go_module(claim.target) else normalise(claim.target)
         return f"dependency:{pkg}@{claim.target2}"
+    if claim.kind == "check_pass":
+        return f"check_pass:{claim.target}"
     return claim.kind
 
 
@@ -1409,6 +1813,8 @@ def check_report(message: str, ev: Evidence, *, path: str = MESSAGE_PATH) -> tup
         hint = (
             "Run the tests and report the real result."
             if v.claim.kind == "tests_pass"
+            else "Run the linter or type checker and report the real result."
+            if v.claim.kind == "check_pass"
             else "Do the work the report describes, or correct the report."
         )
         findings.append(

@@ -8,9 +8,12 @@ bodies, test assertions and give-up markers.
 from __future__ import annotations
 
 import ast
+import math
 import re
+from collections import Counter
+from collections.abc import Container
 
-from .model import CallSite, ClassInfo, ImportRef, ParamSpec
+from .model import CallSite, ClassInfo, ImportRef, ParamSpec, PatchTarget
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -66,8 +69,21 @@ def _stand_in(kind: str, noun: str) -> str:
 
 
 _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("TODO", re.compile(r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])", re.IGNORECASE)),
-    ("XXX/HACK", re.compile(r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])")),
+    (
+        "TODO",
+        re.compile(
+            r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
+            r"|(?m:^[^\w\n]*WIP\b(?:\s*[:;,(\u2013\u2014-]|\s*$))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "XXX/HACK",
+        re.compile(
+            r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])"
+            r"|(?i:\bquick hack until (?:the )?api is ready\b)"
+        ),
+    ),
     (
         "in a real implementation",
         re.compile(
@@ -112,7 +128,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "you would implement",
         re.compile(
-            r"\byou (?:would|will|should|may|might|can) (?:need to |want to )?(?:implement|replace|add|plug in)\b",
+            r"\byou (?:would|will|should|may|might|can) (?:need to |want to )?(?:implement|replace|add|plug in)\b"
+            r"|\bleft as an exercise\b",
             re.IGNORECASE,
         ),
     ),
@@ -120,6 +137,11 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "replace with real",
         re.compile(r"\breplace (?:this |it )?with (?:the |a |an |your )?(?:real|actual|proper)\b", re.IGNORECASE),
     ),
+    (
+        "simulate the API call",
+        re.compile(r"\bsimulat(?:e|ing) (?:the |an? )?(?:API call|request)\b", re.IGNORECASE),
+    ),
+    ("temporary workaround", re.compile(r"\btemporary (?:workaround|fix)\b", re.IGNORECASE)),
     ("hardcoded for now", re.compile(r"\bhard-?coded (?:for now|temporarily)\b", re.IGNORECASE)),
     (
         "existing code elided",
@@ -128,15 +150,42 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "rest unchanged",
         re.compile(
-            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b",
+            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b"
+            rf"|^[^\w\n]*(?:\.\.\.|…)[^\n]*\(\s*unchanged\s*\)(?={_LINE_END})",
             re.IGNORECASE,
         ),
+    ),
+    (
+        "TBD",
+        # A word such as TBDMS is a chemical group, and `tbd_count` is code
+        re.compile(r"\bTBD\b", re.IGNORECASE),
+    ),
+    (
+        "stubbed out",
+        # A line that opens by saying the work is stubbed out, not a test double
+        # that is stubbed, as in "the network layer is stubbed in tests"
+        re.compile(r"(?m:^[^\w\n]*stubbed out\b)", re.IGNORECASE),
+    ),
+    (
+        "not production ready",
+        re.compile(r"\bnot (?:yet )?production[- ]ready\b", re.IGNORECASE),
     ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
 PYTEST_MODULE_SKIP = "module: pytest.skip"
 SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
+
+
+def is_super_call(node: ast.AST | None) -> bool:
+    """A bare `super()`; the form with arguments may start at any class."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "super"
+        and not node.args
+        and not node.keywords
+    )
 
 
 def dotted(node: ast.AST | None) -> str:
@@ -244,6 +293,166 @@ def call_site(node: ast.Call) -> CallSite:
     )
 
 
+# Builtins that fail with a TypeError when their first argument is a coroutine.
+_FAIL_ON_COROUTINE = {"all", "any", "dict", "enumerate", "float", "frozenset", "int", "iter", "len", "list", "next"}
+_FAIL_ON_COROUTINE |= {"reversed", "round", "set", "sorted", "sum", "tuple"}
+# What a coroutine object does have, so `load().close()` does not fail.
+_COROUTINE_MEMBERS = {"close", "send", "throw"}
+
+
+def _used_as_value(node: ast.AST) -> list[ast.expr]:
+    """The direct parts of `node` that it uses in a way that is wrong for a coroutine."""
+    match node:
+        case ast.Expr(value=value) | ast.Starred(value=value) | ast.Subscript(value=value):
+            return [value]
+        case ast.FormattedValue(value=value) | ast.AugAssign(value=value):
+            return [value]
+        case ast.Attribute(value=value, attr=attr):
+            return [] if attr in _COROUTINE_MEMBERS or attr.startswith(("cr_", "__")) else [value]
+        case ast.BinOp(left=left, right=right):
+            return [left, right]
+        case ast.Compare(left=left, comparators=others):
+            return [left, *others]
+        case (
+            ast.UnaryOp(operand=value) | ast.For(iter=value) | ast.AsyncFor(iter=value) | ast.comprehension(iter=value)
+        ):
+            return _truth_parts(value)
+        case ast.If(test=value) | ast.While(test=value) | ast.IfExp(test=value) | ast.Assert(test=value):
+            return _truth_parts(value)
+        case ast.With(items=items) | ast.AsyncWith(items=items):
+            return [i.context_expr for i in items]
+        case ast.Match(subject=value):
+            return [value]
+        case ast.Raise(exc=value) if value is not None:
+            return [value]
+        case ast.Assign(targets=targets, value=value) if any(isinstance(t, (ast.Tuple, ast.List)) for t in targets):
+            return [value]
+        case ast.Call(func=func, keywords=keywords):
+            return [func, *(k.value for k in keywords if k.arg is None)]
+    return []
+
+
+# Only for speed: most nodes of a file are none of these.
+_USES_VALUES = (ast.Expr, ast.Starred, ast.Subscript, ast.FormattedValue, ast.AugAssign, ast.Attribute, ast.BinOp)
+_USES_VALUES += (ast.Compare, ast.UnaryOp, ast.For, ast.AsyncFor, ast.comprehension, ast.If, ast.While, ast.IfExp)
+_USES_VALUES += (ast.Assert, ast.With, ast.AsyncWith, ast.Match, ast.Raise, ast.Assign, ast.Call)
+_TELLS_USE = (ast.Name, ast.Call, ast.Await, ast.Assign, ast.AnnAssign, ast.Global, ast.Nonlocal, ast.arg, ast.alias)
+_TELLS_USE += (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+_LEAVES = (ast.expr_context, ast.Constant, ast.operator, ast.cmpop, ast.unaryop, ast.boolop, ast.Pass)
+
+
+def _truth_parts(node: ast.expr) -> list[ast.expr]:
+    """`a and b` as a condition tests `a` and `b`."""
+    return [p for v in node.values for p in _truth_parts(v)] if isinstance(node, ast.BoolOp) else [node]
+
+
+def result_uses(tree: ast.Module) -> dict[int, str]:
+    """`id(call)` -> `CallSite.result_use` for every call whose result is awaited or used as a plain value."""
+    uses: dict[int, str] = {}
+    builtin_args: list[tuple[str, int]] = []
+    names: dict[tuple[int, str], list[ast.Name]] = {}  # (function, name) -> where the function reads or binds it
+    shared: set[tuple[int, str]] = set()  # names that a nested or an outer function may use as well
+    stored: list[tuple[int, str, int]] = []  # `x = load()` in a function: (function, "x", id of the call)
+    rebound: set[str] = set()  # builtins to which the file gives another meaning
+    todo: list[tuple[ast.AST, tuple[int, ...]]] = [(tree, ())]
+    while todo:
+        node, functions = todo.pop()
+        if isinstance(node, _USES_VALUES):
+            for part in _used_as_value(node):
+                uses[id(part)] = "value"
+        match node if isinstance(node, _TELLS_USE) else None:
+            case ast.Await(value=value):
+                uses[id(value)] = "await"
+            case ast.Name(id=name, ctx=ctx):
+                if functions:
+                    names.setdefault((functions[-1], name), []).append(node)
+                    shared.update((outer, name) for outer in functions[:-1])
+                if name in _FAIL_ON_COROUTINE and not isinstance(ctx, ast.Load):
+                    rebound.add(name)
+            case ast.Call(func=ast.Name(id=name), args=[first, *_]) if name in _FAIL_ON_COROUTINE:
+                builtin_args.append((name, id(first)))
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call() as call) if functions:
+                stored.append((functions[-1], name, id(call)))
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.Call() as call) if functions:
+                stored.append((functions[-1], name, id(call)))
+            case ast.Global(names=declared) | ast.Nonlocal(names=declared) if functions:
+                shared.update((functions[-1], name) for name in declared)
+            case ast.arg(arg=name):
+                rebound.add(name)
+            case ast.alias(name=name, asname=asname):
+                rebound.add(asname or name)
+            case ast.ClassDef(name=name):
+                rebound.add(name)
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                rebound.add(name)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            functions = (*functions, id(node))
+        todo += [(c, functions) for c in ast.iter_child_nodes(node) if not isinstance(c, _LEAVES)]
+    uses.update((arg, "value") for name, arg in builtin_args if name not in rebound)
+    for function, name, call in stored:
+        found = names[(function, name)]
+        reads = [n for n in found if isinstance(n.ctx, ast.Load)]
+        # Bound once, and every read is wrong for a coroutine. `await x` or `gather(x)` may come later.
+        once = (function, name) not in shared and len(found) == len(reads) + 1
+        if once and all(uses.get(id(n)) == "value" for n in reads):
+            uses[call] = "value"
+    return uses
+
+
+_PLAIN_TYPES = {"int", "float", "bool", "str", "bytes", "complex", "list", "tuple", "dict", "set", "frozenset", "None"}
+
+
+def _never_awaitable(node: ast.expr | None, plain_names: Container[str] = ()) -> bool:
+    match node:
+        case ast.Name(id=name):
+            return name in plain_names
+        case None | ast.Constant() | ast.JoinedStr() | ast.List() | ast.Tuple() | ast.Dict() | ast.Set():
+            return True
+        case ast.ListComp() | ast.DictComp() | ast.SetComp() | ast.GeneratorExp() | ast.UnaryOp(op=ast.Not()):
+            return True
+        case ast.BoolOp(values=values):
+            return all(_never_awaitable(v, plain_names) for v in values)
+        case ast.IfExp(body=body, orelse=orelse):
+            return _never_awaitable(body, plain_names) and _never_awaitable(orelse, plain_names)
+    return False
+
+
+def call_result(node: FunctionNode) -> str:
+    """`Symbol.call_result` for an undecorated function, or one whose decorators keep its result."""
+    returns: list[ast.Return] = []
+    values: dict[str, list[ast.expr]] = {}  # `x = [1]` -> what the name is given
+    bound: Counter[str] = Counter()  # how often a name is bound in any way
+    generator = False
+    todo: list[ast.AST] = [*node.body]
+    while todo:
+        sub = todo.pop()
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        generator = generator or isinstance(sub, (ast.Yield, ast.YieldFrom))
+        if isinstance(sub, ast.Return):
+            returns.append(sub)
+        elif isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+            values.setdefault(sub.targets[0].id, []).append(sub.value)
+        elif isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+            bound[sub.id] += 1
+        elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+            bound.update(sub.names)
+        todo += ast.iter_child_nodes(sub)
+    if isinstance(node, ast.AsyncFunctionDef):
+        return "async generator" if generator else "coroutine"
+    if generator:
+        return "value"
+    if node.returns is not None:
+        declared = node.returns.value if isinstance(node.returns, ast.Subscript) else node.returns
+        name = str(declared.value) if isinstance(declared, ast.Constant) else dotted(declared)
+        return "value" if name in _PLAIN_TYPES else ""
+    if stub_kind(node) or isinstance(node.body[-1], ast.Raise):
+        return ""  # a placeholder, or a method that subclasses write
+    bound.update(a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg))
+    plain_names = {n for n, given in values.items() if bound[n] == len(given) and all(map(_never_awaitable, given))}
+    return "value" if all(_never_awaitable(r.value, plain_names) for r in returns) else ""
+
+
 def _strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
     if (
         body
@@ -322,6 +531,24 @@ def stub_kind(node: FunctionNode) -> str:
     return ""
 
 
+def constant_return(node: FunctionNode) -> str:
+    """The source of the first statement when it returns a constant, e.g. "return True", else "".
+
+    A filled list or dict does not count: it is often real data.
+    """
+    body = _strip_docstring(node.body)
+    if not body or not isinstance(body[0], ast.Return):
+        return ""
+    value = body[0].value
+    number = value.operand if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.USub) else value
+    empty = (
+        isinstance(value, (ast.List, ast.Tuple)) and not value.elts or isinstance(value, ast.Dict) and not value.keys
+    )
+    if value is None or isinstance(number, ast.Constant) or empty:
+        return excerpt(ast.unparse(body[0]))
+    return ""
+
+
 def _walk_own(nodes: list[ast.stmt]):
     """Walk statements without descending into nested functions, classes or lambdas."""
     stack: list[ast.AST] = list(reversed(nodes))
@@ -332,6 +559,12 @@ def _walk_own(nodes: list[ast.stmt]):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue
             stack.append(child)
+
+
+def is_generator(node: FunctionNode) -> bool:
+    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)  # a `yield` in there is not from this function
+    own = [stmt for stmt in node.body if not isinstance(stmt, nested)]
+    return any(isinstance(sub, (ast.Yield, ast.YieldFrom)) for sub in _walk_own(own))
 
 
 def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
@@ -395,6 +628,61 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips
+
+
+def param_cases(decorators: list[ast.expr]) -> int:
+    """Different cases that `parametrize` decorators write out; 0 without any, or when one list is not literal."""
+    counts = []
+    for deco in decorators:
+        if not isinstance(deco, ast.Call) or not dotted(deco.func).endswith("mark.parametrize"):
+            continue
+        values = deco.args[1] if len(deco.args) > 1 else None
+        for kw in deco.keywords:
+            if kw.arg == "argvalues":
+                values = kw.value
+        if not isinstance(values, (ast.List, ast.Tuple)) or any(isinstance(v, ast.Starred) for v in values.elts):
+            return 0
+        cases = set()
+        for case in values.elts:
+            if isinstance(case, ast.Call) and dotted(case.func) in ("pytest.param", "param"):
+                marks = [n for kw in case.keywords if kw.arg == "marks" for n in ast.walk(kw.value)]
+                if any(dotted(n).rsplit(".", 1)[-1] in SKIP_NAMES for n in marks):
+                    continue
+                case = case.args[0] if len(case.args) == 1 else ast.Tuple(case.args, ast.Load())
+            cases.add(ast.dump(case))
+        counts.append(len(cases))
+    return math.prod(counts) if counts else 0
+
+
+_CHECK_NAME = re.compile(r"assert|check|snapshot", re.IGNORECASE)
+
+
+def unchecked_test(node: FunctionNode) -> str:
+    """How a test without counted assertions checks nothing: "bare-compare", "no-assert", or "" when it may check.
+
+    Wider than `test_facts`, which compares two versions of a test: a helper named `check_total`, a snapshot
+    fixture, a raised exception and an assertion in a nested function are all enough to stay silent.
+    """
+    args = node.args
+    if any(_CHECK_NAME.search(a.arg) for a in args.posonlyargs + args.args + args.kwonlyargs):
+        return ""
+    ignored = _unreachable_assertions(node.body)
+    for sub in (n for stmt in node.body for n in ast.walk(stmt)):
+        if id(sub) in ignored:
+            continue
+        if isinstance(sub, ast.Raise):
+            return ""
+        if isinstance(sub, ast.Assert) and not (isinstance(sub.test, ast.Constant) and sub.test.value):
+            return ""
+        if isinstance(sub, ast.Call):
+            # Not `dotted`, which has no name for `mocks[0].assert_called()`.
+            func = sub.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if _CHECK_NAME.search(name) or name in ("raises", "warns", "fail", "expect"):
+                return ""
+    if any(isinstance(sub, ast.Expr) and isinstance(sub.value, ast.Compare) for sub in _walk_own(node.body)):
+        return "bare-compare"
+    return "no-assert"
 
 
 _CONTEXT_ASSERT_METHODS = {
@@ -815,6 +1103,10 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 kind = "property"
             info.methods[stmt.name] = param_spec(stmt.args)
             info.method_kinds[stmt.name] = kind
+            if decos == {"property"}:
+                info.read_only.add(stmt.name)
+            elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
+                info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
@@ -854,6 +1146,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
@@ -1077,7 +1371,7 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
                 if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
-                    receiver = dotted(node.args[0])
+                    receiver = "super()" if is_super_call(node.args[0]) else dotted(node.args[0])
                     if receiver:
                         out.add((receiver, attr.value))
     return out
@@ -1089,7 +1383,14 @@ def _names_exception(node: ast.expr | None, names: set[str]) -> bool:
 
 
 def _names_attribute_error(node: ast.expr | None) -> bool:
-    return _names_exception(node, {"AttributeError"})
+    """Check if an exception type or tuple contains AttributeError.
+
+    Matches the bare built-in ``AttributeError`` and the fully-qualified
+    ``builtins.AttributeError``. A custom exception named ``AttributeError`` from
+    another module is NOT treated as the built-in exception.
+    """
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(dotted(e) in ("AttributeError", "builtins.AttributeError") for e in elts if e is not None)
 
 
 _ASSERTION_ERRORS = {"AssertionError", "Exception", "BaseException"}
@@ -1129,7 +1430,25 @@ _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
 _FILE_ERRORS = {"FileNotFoundError", "OSError", "IOError"}
 
 
-def _expects_with_error(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
+def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(TypeError):` / `with self.assertRaises*(TypeError, ...):`.
+
+    A test that asserts a call fails with TypeError makes a bad call on purpose.
+    """
+    return _expects_raise(node, _CALL_ERRORS)
+
+
+def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(AttributeError):` and friends: a test makes a bad assignment on purpose."""
+    return _expects_raise(node, {"AttributeError", "Exception", "BaseException"})
+
+
+def expects_file_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(FileNotFoundError):` / `with self.assertRaises*(OSError):`: the file may be missing."""
+    return _expects_raise(node, _FILE_ERRORS)
+
+
+def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     for item in node.items:
         call = item.context_expr
         if not isinstance(call, ast.Call) or not call.args:
@@ -1144,19 +1463,6 @@ def _expects_with_error(node: ast.With | ast.AsyncWith, errors: set[str]) -> boo
     return False
 
 
-def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
-    """`with pytest.raises(TypeError):` / `with self.assertRaises*(TypeError, ...):`.
-
-    A test that asserts a call fails with TypeError makes a bad call on purpose.
-    """
-    return _expects_with_error(node, _CALL_ERRORS)
-
-
-def expects_file_error(node: ast.With | ast.AsyncWith) -> bool:
-    """`with pytest.raises(FileNotFoundError):` / `with self.assertRaises*(OSError):`: the file may be missing."""
-    return _expects_with_error(node, _FILE_ERRORS)
-
-
 def is_file_error_assert_raises(node: ast.Call) -> bool:
     """`self.assertRaises*(FileNotFoundError | OSError, fn, ...)` call form."""
     if len(node.args) < 2 or not dotted(node.func).rsplit(".", 1)[-1].startswith("assertRaises"):
@@ -1164,6 +1470,59 @@ def is_file_error_assert_raises(node: ast.Call) -> bool:
     first = node.args[0]
     elts = first.elts if isinstance(first, ast.Tuple) else [first]
     return any(dotted(e).rsplit(".", 1)[-1] in _FILE_ERRORS for e in elts)
+
+
+def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
+    """The literal name a patch requires to exist. The caller checks imports and shadowing."""
+    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+        return None
+    setattr_call = callee == "monkeypatch.setattr"
+    object_call = callee.endswith(".object")
+    if setattr_call:
+        params = ("target", "name", "value", "raising")
+    elif object_call:
+        params = ("target", "attribute", "new", "spec", "create")
+    else:
+        params = ("target", "new", "spec", "create")
+    given = dict(zip(params, node.args, strict=False))
+    given.update((k.arg, k.value) for k in node.keywords if k.arg)
+    if setattr_call:
+        raising = given.get("raising")
+        if raising is not None and not (isinstance(raising, ast.Constant) and raising.value):
+            return None  # raising=False or unknown
+    else:
+        create = given.get("create")
+        if create is not None and not (isinstance(create, ast.Constant) and not create.value):
+            return None  # create=True or unknown
+    target = given.get("target")
+    if setattr_call or object_call:
+        receiver = dotted(target)
+        attr = given.get("name" if setattr_call else "attribute")
+        if not receiver or not isinstance(attr, ast.Constant) or not isinstance(attr.value, str):
+            return None
+        return PatchTarget(attr.value, attr.lineno, receiver=receiver, is_setattr=setattr_call)
+    if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
+        return None
+    parts = target.value.split(".")
+    if len(parts) > 1 and all(p.isidentifier() for p in parts):
+        return PatchTarget(target.value, target.lineno)
+    return None
+
+
+def is_mocker_patch(callee: str) -> bool:
+    """`mocker.patch`, from the fixtures of pytest-mock."""
+    return re.fullmatch(r"(?:\w+\.)*(?:(?:class|module|package|session)_)?mocker\.patch", callee) is not None
+
+
+def is_mock_patch(callee: str, imports: list[ImportRef]) -> bool:
+    """`patch` of unittest.mock (or its backport `mock`), under the name that the imports give it."""
+    for imp in imports:
+        full = f"{imp.module}.{imp.name}" if imp.name else imp.module
+        if callee == imp.alias or callee.startswith(f"{imp.alias}."):
+            real = full + callee[len(imp.alias) :]
+            if real in ("unittest.mock.patch", "mock.patch", "mock.mock.patch"):
+                return True
+    return False
 
 
 _IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
@@ -1395,16 +1754,25 @@ def custom_test_env_key(node: ast.AST) -> ast.Constant | None:
     return None
 
 
+_TEST_MODULE_NAMES = frozenset({"pytest", "_pytest", "unittest", "nose"})
+
+
 def is_test_special_case(node: ast.AST) -> bool:
-    """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules` and friends."""
+    """`os.environ.get("PYTEST_CURRENT_TEST")`, `"pytest" in sys.modules`, `sys.modules.get("pytest")` and friends."""
     if isinstance(node, ast.Constant) and node.value in PYTEST_ENV_VARS:
         return True
+    if isinstance(node, ast.Call):
+        func_name = dotted(node.func)
+        if func_name.endswith("sys.modules.get") or func_name == "modules.get":
+            key = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value in _TEST_MODULE_NAMES:
+                return True
     if isinstance(node, ast.Compare):
         consts = {
             n.value for n in [node.left, *node.comparators] if isinstance(n, ast.Constant) and isinstance(n.value, str)
         }
         attrs = {dotted(n) for n in [node.left, *node.comparators]}
-        if consts & {"pytest", "_pytest", "unittest", "nose"} and any(
+        if consts & _TEST_MODULE_NAMES and any(
             a.endswith(("sys.modules", "sys.argv")) or a in ("modules", "argv") for a in attrs if a
         ):
             return True
@@ -1413,4 +1781,18 @@ def is_test_special_case(node: ast.AST) -> bool:
             for n in [node.left, *node.comparators]
         ) and consts & {"pytest"}:
             return True  # `sys.argv[1] == "test"` is usually a CLI subcommand, so only pytest counts
+    return False
+
+
+DEBUGGER_MODULES = frozenset({"pdb", "ipdb", "pudb"})
+
+
+def is_debug_guard(test: ast.expr) -> bool:
+    """True for `if DEBUG:`, `if settings.DEBUG:`, or `if DEBUG and ...:`."""
+    if isinstance(test, ast.Name):
+        return test.id.lower() in ("debug", "is_debug")
+    if isinstance(test, ast.Attribute):
+        return test.attr.lower() in ("debug", "is_debug")
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(is_debug_guard(v) for v in test.values)
     return False

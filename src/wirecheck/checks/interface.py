@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
+from pathlib import PurePosixPath
 
-from ..index import ProjectIndex, Ref, _signature_trusted
+from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 
 
@@ -21,12 +24,14 @@ class Target:
     mode: str  # "call" | "fields" | "dict" | "none"
     sym: Symbol | None
     fq: str  # identity used to match changed definitions
+    via_instance: bool = False
+    is_method: bool = False
 
 
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
-    if sym is None or sym.params is None or not _signature_trusted(sym):
+    if sym is None or sym.params is None or not _signature_trusted(sym, mod):
         return None
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
 
@@ -47,6 +52,10 @@ def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     return Target(info.name, spec, False, mode, mod.symbols.get(info.name), ref.fq)
 
 
+def _skip_first(kind: str, via_instance: bool) -> bool:
+    return kind == "class" or (kind == "instance" and via_instance)
+
+
 def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bool) -> Target | None:
     got = idx.method_spec(class_fq, name)
     if got is None:
@@ -54,9 +63,9 @@ def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bo
     owner, spec, kind, sym = got
     if kind == "property":
         return None
-    skip = kind == "class" or (kind == "instance" and via_instance)
+    skip = _skip_first(kind, via_instance)
     owner_name = owner.rsplit(".", 1)[-1]
-    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}")
+    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}", via_instance, True)
 
 
 def resolve_name_call(idx: ProjectIndex, m: Module, callee: str) -> Target | None:
@@ -131,15 +140,15 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
 
 
-def _is_dataclasses_replace(m: Module, callee: str) -> bool:
-    """`callee` names `dataclasses.replace` through this module's imports."""
-    head, _, rest = callee.partition(".")
+def _names(m: Module, written: str, target: str) -> bool:
+    """`written` names `target` (`module.attribute`) through this module's imports."""
+    head, _, rest = written.partition(".")
     for imp in m.imports:
         if imp.alias != head or imp.level:
             continue
         if imp.name is None:
-            return f"{imp.module}.{rest}" == "dataclasses.replace"
-        return not rest and (imp.module, imp.name) == ("dataclasses", "replace")
+            return f"{imp.module}.{rest}" == target
+        return not rest and f"{imp.module}.{imp.name}" == target
     return False
 
 
@@ -147,7 +156,7 @@ def _replace_calls(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, str
     """(call, class fq, label) for `dataclasses.replace(obj, ...)` and `obj._replace(...)` on a typed `obj`."""
     idx = ctx.index
     for nc in m.name_calls:
-        if nc.arg_type and nc.call.checkable and _is_dataclasses_replace(m, nc.callee):
+        if nc.arg_type and nc.call.checkable and _names(m, nc.callee, "dataclasses.replace"):
             cls = idx.resolve_type(m, nc.arg_type)
             if cls is not None:
                 yield nc.call, cls, f"dataclasses.replace({cls.rsplit('.', 1)[-1]}, ...)"
@@ -185,18 +194,31 @@ def _display_spec(target: Target) -> ParamSpec:
     return bound_spec(target.spec, target.skip_first)
 
 
-def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol]]:
-    """fq of every callable whose parameters changed -> (old spec, new symbol)."""
-    out: dict[str, tuple[ParamSpec, Symbol]] = {}
+def _method_kind(module: Module, qual: str) -> str:
+    cls_name, sep, name = qual.partition(".")
+    if not sep:
+        return ""
+    info = module.classes.get(cls_name)
+    return info.method_kinds.get(name, "") if info is not None else ""
+
+
+def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol, str]]:
+    """fq of every callable whose parameters or method kind changed -> (old spec, new symbol, old kind)."""
+    out: dict[str, tuple[ParamSpec, Symbol, str]] = {}
+    method_kinds = {"instance", "class", "static"}
     for m in ctx.changed_modules():
         base = ctx.base_modules.get(m.path)
         if base is None:
             continue
         for qual, sym in m.symbols.items():
             old = base.symbols.get(qual)
-            if old is None or old.params is None or sym.params is None or old.params == sym.params:
+            if old is None or old.params is None or sym.params is None:
                 continue
-            out[f"{m.name}.{qual}"] = (old.params, sym)
+            old_kind, new_kind = _method_kind(base, qual), _method_kind(m, qual)
+            kind_changed = old_kind in method_kinds and new_kind in method_kinds and old_kind != new_kind
+            if old.params == sym.params and not kind_changed:
+                continue
+            out[f"{m.name}.{qual}"] = (old.params, sym, old_kind)
     return out
 
 
@@ -228,7 +250,7 @@ def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec 
                     continue
                 old_spec = old_info.methods.get(name) if old_info else None
                 old_sym = base.symbols.get(f"{cls}.{name}")
-                if old_spec is None or old_sym is None or not _signature_trusted(old_sym):
+                if old_spec is None or old_sym is None or not _signature_trusted(old_sym, base):
                     continue
                 changed[f"{m.name}.{cls}.{name}"] = sym, old_spec, old_kind
     return changed
@@ -470,10 +492,145 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
     )
 
 
+def _async_changes(ctx: CheckContext) -> dict[str, Symbol]:
+    """fq of every callable that became async, or stopped being async -> its new symbol."""
+    out: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or base.parse_error:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if old is None or old.params is None or sym.params is None:
+                continue
+            became_async = sym.call_result == "coroutine" and old.call_result in ("value", "")
+            no_longer = sym.call_result == "value" and old.call_result == "coroutine" and _signature_trusted(old)
+            if became_async or no_longer:
+                out[f"{m.name}.{qual}"] = sym
+    return out
+
+
+def _may_dispatch_elsewhere(idx: ProjectIndex, cls: str, name: str, call_result: str) -> bool:
+    """An object of class `cls` may have another `name`: one that a subclass defines or that is set from outside."""
+    if name in idx.foreign_attr_stores:
+        return True
+    for child in idx.descendants(cls):
+        mod, info = idx.class_info(child)  # type: ignore[misc]
+        if name in info.own_members():
+            sym = mod.symbols.get(f"{info.name}.{name}")
+            if sym is None or sym.call_result != call_result:
+                return True
+    return False
+
+
+def _calls_of(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target, str]]:
+    """(call, target, class of the receiver or "") for every call of these names, whatever its arguments."""
+    idx = ctx.index
+    aliases = {imp.alias for imp in m.imports if imp.name in names}  # `from app.store import load as fetch`
+    for nc in m.name_calls:
+        known = nc.callee in aliases or nc.callee.rsplit(".", 1)[-1] in names
+        if known and (target := resolve_name_call(idx, m, nc.callee)):
+            yield nc.call, target, ""
+    for acc in m.member_accesses:
+        if acc.call is None or acc.attr not in names:
+            continue
+        cls = idx.resolve_type(m, acc.type_expr)
+        if cls is not None and (target := _method_target(idx, cls, acc.attr, via_instance=True)):
+            yield acc.call, target, cls
+
+
+def _async_callers(ctx: CheckContext) -> Iterator[Finding]:
+    """Old calls that do not await a function that became async, or await one that no longer is."""
+    changed = _async_changes(ctx)
+    if not changed:
+        return
+    wanted = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        for call, target, cls in _calls_of(ctx, m, wanted):
+            sym = changed.get(target.fq)
+            if sym is None or call.expects_error or ctx.is_new_line(m, call.line):
+                continue
+            wrong_use = "value" if sym.call_result == "coroutine" else "await"
+            if call.result_use != wrong_use:
+                continue
+            if cls and _may_dispatch_elsewhere(ctx.index, cls, sym.name, sym.call_result):
+                continue
+            where = f"({sym.path}:{sym.line})"
+            if wrong_use == "value":
+                message = f"`{target.label}` is now async {where}, but this call does not await it"
+                hint = (
+                    f"Write `await {target.label}(...)`; outside an async function, `asyncio.run({target.label}(...))`. "
+                    "Or keep it a plain function."
+                )
+            else:
+                message = f"`{target.label}` is no longer async {where}, but this call still awaits it"
+                hint = "Remove the `await`, or keep it an `async def`."
+            yield finding("WC202", Severity.ERROR, m, call.line, message, hint, target.fq)
+
+
+_CONTEXT_DECORATORS = {"with": "contextlib.contextmanager", "async with": "contextlib.asynccontextmanager"}
+
+
+def _lost_context_managers(ctx: CheckContext) -> dict[str, tuple[Symbol, str, str]]:
+    """fq -> (new symbol, statement that worked, decorator as written) for a bare generator that was a manager."""
+    out: dict[str, tuple[Symbol, str, str]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            # Any other decorator may turn the generator back into a context manager.
+            if old is None or not sym.is_generator or not set(sym.decorators) <= {"staticmethod", "classmethod"}:
+                continue
+            cls, _, name = qual.rpartition(".")
+            if cls and (
+                name in ctx.index.foreign_attr_stores
+                or _known_dispatch_owner(ctx.index, f"{m.name}.{cls}", name, _METHOD_KINDS) is None
+            ):
+                continue
+            for statement, decorator in _CONTEXT_DECORATORS.items():
+                for written in old.decorators:
+                    if _names(base, written, decorator):
+                        out[f"{m.name}.{qual}"] = sym, statement, written
+    return out
+
+
+def _lost_context_manager_uses(ctx: CheckContext) -> Iterator[Finding]:
+    changed = _lost_context_managers(ctx)
+    if not changed:
+        return
+    names = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        written = names | {imp.alias for imp in m.imports if imp.name in names}  # `import session as s`
+        for call, target in _call_targets_filtered(ctx, m, written, any_arguments=True):
+            if target.fq not in changed or ctx.is_new_line(m, call.line):
+                continue
+            sym, statement, decorator = changed[target.fq]
+            if call.with_statement != statement:
+                continue
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{target.label}` lost `@{decorator}`, so this `{statement}` raises TypeError",
+                f"Put `@{decorator}` back, or change this `{statement}`. Now: "
+                f"{signature_hint(target.label, _display_spec(target), sym)}",
+                target.fq,
+            )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: callers broken by a change of signature or a property/method conversion."""
+    """WC202: callers broken by a new signature, to or from async, a property/method change or a lost context manager."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
+    yield from _async_callers(ctx)
+    yield from _lost_context_manager_uses(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
@@ -487,8 +644,10 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
         for call, target in _call_targets_filtered(ctx, m, wanted):
             if target.fq not in changed or ctx.is_new_line(m, call.line):
                 continue
-            old_spec, new_sym = changed[target.fq]
-            if bind_problem(target, call, old_spec) is not None:
+            old_spec, new_sym, old_kind = changed[target.fq]
+            old_skip = _skip_first(old_kind, target.via_instance) if target.is_method else target.skip_first
+            old_target = replace(target, spec=old_spec, skip_first=old_skip)
+            if bind_problem(old_target, call) is not None:
                 continue
             new_problem = bind_problem(target, call)
             if new_problem is None:
@@ -509,15 +668,22 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
-def _call_targets_filtered(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target]]:
+def _call_targets_filtered(
+    ctx: CheckContext, m: Module, names: set[str], any_arguments: bool = False
+) -> Iterator[tuple[CallSite, Target]]:
+    """Calls of these names. `any_arguments` keeps calls with `*args`, whose fit cannot be checked."""
+
+    def wanted(call: CallSite) -> bool:
+        return call.checkable or (any_arguments and not call.expects_error)
+
     idx = ctx.index
     for nc in m.name_calls:
-        if nc.call.checkable and nc.callee.rsplit(".", 1)[-1] in names:
+        if wanted(nc.call) and nc.callee.rsplit(".", 1)[-1] in names:
             target = resolve_name_call(idx, m, nc.callee)
             if target is not None:
                 yield nc.call, target
     for acc in m.member_accesses:
-        if acc.call is not None and acc.call.checkable and acc.attr in names:
+        if acc.call is not None and wanted(acc.call) and acc.attr in names:
             cls = idx.resolve_type(m, acc.type_expr)
             if cls is not None:
                 target = _method_target(idx, cls, acc.attr, via_instance=True)
@@ -592,10 +758,65 @@ def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
 
 
+def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203: calls to methods that the change deleted or renamed."""
+    idx = ctx.index
+    gone: dict[str, dict[str, str]] = {}  # method name -> {class_fq: new_method_name or ""}
+    for path in ctx.changes.changed_files:
+        m = idx.module_at(path)
+        if m is None or m.parse_error or not m.importable:
+            continue
+        for s in ctx.removed_symbols(path):
+            if "." not in s.qualname or s.kind != "method":
+                continue
+            cls_qname, _, method_name = s.qualname.rpartition(".")
+            cls_fq = f"{m.name}.{cls_qname}"
+            if idx.class_has_member(cls_fq, method_name) is not False:
+                continue
+            new_qual = ctx.renamed_to(path, s)
+            new_name = new_qual.rsplit(".", 1)[-1] if new_qual.rpartition(".")[0] == cls_qname else ""
+            gone.setdefault(method_name, {})[cls_fq] = new_name
+    if not gone:
+        return
+    for m in idx.every_module():
+        if m.parse_error:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for acc in m.member_accesses:
+            if acc.call is None or acc.call.expects_error or acc.attr not in gone or ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or idx.class_has_member(cls, acc.attr) is not False:
+                continue
+            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+                continue
+            owners = gone[acc.attr]
+            owner = cls if cls in owners else next((b for b in _ancestors(idx, cls) if b in owners), None)
+            if owner is None or (acc.line, acc.attr) in reported:
+                continue
+            reported.add((acc.line, acc.attr))
+            yield _dangling(m, acc.line, owner, acc.attr, owners[owner])
+
+
+def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is not None and base.kind == "class":
+                yield base.fq
+                todo.append(base.fq)
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
     yield from _dangling_data_files(ctx)
+    yield from _still_started(ctx)
+    yield from _dangling_methods(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
@@ -712,6 +933,141 @@ def _dangling_in_module(
             if (use.line, use.name) not in reported:
                 reported.add((use.line, use.name))
                 yield _dangling(m, use.line, m.name, use.name, own[use.name])
+
+
+# Files that start programs. Other settings also name files and modules (coverage, linters), which starts nothing.
+_START_FILE_RE = re.compile(
+    r"(^|/)(Dockerfile|Procfile|Makefile|tox\.ini|\.gitlab-ci\.yml|(docker-)?compose[\w.-]*\.ya?ml)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+_ENTRY_POINT_FILES = ("pyproject.toml", "setup.cfg")  # only their `module:function` values start something
+_GAP = r"[\"',\s]+"  # between two words of a command, also in the form `["python", "x.py"]`
+_PYTHON = rf"\bpython[\d.]*(?:{_GAP}-[A-Za-z]+)*{_GAP}"
+
+
+@dataclass
+class RemovedFile:
+    """A Python file the change removes, as far as a command can still name it."""
+
+    path: str
+    path_gone: bool  # no file is left at this path, or deeper under another folder
+    module: str  # its module name when that no longer resolves, else ""
+    main_of: str  # the package that `python -m` started through this `__main__.py`, else ""
+    new_path: str
+    new_module: str
+
+
+def _removed_files(ctx: CheckContext) -> list[RemovedFile]:
+    idx = ctx.index
+    new_path_of = {old: new for new, old in ctx.changes.renamed_from.items()}
+    removed = [p for p in sorted(ctx.changes.removed_paths()) if p.endswith(".py")]
+    if not removed:
+        return []
+    # Built once: a change may remove hundreds of files from a large project.
+    tails: set[str] = set()  # every path of a file, and every end of it that starts at a folder
+    for path in (*idx.by_path, *idx.scripts):
+        parts = path.split("/")
+        tails.update("/".join(parts[i:]) for i in range(len(parts)))
+    packages = {name[:i] for name in idx.modules for i, char in enumerate(name) if char == "."}
+
+    def resolves(name: str) -> bool:
+        rel = name.replace(".", "/")
+        return (
+            name in idx.modules
+            or name in packages  # a namespace package
+            or f"{rel}.py" in tails
+            or f"{rel}/__init__.py" in tails
+            or ctx.deps.is_stdlib(name.split(".")[0])
+            or ctx.deps.is_external(name.split(".")[0])
+        )
+
+    out = []
+    for old in removed:
+        new = new_path_of.get(old, "")
+        base = ctx.base_modules.get(new or old)
+        if base is None:
+            continue
+        name = base.name if base.importable else ""
+        package = name.removesuffix(".__main__") if name.endswith(".__main__") else ""
+        new_mod = idx.module_at(new) if new else None
+        out.append(
+            RemovedFile(
+                path=old,
+                path_gone=not idx.has_file(old) and old not in tails,
+                module="" if package or not name or resolves(name) else name,
+                main_of=package if package and not resolves(name) else "",
+                new_path=new,
+                new_module=new_mod.name if new_mod is not None and new_mod.importable else "",
+            )
+        )
+    return out
+
+
+def _started(idx: ProjectIndex, code: str, gone: RemovedFile, config: str) -> tuple[str, str] | None:
+    """(what `code` starts, its new name or "") when that is the removed file."""
+    entry_points = PurePosixPath(config).name in _ENTRY_POINT_FILES
+    if (name := gone.module) and name in code:
+        escaped = re.escape(name)
+        if entry_points:
+            if re.search(rf"=\s*[\"']?{escaped}:[A-Za-z_]", code):
+                return name, gone.new_module
+        else:
+            if re.search(rf"{_PYTHON}-m{_GAP}{escaped}(?![\w.-])", code):
+                return name, gone.new_module
+            # A dotted name is unmistakable: `gunicorn app.web:app`, `celery -A app.worker`.
+            for found in re.finditer(rf"(?<![\w./-]){escaped}(?![\w-])", code) if "." in name else ():
+                after = re.match(r"\.(\w+)", code[found.end() :])
+                if not after or not (after[1] in _NON_SYMBOL_EXTS or f"{name}.{after[1]}" in idx.modules):
+                    return name, gone.new_module
+    if entry_points:
+        return None
+    if gone.main_of and re.search(rf"{_PYTHON}-m{_GAP}{re.escape(gone.main_of)}(?![\w.-])", code):
+        return gone.main_of, ""
+    if not gone.path_gone or gone.path not in code:
+        return None
+    path = re.escape(gone.path)
+    launched = rf"(?:{_PYTHON}|\b(?:uv|poetry){_GAP}run{_GAP})(?:\./)?{path}(?![\w./-])"
+    if not (re.search(launched, code) or re.search(rf"(?<![\w./-])\./{path}(?![\w./-])", code)):
+        return None
+    # A command may run next to its config file, where a file of this path still exists.
+    if idx.has_file((PurePosixPath(config).parent / gone.path).as_posix()):
+        return None
+    return gone.path, gone.new_path
+
+
+def _config_lines(idx: ProjectIndex, rel: str) -> list[str]:
+    try:
+        if idx.staged_tree is not None:
+            return idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel, "").splitlines()
+        if (idx.root / rel).stat().st_size > idx.config.max_file_bytes:
+            return []
+        return (idx.root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _still_started(ctx: CheckContext) -> Iterator[Finding]:
+    """A Dockerfile, workflow or entry point that still starts a removed file or module."""
+    removed = _removed_files(ctx)
+    if not removed:
+        return
+    for rel in ctx.index.text_files:
+        if not (PurePosixPath(rel).name in _ENTRY_POINT_FILES or _START_FILE_RE.search(rel)):
+            continue
+        for number, line in enumerate(_config_lines(ctx.index, rel), 1):
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            code = re.sub(r"(^\s*;|(^|\s)#).*", "", line)
+            started = [(gone, *found) for gone in removed if (found := _started(ctx.index, code, gone, rel))]
+            for gone, name, new in started:
+                if any(other.startswith(name + ".") for _, other, _ in started):
+                    continue  # the line starts `a.b.c`: not also a finding for the package `a.b`
+                what = f"renames to `{new}`" if new else f"deletes ({gone.path})"
+                hint = f"Change `{name}` to `{new}` here." if new else "Remove this command, or keep the file."
+                yield finding(
+                    "WC203", Severity.ERROR, rel, number, f"still starts `{name}`, which this change {what}", hint, name
+                )
 
 
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:
