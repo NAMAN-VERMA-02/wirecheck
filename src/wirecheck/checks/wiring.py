@@ -207,20 +207,20 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
                             entries = seen.setdefault(route_key, [])
                             for prev_methods, first_line, first_name in entries:
                                 if methods & prev_methods:
-                                    if ctx.is_new_line(m, stmt.lineno) or ctx.is_new_line(m, first_line):
+                                    if ctx.is_new_line(m, dec.lineno) or ctx.is_new_line(m, first_line):
                                         yield_findings.append(
                                             finding(
                                                 "WC303",
                                                 Severity.ERROR,
                                                 m,
-                                                stmt.lineno,
+                                                dec.lineno,
                                                 f"route `@{obj}.{dec.func.attr}({dec.args[0].value!r})` on `{stmt.name}` duplicates `{first_name}` (line {first_line})",
                                                 f"Use a distinct path or method, or remove the duplicate handler `{stmt.name}`.",
                                                 f"{m.name}.{stmt.name}",
                                             )
                                         )
                                     break
-                            entries.append((methods, stmt.lineno, stmt.name))
+                            entries.append((methods, dec.lineno, stmt.name))
                 visit_stmts(stmt.body, (*scope, f"fn:{stmt.name}:{stmt.lineno}"), False)
 
     visit_stmts(tree.body, (), False)

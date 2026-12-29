@@ -705,3 +705,10 @@ def test_wc303_silent_for_different_methods_or_non_string_path(repo):
         }
     )
     assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_old_duplicate_route_stays_silent_when_the_function_line_changes(repo):
+    routes = '@app.get("/cart")\ndef cart(): ...\n\n\n@app.get("/cart")\ndef show_cart(): ...\n'
+    repo.write({"app/web.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n" + routes}).commit("old duplicate")
+    repo.write({"app/web.py": (repo.root / "app/web.py").read_text().replace("def show_cart()", "def show_cart(q)")})
+    assert not findings_for(repo.check(), "WC303")
