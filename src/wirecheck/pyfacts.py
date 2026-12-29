@@ -8,6 +8,7 @@ bodies, test assertions and give-up markers.
 from __future__ import annotations
 
 import ast
+import builtins
 import math
 import re
 from collections import Counter
@@ -1335,6 +1336,153 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bind(node.name, "")
     return {name: (next(iter(types)) if len(types) == 1 else "") for name, types in seen.items()}
+
+
+_BUILTIN_TYPES = ("list", "dict", "str", "tuple", "set", "frozenset", "int", "float", "bool", "bytes")
+# The attributes the real type has, read from the running interpreter rather than written down.
+_BUILTIN_ATTRS = {name: frozenset(dir(getattr(builtins, name))) for name in _BUILTIN_TYPES}
+
+
+def literal_type(value: ast.expr) -> str:
+    """The builtin type of a literal, or "" when the value is not one."""
+    if isinstance(value, ast.List | ast.ListComp):
+        return "list"
+    if isinstance(value, ast.Dict | ast.DictComp):
+        return "dict"
+    if isinstance(value, (ast.Set, ast.SetComp)):
+        return "set"
+    if isinstance(value, ast.Tuple):
+        return "tuple"
+    if isinstance(value, ast.JoinedStr):
+        return "str"
+    if isinstance(value, ast.Constant):
+        v = value.value
+        if isinstance(v, bool):
+            return "bool"
+        if isinstance(v, str):
+            return "str"
+        if isinstance(v, int):
+            return "int"
+        if isinstance(v, float):
+            return "float"
+        if isinstance(v, bytes):
+            return "bytes"
+    return ""
+
+
+def builtin_receiver_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
+    """Names of one scope whose value is a builtin of a known type.
+
+    A name counts only when it is bound exactly once in the scope, by a literal or by a
+    plain builtin annotation. Anything else (`x = other`, a second assignment, a loop
+    target, a `with` or an unpacking) makes the type unknown, so the checks stay silent.
+    """
+    bindings: dict[str, list[str]] = {}
+
+    def bind(name: str, typ: str) -> None:
+        bindings.setdefault(name, []).append(typ)
+
+    if func is not None:
+        params = func.args.posonlyargs + func.args.args + func.args.kwonlyargs
+        decos = {dotted(d) for d in func.decorator_list}
+        for i, a in enumerate(func.args.posonlyargs + func.args.args + func.args.kwonlyargs):
+            if (
+                i == 0
+                and self_type
+                and "staticmethod" not in decos
+                and a in params[: len(func.args.posonlyargs) + len(func.args.args)]
+            ):
+                continue  # `self` / `cls`
+            bind(a.arg, annotation_type(a.annotation))
+        for extra in (func.args.vararg, func.args.kwarg):
+            if extra is not None:
+                bind(extra.arg, "")
+    for node in _walk_own(body):
+        if isinstance(node, ast.Assign):
+            typ = literal_type(node.value)
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    bind(t.id, typ)
+                else:
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                            bind(n.id, "")
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            bind(node.target.id, annotation_type(node.annotation))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            for n in ast.walk(node.target):
+                if isinstance(n, ast.Name):
+                    bind(n.id, "")
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            for n in ast.walk(node.optional_vars):
+                if isinstance(n, ast.Name):
+                    bind(n.id, "")
+        elif isinstance(node, ast.NamedExpr) or isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            bind(node.target.id, "")
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bind(node.name, "")
+        elif isinstance(node, ast.Delete):
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name):
+                    bind(n.id, "")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bind((alias.asname or alias.name).split(".")[0], "")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for n in node.names:
+                bind(n, "")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(node.name, "")
+    # An annotation can be narrower than the values the code accepts: `proxy_url: str` that the
+    # body also tests with `isinstance(proxy_url, Pool)` is not a `str` for every call.
+    checked: set[str] = set()
+    for node in _walk_own(body):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("isinstance", "type")
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+        ):
+            checked.add(node.args[0].id)
+    return {
+        name: types[0]
+        for name, types in bindings.items()
+        if len(types) == 1 and types[0] in _BUILTIN_TYPES and name not in checked
+    }
+
+
+def builtin_attr_refs(
+    func: FunctionNode | None, body: list[ast.stmt], self_type: str = ""
+) -> list[tuple[str, str, int, str]]:
+    """(name, attr, line, builtin type) for `name.attr` that the builtin type cannot have."""
+    types = builtin_receiver_types(func, body, self_type)
+    guarded = {receiver for receiver, _ in guarded_members(body)}
+    risky: set[int] = set()  # lines inside a `try`: the access may be probed on purpose
+    for node in _walk_own(body):
+        if isinstance(node, ast.Try | ast.TryStar):
+            start, end = node.lineno, node.end_lineno or node.lineno
+            risky.update(range(start, end + 1))
+    out: list[tuple[str, str, int, str]] = []
+    for node in _walk_own(body):
+        if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
+            continue
+        if node.lineno in risky or node.attr.startswith("__"):
+            continue
+        if isinstance(node.value, ast.Name):
+            name = node.value.id
+            typ = types.get(name)
+            if typ is None or name in guarded:
+                continue
+        else:
+            typ = literal_type(node.value)  # `" a ".trim()`, `{}.has_key("a")`
+            if not typ:
+                continue
+            name = ast.unparse(node.value)[:40]
+        if node.attr in _BUILTIN_ATTRS[typ]:
+            continue
+        out.append((name, node.attr, node.lineno, typ))
+    return out
 
 
 def give_up_markers(text: str) -> list[str]:
