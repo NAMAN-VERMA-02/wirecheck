@@ -534,6 +534,54 @@ def test_wc102_removed_module_with_a_fallback(repo):
     assert not findings_for(repo.check(), "WC102")
 
 
+@pytest.mark.parametrize(
+    ("filename", "package"),
+    [
+        ("noxfile.py", "nox"),
+        ("tasks.py", "invoke"),
+        ("fabfile.py", "fabric"),
+        ("SConstruct", "SCons"),
+        ("conanfile.py", "conans"),
+        ("conanfile.py", "conan"),
+    ],
+)
+def test_wc102_silent_for_tool_file_imports(repo, filename, package):
+    repo.write({filename: f"import {package}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "package",
+    ["nox", "invoke", "fabric", "SCons", "conans", "conan"],
+)
+def test_wc102_tool_imports_checked_in_other_files(repo, package):
+    repo.write({"app/api.py": f"import {package}\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert package in f.message
+
+
+def test_wc102_tool_file_does_not_hide_unknown_packages(repo):
+    repo.write({"noxfile.py": "import fastjsonxyz_not_real\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "fastjsonxyz_not_real" in f.message
+
+
+def test_wc102_existing_tool_import_does_not_hide_new_import(repo):
+    repo.write({"noxfile.py": "import nox\n"}).commit()
+    repo.write({"app/api.py": "import nox\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.path == "app/api.py"
+    assert "nox" in f.message
+
+
+def test_wc102_tool_file_does_not_allow_other_tool_packages(repo):
+    repo.write({"noxfile.py": "import fabric\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "fabric" in f.message
+
+
 # WC103 ------------------------------------------------------------------------------
 def test_wc103_missing_module_attribute(repo):
     repo.write({"app/api.py": "from app import users\n\nusers.fetch_user(1)\n"})

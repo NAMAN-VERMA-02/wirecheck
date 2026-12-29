@@ -473,7 +473,20 @@ def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, 
     return f"`{info.name}` ({mod.path}:{info.line}) has no member `{attr}`", hint, f"{cls}.{attr}"
 
 
-_SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
+# Tools supply their own packages when loading these conventional files.
+_TOOL_FILE_PACKAGES = {
+    "setup.py": frozenset({"setuptools", "pkg_resources", "wheel"}),
+    "noxfile.py": frozenset({"nox"}),
+    "tasks.py": frozenset({"invoke"}),
+    "fabfile.py": frozenset({"fabric"}),
+    "SConstruct": frozenset({"SCons"}),
+    "conanfile.py": frozenset({"conans", "conan"}),
+}
+
+
+def _is_tool_supplied_package(path: str, top: str) -> bool:
+    """Whether the tool running this file supplies the imported package."""
+    return top in _TOOL_FILE_PACKAGES.get(PurePosixPath(path).name, ())
 
 
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
@@ -481,20 +494,18 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
     tops: set[str] = set()
     for m in ctx.index.by_path.values():
         changed = m.path in ctx.changes.changed_files
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
             top = imp.module.split(".")[0]
-            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+            if _is_tool_supplied_package(m.path, top):
                 continue
             tops.add(top)
     for m in ctx.index.scripts.values():
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if not imp.level and imp.module and m.path not in ctx.changes.changed_files:
                 top = imp.module.split(".")[0]
-                if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                if _is_tool_supplied_package(m.path, top):
                     continue
                 tops.add(top)
     return tops
@@ -557,7 +568,6 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
         too_new: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
@@ -565,8 +575,8 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
-            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
-                continue  # pip supplies setuptools/wheel for legacy setup.py builds
+            if _is_tool_supplied_package(m.path, top):
+                continue
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
