@@ -90,16 +90,16 @@ _STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
 # and are not distributed on PyPI in that form.
 _HOST_SUPPLIED_MODULES = frozenset(
     {
-        "bpy",          # Blender
-        "bmesh",        # Blender
-        "gdb",          # GDB
-        "lldb",         # LLDB
-        "idaapi",       # IDA Pro
-        "idc",          # IDA Pro
-        "maya",         # Autodesk Maya
-        "hou",          # SideFX Houdini
-        "unreal",       # Unreal Engine
-        "machine",      # MicroPython
+        "bpy",  # Blender
+        "bmesh",  # Blender
+        "gdb",  # GDB
+        "lldb",  # LLDB
+        "idaapi",  # IDA Pro
+        "idc",  # IDA Pro
+        "maya",  # Autodesk Maya
+        "hou",  # SideFX Houdini
+        "unreal",  # Unreal Engine
+        "machine",  # MicroPython
         "micropython",  # MicroPython
     }
 )
