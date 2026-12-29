@@ -434,7 +434,7 @@ def _has_dynamic_flask_routing(tree: ast.AST) -> bool:
             if isinstance(node.func, ast.Attribute) and node.func.attr == "Rule":
                 return True
         elif isinstance(node, ast.Return) and isinstance(node.value, ast.Call):
-            if isinstance(node.value.func, ast.Attribute) and node.value.func.attr in _FLASK_ROUTE_ATTRS:
+            if isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "route":
                 return True
     return False
 
