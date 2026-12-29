@@ -506,7 +506,7 @@ def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             if not (isinstance(node.func, ast.Name) and node.func.id in url_for_names):
                 continue
-            if not node.args or not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod.path, node.lineno)):
+            if not node.args or not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, node.lineno)):
                 continue
             target = _const_str(node.args[0])
             if target is None or "." in target or target in views:
