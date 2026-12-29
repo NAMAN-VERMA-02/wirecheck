@@ -28,10 +28,35 @@ class Target:
     is_method: bool = False
 
 
+_BUILTIN_SPECS = {
+    "len": ParamSpec(
+        positional=["obj"],
+        n_required=1,
+        posonly=1,
+    ),
+    "isinstance": ParamSpec(
+        positional=["obj", "classinfo"],
+        n_required=2,
+        posonly=2,
+    ),
+    "getattr": ParamSpec(
+        positional=["obj", "name", "default"],
+        n_required=2,
+        posonly=3,
+    ),
+    "sorted": ParamSpec(
+        positional=["iterable"],
+        n_required=1,
+        posonly=1,
+        kwonly=["key", "reverse"],
+    ),
+}
+
+
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
-    if sym is None or sym.params is None or not _signature_trusted(sym):
+    if sym is None or sym.params is None or not _signature_trusted(sym, mod):
         return None
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
 
@@ -107,9 +132,28 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for nc in m.name_calls:
         if not nc.call.checkable:
             continue
+
         target = resolve_name_call(idx, m, nc.callee)
+
+        if (
+            target is None
+            and m.language == "python"
+            and nc.callee in _BUILTIN_SPECS
+            and nc.callee not in m.bound_names
+            and not m.has_star_import
+        ):
+            target = Target(
+                label=nc.callee,
+                spec=_BUILTIN_SPECS[nc.callee],
+                skip_first=False,
+                mode="call",
+                sym=None,
+                fq=f"builtins.{nc.callee}",
+            )
+
         if target is not None:
             yield nc.call, target
+
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
@@ -140,15 +184,15 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
 
 
-def _is_dataclasses_replace(m: Module, callee: str) -> bool:
-    """`callee` names `dataclasses.replace` through this module's imports."""
-    head, _, rest = callee.partition(".")
+def _names(m: Module, written: str, target: str) -> bool:
+    """`written` names `target` (`module.attribute`) through this module's imports."""
+    head, _, rest = written.partition(".")
     for imp in m.imports:
         if imp.alias != head or imp.level:
             continue
         if imp.name is None:
-            return f"{imp.module}.{rest}" == "dataclasses.replace"
-        return not rest and (imp.module, imp.name) == ("dataclasses", "replace")
+            return f"{imp.module}.{rest}" == target
+        return not rest and f"{imp.module}.{imp.name}" == target
     return False
 
 
@@ -156,7 +200,7 @@ def _replace_calls(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, str
     """(call, class fq, label) for `dataclasses.replace(obj, ...)` and `obj._replace(...)` on a typed `obj`."""
     idx = ctx.index
     for nc in m.name_calls:
-        if nc.arg_type and nc.call.checkable and _is_dataclasses_replace(m, nc.callee):
+        if nc.arg_type and nc.call.checkable and _names(m, nc.callee, "dataclasses.replace"):
             cls = idx.resolve_type(m, nc.arg_type)
             if cls is not None:
                 yield nc.call, cls, f"dataclasses.replace({cls.rsplit('.', 1)[-1]}, ...)"
@@ -250,7 +294,7 @@ def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec 
                     continue
                 old_spec = old_info.methods.get(name) if old_info else None
                 old_sym = base.symbols.get(f"{cls}.{name}")
-                if old_spec is None or old_sym is None or not _signature_trusted(old_sym):
+                if old_spec is None or old_sym is None or not _signature_trusted(old_sym, base):
                     continue
                 changed[f"{m.name}.{cls}.{name}"] = sym, old_spec, old_kind
     return changed
@@ -492,10 +536,145 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
     )
 
 
+def _async_changes(ctx: CheckContext) -> dict[str, Symbol]:
+    """fq of every callable that became async, or stopped being async -> its new symbol."""
+    out: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or base.parse_error:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if old is None or old.params is None or sym.params is None:
+                continue
+            became_async = sym.call_result == "coroutine" and old.call_result in ("value", "")
+            no_longer = sym.call_result == "value" and old.call_result == "coroutine" and _signature_trusted(old)
+            if became_async or no_longer:
+                out[f"{m.name}.{qual}"] = sym
+    return out
+
+
+def _may_dispatch_elsewhere(idx: ProjectIndex, cls: str, name: str, call_result: str) -> bool:
+    """An object of class `cls` may have another `name`: one that a subclass defines or that is set from outside."""
+    if name in idx.foreign_attr_stores:
+        return True
+    for child in idx.descendants(cls):
+        mod, info = idx.class_info(child)  # type: ignore[misc]
+        if name in info.own_members():
+            sym = mod.symbols.get(f"{info.name}.{name}")
+            if sym is None or sym.call_result != call_result:
+                return True
+    return False
+
+
+def _calls_of(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target, str]]:
+    """(call, target, class of the receiver or "") for every call of these names, whatever its arguments."""
+    idx = ctx.index
+    aliases = {imp.alias for imp in m.imports if imp.name in names}  # `from app.store import load as fetch`
+    for nc in m.name_calls:
+        known = nc.callee in aliases or nc.callee.rsplit(".", 1)[-1] in names
+        if known and (target := resolve_name_call(idx, m, nc.callee)):
+            yield nc.call, target, ""
+    for acc in m.member_accesses:
+        if acc.call is None or acc.attr not in names:
+            continue
+        cls = idx.resolve_type(m, acc.type_expr)
+        if cls is not None and (target := _method_target(idx, cls, acc.attr, via_instance=True)):
+            yield acc.call, target, cls
+
+
+def _async_callers(ctx: CheckContext) -> Iterator[Finding]:
+    """Old calls that do not await a function that became async, or await one that no longer is."""
+    changed = _async_changes(ctx)
+    if not changed:
+        return
+    wanted = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        for call, target, cls in _calls_of(ctx, m, wanted):
+            sym = changed.get(target.fq)
+            if sym is None or call.expects_error or ctx.is_new_line(m, call.line):
+                continue
+            wrong_use = "value" if sym.call_result == "coroutine" else "await"
+            if call.result_use != wrong_use:
+                continue
+            if cls and _may_dispatch_elsewhere(ctx.index, cls, sym.name, sym.call_result):
+                continue
+            where = f"({sym.path}:{sym.line})"
+            if wrong_use == "value":
+                message = f"`{target.label}` is now async {where}, but this call does not await it"
+                hint = (
+                    f"Write `await {target.label}(...)`; outside an async function, `asyncio.run({target.label}(...))`. "
+                    "Or keep it a plain function."
+                )
+            else:
+                message = f"`{target.label}` is no longer async {where}, but this call still awaits it"
+                hint = "Remove the `await`, or keep it an `async def`."
+            yield finding("WC202", Severity.ERROR, m, call.line, message, hint, target.fq)
+
+
+_CONTEXT_DECORATORS = {"with": "contextlib.contextmanager", "async with": "contextlib.asynccontextmanager"}
+
+
+def _lost_context_managers(ctx: CheckContext) -> dict[str, tuple[Symbol, str, str]]:
+    """fq -> (new symbol, statement that worked, decorator as written) for a bare generator that was a manager."""
+    out: dict[str, tuple[Symbol, str, str]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            # Any other decorator may turn the generator back into a context manager.
+            if old is None or not sym.is_generator or not set(sym.decorators) <= {"staticmethod", "classmethod"}:
+                continue
+            cls, _, name = qual.rpartition(".")
+            if cls and (
+                name in ctx.index.foreign_attr_stores
+                or _known_dispatch_owner(ctx.index, f"{m.name}.{cls}", name, _METHOD_KINDS) is None
+            ):
+                continue
+            for statement, decorator in _CONTEXT_DECORATORS.items():
+                for written in old.decorators:
+                    if _names(base, written, decorator):
+                        out[f"{m.name}.{qual}"] = sym, statement, written
+    return out
+
+
+def _lost_context_manager_uses(ctx: CheckContext) -> Iterator[Finding]:
+    changed = _lost_context_managers(ctx)
+    if not changed:
+        return
+    names = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        written = names | {imp.alias for imp in m.imports if imp.name in names}  # `import session as s`
+        for call, target in _call_targets_filtered(ctx, m, written, any_arguments=True):
+            if target.fq not in changed or ctx.is_new_line(m, call.line):
+                continue
+            sym, statement, decorator = changed[target.fq]
+            if call.with_statement != statement:
+                continue
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{target.label}` lost `@{decorator}`, so this `{statement}` raises TypeError",
+                f"Put `@{decorator}` back, or change this `{statement}`. Now: "
+                f"{signature_hint(target.label, _display_spec(target), sym)}",
+                target.fq,
+            )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: callers broken by a change of signature or a property/method conversion."""
+    """WC202: callers broken by a new signature, to or from async, a property/method change or a lost context manager."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
+    yield from _async_callers(ctx)
+    yield from _lost_context_manager_uses(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
@@ -533,15 +712,22 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
-def _call_targets_filtered(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target]]:
+def _call_targets_filtered(
+    ctx: CheckContext, m: Module, names: set[str], any_arguments: bool = False
+) -> Iterator[tuple[CallSite, Target]]:
+    """Calls of these names. `any_arguments` keeps calls with `*args`, whose fit cannot be checked."""
+
+    def wanted(call: CallSite) -> bool:
+        return call.checkable or (any_arguments and not call.expects_error)
+
     idx = ctx.index
     for nc in m.name_calls:
-        if nc.call.checkable and nc.callee.rsplit(".", 1)[-1] in names:
+        if wanted(nc.call) and nc.callee.rsplit(".", 1)[-1] in names:
             target = resolve_name_call(idx, m, nc.callee)
             if target is not None:
                 yield nc.call, target
     for acc in m.member_accesses:
-        if acc.call is not None and acc.call.checkable and acc.attr in names:
+        if acc.call is not None and wanted(acc.call) and acc.attr in names:
             cls = idx.resolve_type(m, acc.type_expr)
             if cls is not None:
                 target = _method_target(idx, cls, acc.attr, via_instance=True)
@@ -577,10 +763,64 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203: calls to methods that the change deleted or renamed."""
+    idx = ctx.index
+    gone: dict[str, dict[str, str]] = {}  # method name -> {class_fq: new_method_name or ""}
+    for path in ctx.changes.changed_files:
+        m = idx.module_at(path)
+        if m is None or m.parse_error or not m.importable:
+            continue
+        for s in ctx.removed_symbols(path):
+            if "." not in s.qualname or s.kind != "method":
+                continue
+            cls_qname, _, method_name = s.qualname.rpartition(".")
+            cls_fq = f"{m.name}.{cls_qname}"
+            if idx.class_has_member(cls_fq, method_name) is not False:
+                continue
+            new_qual = ctx.renamed_to(path, s)
+            new_name = new_qual.rsplit(".", 1)[-1] if new_qual.rpartition(".")[0] == cls_qname else ""
+            gone.setdefault(method_name, {})[cls_fq] = new_name
+    if not gone:
+        return
+    for m in idx.every_module():
+        if m.parse_error:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for acc in m.member_accesses:
+            if acc.call is None or acc.call.expects_error or acc.attr not in gone or ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or idx.class_has_member(cls, acc.attr) is not False:
+                continue
+            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+                continue
+            owners = gone[acc.attr]
+            owner = cls if cls in owners else next((b for b in _ancestors(idx, cls) if b in owners), None)
+            if owner is None or (acc.line, acc.attr) in reported:
+                continue
+            reported.add((acc.line, acc.attr))
+            yield _dangling(m, acc.line, owner, acc.attr, owners[owner])
+
+
+def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is not None and base.kind == "class":
+                yield base.fq
+                todo.append(base.fq)
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols and modules that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
     yield from _still_started(ctx)
+    yield from _dangling_methods(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:

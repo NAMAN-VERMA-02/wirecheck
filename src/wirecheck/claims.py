@@ -149,12 +149,25 @@ _NEVER_TESTS = re.compile(
 _SHELL_EDIT = re.compile(
     r"\b(?:sed|perl)\s+-\w*i|\bgit\s+apply\b|\bpatch\s+-|\b(?:set|add)-content\b|\bout-file\b", re.I
 )
+# Commands that change files in a way that `_SHELL_EDIT` and `_written` do not tell.
+_MOVES_FILES = re.compile(
+    r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+(?:stash\b(?!\s+(?:list|show|drop|clear))|(?:checkout|switch)\b(?!\s+-[bc]\b)|"
+    r"(?:restore|reset|pull|merge|rebase|cherry-pick|revert|am|clean|rm|mv)\b)|"
+    r"(?:^|[;&|(\n])\s*(?:sudo\s+)?(?:rm|mv|cp|rsync|del|(?:remove|move|copy|rename)-item)\s",
+    re.I,
+)
+_STASH = re.compile(r"\bgit\b[^;&|\n]*\sstash\b(?!\s+(?:list|show|drop|clear|pop|apply))")
 _INSTALLS = {"install", "add", "sync", "lock", "uninstall", "remove", "ci"}
 _PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun", "uv", "poetry", "pipenv", "pdm", "cargo", "apt", "apt-get", "brew"}
 _RUN_PREFIXES = {"uv", "poetry", "pipenv", "pdm", "hatch", "pixi", "rye"}
 _SHELL_TOOLS = {"Bash", "PowerShell"}
 # Tools that can run a test suite where this transcript does not show it.
 _DELEGATES = re.compile(r"^(?:Task|Agent)$|^mcp__.*(?:run|exec|shell|bash|terminal|command|test)", re.I)
+# Claude Code keeps the log of each `Task`/`Agent` subagent next to the session's own log, and the hand-off's result
+# names it. A subagent that runs in the background reports back later in a `<task-notification>`.
+_AGENT_ID = re.compile(r"[\w-]{1,128}")
+_NOTICE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
+_TASK_ID = re.compile(r"<task-id>([\w-]+)</task-id>")
 _PARTIAL_OPTIONS = {"-k", "-m", "--lf", "--last-failed", "--testNamePattern", "-run", "--filter"}
 _ONE_TEST_FILE = re.compile(r"::|(?:^|[/\\])(?:test_[^/\\]*|[^/\\]*_test)\.(?:py|go)$|\.(?:test|spec)\.[cm]?[jt]sx?$")
 # Prose never makes a test run stale. Agents often update the README or changelog last.
@@ -402,8 +415,156 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
     return read_task(path)[:3]
 
 
+def _edited_path(given: dict) -> str:
+    return str(given.get("file_path") or given.get("path") or given.get("notebook_path") or "")
+
+
+def subagent_log(session: str | Path, agent: str) -> Path:
+    """Where Claude Code writes the log of one subagent of a session."""
+    return Path(session).with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
+
+
+def handoff(entry: dict, given: object) -> tuple[str, str, str | None] | None:
+    """How a `Task`/`Agent` hand-off ran ("completed", or "async_launched" in the background), the id of its log and
+    the folder it was started from (None for a worktree of its own), or None when no log can show what it ran."""
+    result = entry.get("toolUseResult")
+    if not isinstance(result, dict) or not isinstance(given, dict):
+        return None
+    agent, status = result.get("agentId"), result.get("status")
+    if not isinstance(agent, str) or not _AGENT_ID.fullmatch(agent) or status not in ("completed", "async_launched"):
+        return None
+    apart = given.get("isolation") or result.get("worktreePath")
+    return status, agent, None if apart else str(entry.get("cwd") or "")
+
+
+def finished(entry: dict) -> list[tuple[str, bool]]:
+    """The background tasks that a log entry reports as finished, and whether each completed.
+
+    Claude Code logs the report when the task ends (`queue-operation`), and again when it is handed to the agent:
+    as a message of its own, or attached to the agent's turn when it was busy.
+    """
+    kind, text = entry.get("type"), None
+    if kind == "queue-operation":
+        text = entry.get("content")
+    elif kind == "attachment" and isinstance(attached := entry.get("attachment"), dict):
+        text = attached.get("prompt") or attached.get("content")
+    elif kind == "user" and isinstance(msg := entry.get("message"), dict):
+        text = msg.get("content")
+        if not isinstance(text, str) or not text.lstrip().startswith("<task-notification>"):
+            return []  # a prompt that quotes a report is still a prompt
+    if not isinstance(text, str):
+        return []
+    return [
+        (task.group(1), "<status>completed</status>" in notice.group(1))
+        for notice in _NOTICE.finditer(text)
+        if (task := _TASK_ID.search(notice.group(1)))
+    ]
+
+
+def moves_files(command: str) -> bool:
+    """Whether a command changes files without writing them itself, such as `git checkout -- a.py` or `rm a.py`."""
+    from .trust import _bare
+
+    return bool(_MOVES_FILES.search(_bare(command)))
+
+
+def settled(session: str | Path, agent: str, folder: str | None) -> bool:
+    """Whether the test runs in a subagent's log tell about the files that it left in `folder`.
+
+    Not when it worked in another folder (a worktree, which an agent's own definition can ask for), when its log is
+    cut off, when a subagent of its own was left running, or when it moved files after a test or stashed them.
+    """
+    if folder is None:
+        return False
+    try:
+        lines = subagent_log(session, agent).read_text(encoding="utf-8-sig", errors="replace").split("\n")
+    except OSError:
+        return False
+    began, tested = "", False
+    for raw in map(str.strip, lines):
+        if not raw:
+            continue
+        if not raw.endswith("}"):
+            return False
+        if began and '"tool_use"' not in raw and '"async_launched"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(entry, dict):
+            continue
+        began = began or str(entry.get("cwd") or "")
+        if folder and began and began != folder:
+            return False
+        result, msg = entry.get("toolUseResult"), entry.get("message")
+        if isinstance(result, dict) and result.get("status") == "async_launched":
+            return False
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") not in _SHELL_TOOLS:
+                continue
+            given = b.get("input")
+            command = str(given.get("command") or "") if isinstance(given, dict) else ""
+            if _STASH.search(command) or (tested and moves_files(command)):
+                return False
+            tested = tested or bool(_test_command(command))
+    return True
+
+
+def quiet_subagent(session: str | Path, agent: str) -> bool:
+    """Whether a subagent's own log shows a read-only run: no code edit, no command that changes files or may be a
+    test, and no subagent of its own. Another subagent running at the same time then cannot change what tests show."""
+    try:
+        lines = subagent_log(session, agent).read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return False
+    from .trust import _written
+
+    for raw in lines:
+        if '"tool_use"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or not isinstance(given := b.get("input"), dict):
+                continue
+            name, command = str(b.get("name")), str(given.get("command") or "")
+            if (
+                (name in _EDIT_TOOLS and not _edited_path(given).lower().endswith(_PROSE))
+                or (
+                    name in _SHELL_TOOLS
+                    and (
+                        _SHELL_EDIT.search(command)
+                        or _written(command)
+                        or moves_files(command)
+                        or _test_command(command)
+                    )
+                )
+                or _DELEGATES.search(name)
+            ):
+                return False
+    return True
+
+
 def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None]:
     """Read the last task in one pass. Incomplete logs cannot prove that no tests or linters ran."""
+    return _read_task(path)[:4]
+
+
+def _read_task(
+    path: str | Path, nested: bool = False
+) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None, bool, int]:
+    """`read_task`, plus whether a command may have edited files and how many prompts the log holds.
+
+    A subagent's log is read the same way (`nested`), and its test runs count as runs of this session at the point
+    where it finished, if nothing else that could change what tests show happened while it ran. Its own hand-offs
+    stay unknown.
+    """
     from .trust import _written
 
     report = ""
@@ -415,7 +576,55 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
-    shell_edit = -1
+    prompts = 0
+    shell_edit: float = -1
+    handoffs: dict[str, tuple[int, dict]] = {}  # tool use id -> (line, what the `Task`/`Agent` call was given)
+    open_calls: set[str] = set()  # tool use ids of `Task`/`Agent` calls without an answer yet
+    acting: set[str] = set()  # tool use ids of this session's edits, tests and other commands that change files
+    waiting: dict[str, tuple[str, int, str | None]] = {}  # agent id -> (tool use id, line, folder) while it runs
+    spans: dict[str, list] = {}  # agent id -> [line it started, line it finished or None]
+    answered: set[str] = set()  # finished; a later report about them is not a prompt either
+    activity: list[float] = []  # lines where this session edited or ran something that may be a test, in any task
+    quiet: dict[str, bool] = {}
+    delegated: list[tuple[float, TestRun]] = []
+    sub_edit = sub_checked_edit = -1.0
+
+    def alone(agent: str, start: int, end: int) -> bool:
+        """Whether no other subagent that may have edited or run tests was running between `start` and `end`."""
+        if open_calls:  # one that runs in the foreground, and whose log is not known before it answers
+            return False
+        for other, (began, ended) in spans.items():
+            if other != agent and began < end and (ended is None or ended > start):
+                if other not in quiet:
+                    quiet[other] = quiet_subagent(path, other)
+                if not quiet[other]:
+                    return False
+        return True
+
+    def adopt(tid: str, agent: str, at: int, folder: str | None) -> None:
+        """Count the test runs in a subagent's own log as runs of this session, made where its answer arrived."""
+        nonlocal shell_edit, sub_edit, sub_checked_edit
+        if not settled(path, agent, folder):
+            return
+        try:
+            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts = _read_task(subagent_log(path, agent), True)
+        except OSError:
+            return  # no log: what it ran stays unknown
+        if sub_runs is None or sub_prompts != 1:  # a resumed subagent may have run more after it answered
+            return
+        calls.pop(tid, None)
+        if sub_runs or sub_edits or sub_shell_edit:
+            activity.append(at)
+        # Runs before the subagent's own last edit stay stale, and its edits make the runs before them stale.
+        delegated.extend((at if run.after_last_edit else at - 1, run) for run in sub_runs)
+        paths = [f.path.lower() for f in sub_edits]
+        if any(not p.endswith(_PROSE) for p in paths):
+            sub_edit = max(sub_edit, at - 0.5)
+        if any(p.endswith(_CHECKED_FILES) for p in paths):
+            sub_checked_edit = max(sub_checked_edit, at - 0.5)
+        if sub_shell_edit:
+            shell_edit = max(shell_edit, at - 0.5)
+
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
         for i, raw in enumerate(stream):
             if not raw.strip():
@@ -425,7 +634,24 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
             except json.JSONDecodeError:
                 incomplete = True
                 continue
-            if not isinstance(entry, dict) or not isinstance(msg := entry.get("message"), dict):
+            if not isinstance(entry, dict):
+                continue
+            if (waiting or answered) and (done := [d for d in finished(entry) if d[0] in waiting or d[0] in answered]):
+                # A subagent that ran in the background has finished. That is not a new task from the user.
+                for agent, completed in done:
+                    if agent not in waiting:
+                        continue
+                    tid, start, folder = waiting.pop(agent)
+                    answered.add(agent)
+                    spans[agent][1] = i
+                    # An edit or test run here, or by another subagent, while it ran may come before or after its tests.
+                    busy = any(pos >= start for pos in activity) or not alone(agent, start, i)
+                    # Until its log says otherwise, it may have run the tests up to now, after what was done meanwhile.
+                    calls[tid], checks[tid] = (i, "Agent", False, False), (i, {"maybe": (False, False)})
+                    if completed and not busy:
+                        adopt(tid, agent, i, folder)
+                continue
+            if not isinstance(msg := entry.get("message"), dict):
                 continue
             role, content = entry.get("type"), msg.get("content")
             blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
@@ -438,12 +664,19 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
                     isinstance(content, str)
                     or (
                         any(b.get("type") == "text" for b in blocks)
-                        and not any(b.get("type") == "tool_result" for b in blocks)
+                        and (
+                            not any(b.get("type") == "tool_result" for b in blocks)
+                            or (nested and not has_prompt)  # a forked subagent's log starts with its task
+                        )
                     )
                 )
             ):
                 has_prompt = True
+                prompts += 1
                 report, incomplete = "", False
+                delegated.clear()
+                sub_edit = sub_checked_edit = -1.0
+                open_calls.clear()  # interrupted
                 changes.clear()
                 calls.clear()
                 results.clear()
@@ -471,26 +704,61 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
                         continue
                     if name in _EDIT_TOOLS:
                         changes.append((i, tid, inp))
+                        if not _edited_path(inp).lower().endswith(_PROSE):
+                            activity.append(i)
+                            acting.add(tid)
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
                         if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
+                            activity.append(i)
+                            acting.add(tid)
                         if cmd := _test_command(command):
                             calls[tid] = (i, *cmd)
+                            activity.append(i)
+                            acting.add(tid)
+                        if tid not in acting and moves_files(command):
+                            activity.append(i)
+                            acting.add(tid)
                         if tools := _check_commands(command):
                             checks[tid] = (i, tools)
                     elif _DELEGATES.search(name):
                         calls[tid] = (i, name, False, False)
                         checks[tid] = (i, {"maybe": (False, False)})
+                        if name in ("Task", "Agent") and not nested:
+                            handoffs[tid] = (i, inp)
+                            open_calls.add(tid)
+                        else:
+                            activity.append(i)
                     elif re.search(r"diagnostic|lint|type_?check", name, re.I):  # an editor's own type checker
                         checks[tid] = (i, {"maybe": (False, False)})
                 elif c.get("type") == "tool_result":
                     tid = str(c.get("tool_use_id") or "")
+                    open_calls.discard(tid)
+                    if tid in acting:  # it may have ended while a subagent was running
+                        activity.append(i)
                     if c.get("is_error"):
                         failed_edits.add(tid)
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
+                    elif (
+                        tid in calls
+                        and tid in handoffs
+                        and not c.get("is_error")
+                        and sum(b.get("type") == "tool_result" for b in blocks) == 1  # the entry's result is this one's
+                        and (how := handoff(entry, handoffs[tid][1]))
+                    ):
+                        start = handoffs[tid][0]
+                        if how[0] == "completed":
+                            spans[how[1]] = [start, i]
+                            if not any(pos >= start for pos in activity) and alone(how[1], start, i):
+                                adopt(tid, how[1], i, how[2])
+                        else:
+                            spans[how[1]] = [start, None]
+                            waiting[how[1]] = (tid, start, how[2])
+                    elif tid in handoffs and tid in calls:  # no log of this session shows what it did
+                        activity.append(i)
                     if tid in checks:
                         check_output[tid] = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
     edits: dict[str, FileDiff] = {}
@@ -498,7 +766,7 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
     for pos, tid, inp in changes:
         if tid in failed_edits:
             continue
-        p = str(inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or "")
+        p = _edited_path(inp)
         if not p.lower().endswith(_PROSE):
             last_edit = pos
         if not p or p.lower().endswith(_CHECKED_FILES):
@@ -517,9 +785,12 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
                 fd.overwritten = True
             if isinstance(edit.get("old_string"), str):
                 fd.removed.extend(edit["old_string"].splitlines())
+    last_edit = max(last_edit, sub_edit)
+    last_checked_edit = max(last_checked_edit, sub_checked_edit)
+    found = [(pos, cmd, results.get(tid), partial) for tid, (pos, cmd, _, partial) in calls.items()]
+    found += [(pos, run.command, run.ok, run.partial) for pos, run in delegated]
     runs = []
-    for tid, (pos, cmd, _, partial) in calls.items():
-        ok = results.get(tid)
+    for pos, cmd, ok, partial in sorted(found, key=lambda run: run[0]):
         if ok and pos < shell_edit:
             ok = None
         runs.append(TestRun(cmd, ok, pos > last_edit, partial))
@@ -527,13 +798,18 @@ def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | No
     return (
         report,
         list(edits.values()),
-        None if incomplete or (not has_prompt and not calls) else runs,
+        None if incomplete or (not has_prompt and not found) else runs,
         None if incomplete or (not has_prompt and not check_runs) else check_runs,
+        shell_edit >= 0,
+        prompts,
     )
 
 
 def _check_runs(
-    checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]], output: dict[str, str], last_edit: int, shell_edit: int
+    checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]],
+    output: dict[str, str],
+    last_edit: float,
+    shell_edit: float,
 ) -> list[CheckRun]:
     runs: list[CheckRun] = []
     for tid, (pos, tools) in checks.items():
@@ -558,7 +834,7 @@ def _check_runs(
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option
+    kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -627,8 +903,11 @@ _STOP_WORDS = re.compile(
     re.IGNORECASE,
 )
 _TESTS_PASS = re.compile(
-    r"\b(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+(now\s+)?(pass(es|ed|ing)?|are\s+passing|succeed\w*|"
-    r"(are\s+)?green)\b|\btest suite pass\w*|\bpytest pass\w*|\ball checks pass\w*",
+    r"\b(all\s+)?((?:(?P<passed>\d+)\s+of\s+)?(?P<total>\d+)\s+)?(unit\s+|existing\s+)?tests?\s+"
+    r"(now\s+)?(pass(es|ed|ing)?|are\s+(all\s+)?passing|succeed\w*|(are\s+(now\s+)?)?green)\b"
+    r"|\btest suite (pass\w*|is green\b)|\bpytest pass\w*|\ball checks pass\w*"
+    r"|\btests:\s*\d+\s+passed,\s*0\s+failed\b"
+    r"|\btests\s+and\s+they\s+all\s+pass\b",
     re.IGNORECASE,
 )
 _COMPAT = re.compile(
@@ -656,6 +935,7 @@ _DEP_VERB = (
     r"bump(?:s|ed|ing)?|downgrad(?:e|es|ed|ing)|pinn?(?:s|ed|ing)?)"
 )
 _DEP_VER = r"v?(\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?)"
+_DEP_VER_TOKEN = re.compile(r"(?<![\w.])v?\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.]+)?(?![\w.])")
 _DEP_CLAIM = re.compile(
     rf"\b({_DEP_VERB})\s+"
     r"`?(@?[A-Za-z0-9][A-Za-z0-9_./-]*)`?\s+"
@@ -665,6 +945,16 @@ _DEP_CLAIM = re.compile(
 )
 _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
 _SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
+# "Bumped the version to 1.2.0": the project's own version, not a package's.
+# "Bumped the version from 1.1.0 to 1.2.0" names the old number first, and its
+# dots end a plain [^.;:] search, so the from-clause is matched as a whole.
+_BUMP_VERSION = re.compile(
+    r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
+    r"[^.;:\n]{0,30}?\bversion\b"
+    r"(?:[^.;:\n]{0,10}?\bfrom\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?)?"
+    r"[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
+    re.IGNORECASE,
+)
 _NON_PACKAGES = {
     "version",
     "project",
@@ -824,6 +1114,17 @@ _CHECK_SCOPE = re.compile(
 )
 
 
+def _version_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that the project's own version was raised to a number."""
+    out: list[Claim] = []
+    for m in _BUMP_VERSION.finditer(st):
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", st[: m.start()])[-1]
+        if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:never|neither|nor)\b", clause, re.I)):
+            continue
+        out.append(Claim("version", no, st, verb="bump", target=m.group(1)))
+    return out
+
+
 def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     """Claims that ruff, mypy, "lint" or "type checks" passed. "No type errors" is not a negation."""
     if re.search(r"`ruff clean`", st, re.I):  # a command that empties its cache
@@ -912,13 +1213,15 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         # Dependency claims handle negation per match so a negated second claim doesn't drop the first.
         for dep_claim in _dep_claims_in(no, st, negation=negation):
             add(dep_claim)
+        for version_claim in _version_claims_in(no, st, negation=negation):
+            add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
-        if _TESTS_PASS.search(st):
+        if any(m["passed"] is None or m["passed"] == m["total"] for m in _TESTS_PASS.finditer(st)):
             add(Claim("tests_pass", no, st))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:
@@ -1652,6 +1955,16 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if re.search(rf"(?<![\w-]){name}(?![\w-])", ev.added_text()):
             return Verdict(claim, "unknown", f"`{claim.target}` may be built from a name in the change")
         return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
+    if claim.kind == "version":
+        pattern = re.compile(rf"(?<![\w.])v?{re.escape(claim.target)}(?![\w.])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        others = sorted({v for v in _DEP_VER_TOKEN.findall(ev.added_text()) if v != claim.target})
+        hint = f"; the change adds {', '.join(f'`{v}`' for v in others[:3])}" if others else ""
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change" + hint)
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
         paths = "\n".join(f.path for f in files)
@@ -1720,6 +2033,7 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
 
 _LABEL = {
     "cli_option": "CLI option claim",
+    "version": "the version was raised",
     "tests": "tests were added",
     "docs": "documentation was updated",
     "file": "a file was changed",
@@ -1752,6 +2066,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"symbol:{claim.verb}:{claim.target}"
     if claim.kind == "cli_option":
         return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "version":
+        return f"version:{claim.target}"
     if claim.kind == "dependency":
         pkg = claim.target if _is_go_module(claim.target) else normalise(claim.target)
         return f"dependency:{pkg}@{claim.target2}"

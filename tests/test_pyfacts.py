@@ -335,6 +335,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# left as an exercise", "you would implement"),
         ("# ... (unchanged)", "rest unchanged"),
         ("# quick hack until the API is ready", "XXX/HACK"),
+        ("# simulate the API call", "simulate the API call"),
+        ("# Simulating the request", "simulate the API call"),
+        ("return 42  # temporary workaround", "temporary workaround"),
+        ("# Temporary fix", "temporary workaround"),
         ("# TBD", "TBD"),
         ("# tbd: decide the retry count", "TBD"),
         ("# stubbed out", "stubbed out"),
@@ -379,6 +383,9 @@ def test_give_up_markers(text, label):
         "# The left-hand exercise builds shoulder strength",
         "the value is unchanged",
         "# The quick hackathon starts tomorrow",
+        "# simulate the market for 30 days",
+        "# temporary file",
+        "# temporary fixture",
         "# TBDMS ether protects the alcohol",
         "# tbd_count = 3",
         "# the network layer is stubbed in tests",
@@ -389,6 +396,9 @@ def test_give_up_markers(text, label):
         "# the real call goes through the proxy",
         "# the real call would go through the proxy",
         "# skipping validation is allowed for admins",
+        "# your code here runs in a sandbox",
+        "# if your code here raises, the hook retries",
+        "# skip validation for now-deleted rows",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
@@ -448,6 +458,27 @@ def test_test_special_casing_is_detected():
     )
     lines = [mk.line for mk in m.markers if mk.kind == "test-special-case"]
     assert 5 in lines and 7 in lines
+
+
+def test_sys_modules_get_test_special_casing():
+    m = parse(
+        """
+        import sys
+
+        def check():
+            if sys.modules.get("pytest"):
+                return 1
+            if sys.modules.get("unittest"):
+                return 2
+            if sys.modules.get("yaml"):
+                return 3
+            return 0
+        """
+    )
+    lines = [mk.line for mk in m.markers if mk.kind == "test-special-case"]
+    assert 5 in lines
+    assert 7 in lines
+    assert 9 not in lines
 
 
 def test_foreign_attribute_stores_are_recorded():

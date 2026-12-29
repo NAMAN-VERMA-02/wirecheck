@@ -207,6 +207,98 @@ def test_staged_check_reads_utf16_requirements_and_includes(tmp_path):
     assert f.symbol == "third_fake_pkg"
 
 
+def test_pixi_dependencies_from_pixi_toml(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [dependencies]
+                polars = "1.*"
+
+                [pypi-dependencies]
+                rich = "*"
+
+                [feature.test.dependencies]
+                pytest = "*"
+
+                [feature.lint.pypi-dependencies]
+                ruff = ">=0.6"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "rich", "pytest", "ruff"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependencies_from_target_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [target.linux-64.dependencies]
+                numpy = "*"
+
+                [feature.gpu.target.linux-64.pypi-dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"numpy", "cupy"} <= names
+
+
+def test_pixi_dependencies_from_host_and_build_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [host-dependencies]
+                python = "3.12.*"
+
+                [build-dependencies]
+                cmake = "*"
+
+                [package.run-dependencies]
+                rich = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"python", "cmake", "rich"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependencies_from_pyproject_tool_pixi(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.pixi.dependencies]
+                polars = "1.*"
+
+                [tool.pixi.pypi-dependencies]
+                rich = "*"
+
+                [tool.pixi.feature.gpu.dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "rich", "cupy"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependency_is_not_reported_as_undeclared(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "pixi.toml": '[dependencies]\nfirst_fake_pkg = "1.*"\n'})
+    repo.commit()
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\n"})
+    repo.git("add", "-A")
+    (f,) = findings_for(repo.check(staged=True), "WC102")
+    assert f.symbol == "second_fake_pkg"
+
+
 @pytest.mark.parametrize(("manifest", "prefix"), [("pyproject.toml", "tool.hatch."), ("hatch.toml", "")])
 def test_hatch_dependencies_from_all_environments(tmp_path, manifest, prefix):
     write(

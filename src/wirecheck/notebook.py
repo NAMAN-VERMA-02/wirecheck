@@ -28,6 +28,19 @@ _MAGIC_RE = re.compile(r"(\s*)(?:[%!?].*|\S.*\?\s*)")  # `%cd x`, `!ls`, `?obj`,
 _MAGIC_VALUE_RE = re.compile(r"([^=]+=\s*)[%!].*")  # `files = !ls`
 # The notebook writes a module or fetches another project, so its imports may find code that is not in this one.
 _BRINGS_CODE_RE = re.compile(r"^[ \t]*%%(?:writefile|file)\b.*\.py\b|^[^#\n]*\bgit\s+clone\b", re.M)
+# These can bind names that no line of the notebook shows.
+_BRINGS_NAMES_RE = re.compile(
+    r"^\s*%(?:run|pylab|load|loadpy|macro|recall|rep|rerun)\b|^\s*%store\s+-r\s*$|"
+    r"\brun_line_magic\(\s*['\"](?:run|pylab|store)\b|\bmagic\(\s*['\"]%?(?:run|pylab|store)\b",
+    re.M,
+)
+# Lines without Python that bind nothing: `!ls`, `obj?`, `%timeit f()`; and cells in another language, whose first
+# line may still name a variable for the output.
+_BINDS_NOTHING_RE = re.compile(r"\s*(?:[!?].*|%timeit\b.*|[^=]*\?\s*)")
+_OTHER_LANGUAGE_RE = re.compile(
+    r"%%(?:!|(?:bash|sh|script|html|HTML|javascript|js|latex|markdown|svg|SVG|perl|ruby)\b)"
+)
+_WORD_RE = re.compile(r"[^\W\d]\w*")
 _ROW_RE = re.compile(r"[^\n]*\n|[^\n]+")
 _SPACE_RE = re.compile(r"[ \t\n\r]*")
 _decode = json.JSONDecoder().raw_decode
@@ -46,6 +59,12 @@ class Notebook:
     module: Module  # its line numbers count the joined code: line n is `lines[n - 1]`
     lines: list[CodeLine]
     new_lines: set[int] = field(default_factory=set)  # line numbers of the joined code that the change added
+    unsure_names: set[str] = field(default_factory=set)  # may stand for different things, depending on the cell order
+    any_name_unsure: bool = False  # `import *`, `%run` or `exec()` may bind every name
+
+    def is_sure(self, name: str) -> bool:
+        """Whether an imported name can only mean that import, in whatever order the cells run."""
+        return not self.any_name_unsure and name not in self.unsure_names
 
 
 # --------------------------------------------------------------------- JSON
@@ -168,6 +187,49 @@ def _added(old: list[CodeLine], new: list[CodeLine]) -> set[int]:
     }
 
 
+def _unread(cell: list[CodeLine], plain: list[str]) -> Iterator[str]:
+    """The text of a cell that Python does not read, as far as it may bind a name."""
+    other_language = False
+    for row, line in zip(cell, plain, strict=True):
+        if row.text == line or other_language or _BINDS_NOTHING_RE.fullmatch(row.text):
+            continue
+        yield row.text
+        other_language = _OTHER_LANGUAGE_RE.match(row.text) is not None
+
+
+def _unsure_names(source: str, unread: list[str]) -> tuple[set[str], bool]:
+    """Imported names that may stand for something else, and whether every name may.
+
+    The parser knows assignments, parameters and local variables. This adds what matters when cells run in any order:
+    different imports under one name, and text that Python does not read.
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return set(), True
+    # `%%capture out` binds a name, and so may a cell that does not parse.
+    unsure = {word for text in unread for word in _WORD_RE.findall(text)}
+    any_name = any(_BRINGS_NAMES_RE.search(text) for text in (*unread, source))
+    imports: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                imports.setdefault(name, set()).add(alias.name if alias.asname else name)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                full = f"{'.' * node.level}{node.module or ''}.{alias.name}"
+                imports.setdefault(alias.asname or alias.name, set()).add(full)
+        elif isinstance(node, ast.Global):
+            unsure.update(node.names)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("exec", "globals"):
+            any_name = True
+    unsure |= {name for name, targets in imports.items() if len(targets) > 1}
+    return unsure, any_name or "*" in imports
+
+
 def load(text: str, path: str, base_text: str | None = None) -> Notebook | None:
     """The notebook as a module, or None when nothing in it can be judged. No `base_text`: all of it is new."""
     cells = read_cells(text)
@@ -176,9 +238,11 @@ def load(text: str, path: str, base_text: str | None = None) -> Notebook | None:
         return None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # invalid escape sequences and the like in the analysed code
-        source = "\n".join(line for cell in cells for line in _plain_python(cell))
+        plain = [_plain_python(cell) for cell in cells]
+    source = "\n".join(line for code in plain for line in code)
     module = parse_module(source, path, f"<{path}>")
     # A notebook has no package, so what a relative import finds depends on how it is run.
     module.imports = [imp for imp in module.imports if not imp.level]
     old = [row for cell in read_cells(base_text or "") for row in cell]
-    return Notebook(module, lines, _added(old, lines))
+    unread = [text for cell, code in zip(cells, plain, strict=True) for text in _unread(cell, code)]
+    return Notebook(module, lines, _added(old, lines), *_unsure_names(source, unread))

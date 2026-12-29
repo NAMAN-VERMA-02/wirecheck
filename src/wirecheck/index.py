@@ -28,6 +28,7 @@ from .model import (
     CallSite,
     ClassInfo,
     DynamicImport,
+    EarlyUse,
     HiddenUse,
     ImportRef,
     Marker,
@@ -36,7 +37,9 @@ from .model import (
     NameCall,
     NameUse,
     ParamSpec,
+    PatchTarget,
     Symbol,
+    TypedAttr,
 )
 from .pyparse import parse_module
 
@@ -67,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 43
+_CACHE_SCHEMA = 57
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -634,6 +637,23 @@ class ProjectIndex:
         ref = self.resolve_dotted(mod, type_expr)
         return ref.fq if ref is not None and ref.kind == "class" else None
 
+    def super_class(self, mod: Module, name: str) -> str | None:
+        """The project class where `super()` starts to look, in a method of class `name` of `mod`.
+
+        None unless `name` has exactly one base class, in the project, and is not combined with
+        other classes further down: then the final class decides what comes next.
+        """
+        fq = f"{mod.name}.{name}"
+        entry = self.class_info(fq)
+        if entry is None or entry[1].dynamic or "super" in mod.bound_names or self.is_mixin(fq):
+            return None
+        if any(len(self.classes[child][1].bases) > 1 for child in self.descendants(fq)):
+            return None
+        bases = self.class_bases(fq)
+        if len(bases) != 1 or bases[0] is None or bases[0].kind != "class":
+            return None
+        return bases[0].fq
+
     # ------------------------------------------------------------ classes
     @property
     def classes(self) -> dict[str, tuple[Module, ClassInfo]]:
@@ -795,7 +815,7 @@ class ProjectIndex:
         if spec is None:
             return None
         sym = mod.symbols.get(f"{info.name}.{name}")
-        if sym is None or not _signature_trusted(sym):
+        if sym is None or not _signature_trusted(sym, mod):
             return None
         return owner, spec, info.method_kinds.get(name, "instance"), sym
 
@@ -815,7 +835,7 @@ class ProjectIndex:
         if "__init__" in info.methods:
             sym = mod.symbols.get(f"{info.name}.__init__")
             spec = info.methods["__init__"]
-            if spec is None or sym is None or not _signature_trusted(sym):
+            if spec is None or sym is None or not _signature_trusted(sym, mod):
                 return None
             return spec, "init"
         bases = self.class_bases(class_fq)
@@ -861,10 +881,44 @@ class ProjectIndex:
         return ParamSpec(), "none"
 
 
-def _signature_trusted(sym: Symbol) -> bool:
+_CONTEXTLIB_DECORATORS = frozenset({"contextmanager", "asynccontextmanager"})
+
+
+def _is_contextlib_decorator(decorator: str, mod: Module | None) -> bool:
+    """True only when `decorator` resolves to `contextlib.contextmanager` or `asynccontextmanager`."""
+    if mod is None:
+        return False
+    if "." not in decorator:
+        if decorator in mod.symbols:
+            return False
+        return any(
+            not imp.in_function
+            and not imp.type_checking
+            and imp.alias == decorator
+            and imp.module == "contextlib"
+            and imp.name in _CONTEXTLIB_DECORATORS
+            for imp in mod.imports
+        )
+    head, tail = decorator.split(".", 1)
+    if tail not in _CONTEXTLIB_DECORATORS or head in mod.symbols:
+        return False
+    return any(
+        not imp.in_function
+        and not imp.type_checking
+        and imp.alias == head
+        and imp.module == "contextlib"
+        and imp.name is None
+        for imp in mod.imports
+    )
+
+
+def _signature_trusted(sym: Symbol, mod: Module | None = None) -> bool:
     """A decorator other than a known signature-preserving one may change what a callable accepts."""
     return all(
-        d in SIGNATURE_PRESERVING_DECORATORS or d.endswith((".setter", ".getter", ".deleter")) for d in sym.decorators
+        d in SIGNATURE_PRESERVING_DECORATORS
+        or d.endswith((".setter", ".getter", ".deleter"))
+        or _is_contextlib_decorator(d, mod)
+        for d in sym.decorators
     )
 
 
@@ -969,7 +1023,10 @@ def _module_from_dict(d: dict) -> Module:
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
+    d["early_loads"] = [EarlyUse(**h) for h in d.get("early_loads", [])]
+    d["typed_attrs"] = [TypedAttr(**a) for a in d.get("typed_attrs", [])]
     d["dynamic_import_calls"] = [DynamicImport(**c) for c in d.get("dynamic_import_calls", [])]
+    d["patch_targets"] = [PatchTarget(**p) for p in d.get("patch_targets", [])]
     d["classes"] = {
         k: ClassInfo(
             **{
@@ -1016,7 +1073,7 @@ def _plain(value):
         return [value.name, value.line]
     if isinstance(value, CallSite):
         row = [value.line, value.nargs, list(value.kwnames), value.star, value.kwstar, value.expects_error]
-        return [*row, value.end_line]
+        return [*row, value.end_line, value.result_use, value.with_statement]
     if isinstance(value, NameCall):
         return [value.callee, _plain(value.call), value.arg_type]
     if isinstance(value, MemberAccess):
