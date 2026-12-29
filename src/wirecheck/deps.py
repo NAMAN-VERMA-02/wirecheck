@@ -633,19 +633,35 @@ def _lowest_python(spec: object) -> tuple[int, int] | None:
     return max(limits, default=None)
 
 
+# The tables of a Pixi manifest that name a dependency, and the ones that hold further tables.
+_PIXI_DEPENDENCY_TABLES = (
+    "dependencies",
+    "pypi-dependencies",
+    "host-dependencies",
+    "build-dependencies",
+    "run-dependencies",
+)
+_PIXI_GROUPS = ("feature", "target", "package")
+
+
 def _pixi_dependencies(table: object) -> set[str]:
-    """Names from a Pixi dependency table, including the ones under `feature.<name>`."""
+    """Names from a Pixi dependency table, including the ones nested in `feature`, `target` and `package`."""
     names: set[str] = set()
     if not isinstance(table, dict):
         return names
-    for key in ("dependencies", "pypi-dependencies"):
+    for key in _PIXI_DEPENDENCY_TABLES:
         deps = table.get(key)
         if isinstance(deps, dict):
             names |= {normalise(name) for name in deps}
-    features = table.get("feature")
-    if isinstance(features, dict):
-        for feature in features.values():
-            names |= _pixi_dependencies(feature)
+    for key in _PIXI_GROUPS:
+        group = table.get(key)
+        if not isinstance(group, dict):
+            continue
+        if key == "package":  # `[package.run-dependencies]`
+            names |= _pixi_dependencies(group)
+        else:
+            for entry in group.values():
+                names |= _pixi_dependencies(entry)
     return names
 
 
