@@ -1839,6 +1839,7 @@ def test_tests_pass_phrasing(message, expected):
         ("No other files were changed except `app/a.py`.", "app/a.py"),
         ("No files other than `app/a.py` were touched.", "app/a.py"),
         ("Only `app/a.py` was changed, not `app/b.py`.", "app/a.py"),
+        ("I only modified `app/a.py` along with `app/b.py`.", "app/a.py, app/b.py"),
     ],
 )
 def test_extracts_only_files_claims(message, expected_target):
@@ -1858,6 +1859,10 @@ def test_extracts_only_files_claims(message, expected_target):
         "If only `app/a.py` is changed, CI stays fast.",
         "Only `app/a.py` was changed?",
         "- [ ] Only `app/a.py` was changed.",
+        "The script only updates `config.json`.",
+        "The hook only touches `app/a.py`.",
+        "The first commit only touched `app/a.py`.",
+        "For the fix, I only changed `app/a.py`.",
     ],
 )
 def test_only_files_near_misses_stay_silent(message):
@@ -1877,6 +1882,8 @@ def test_only_files_contradicted_when_another_file_changed():
 def test_only_files_backed_when_only_named_files_changed():
     evidence = ev(C.FileDiff("app/a.py", added=["x = 1"]))
     assert bad("Only `app/a.py` was changed.", evidence) == []
+    both = ev(C.FileDiff("app/a.py", added=["x = 1"]), C.FileDiff("app/b.py", added=["y = 1"]))
+    assert bad("I only modified `app/a.py` along with `app/b.py`.", both) == []
 
 
 def test_only_files_ignores_lock_file_as_extra_change():

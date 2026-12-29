@@ -879,15 +879,21 @@ def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
 _ONLY_FILE_VERB = (
     r"(?:chang(?:e|es|ed|ing)|touch(?:es|ed|ing)?|modif(?:y|ies|ied|ying)|edit(?:s|ed|ing)?|updat(?:e|es|ed|ing))"
 )
-_ONLY_ACTIVE = re.compile(rf"\bonly\s+{_ONLY_FILE_VERB}\b(.*)$|\b{_ONLY_FILE_VERB}\s+only\b(.*)$", re.I)
-_ONLY_PASSIVE = re.compile(rf"\bonly\s+(.+?)\s+(?:was|were|is|are|has been|have been|got)\s+{_ONLY_FILE_VERB}\b", re.I)
+_ONLY_ACTIVE = re.compile(
+    rf"^(?:(?:I|We|This PR|This change)\s+)?(?:only\s+{_ONLY_FILE_VERB}\b(.*)$|{_ONLY_FILE_VERB}\s+only\b(.*)$)",
+    re.I,
+)
+_ONLY_PASSIVE = re.compile(
+    rf"^\s*only\s+(.+?)\s+(?:was|were|is|are|has been|have been|got)\s+{_ONLY_FILE_VERB}\b", re.I
+)
 _NO_OTHER_FILES = re.compile(
-    rf"\bno\s+(?:other\s+)?files?\s+"
+    rf"^\s*no\s+(?:other\s+)?files?\s+"
     rf"(?:(?:besides|except|apart from|other than)\s+(.+?)\s+|other\s+than\s+(.+?)\s+)?"
     rf"(?:was|were|is|are|has been|have been|got)\s+{_ONLY_FILE_VERB}\b(.*)$",
     re.I,
 )
 _ONLY_CONTRAST = re.compile(r"\b(?:not|except|but|without|rather than|instead of)\b", re.I)
+_ONLY_ALONG_WITH = re.compile(r"\b(?:along with|together with|as well as)\b", re.I)
 
 
 def _iter_paths(obj: str) -> list[tuple[str, int, int]]:
@@ -912,7 +918,7 @@ def _iter_paths(obj: str) -> list[tuple[str, int, int]]:
 
 def _cut_object(rest: str) -> str:
     """Slice `rest` before stop words, parenthetical asides, or negative contrasts."""
-    masked = _CODE.sub(lambda m: "x" * len(m.group(0)), rest)
+    masked = _ONLY_ALONG_WITH.sub(lambda m: "x" * len(m.group(0)), _CODE.sub(lambda m: "x" * len(m.group(0)), rest))
     cuts = [len(rest)]
     if stop := _STOP_WORDS.search(masked):
         cuts.append(stop.start())
