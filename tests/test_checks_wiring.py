@@ -572,3 +572,51 @@ def test_wc303_silent_for_private_or_directly_used_helper(repo):
         }
     )
     assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_duplicate_route_same_method_and_path(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                @app.get("/cart")
+                def show_cart():
+                    return "show_cart"
+            """),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "show_cart" in f.message and "cart" in f.message
+
+
+def test_wc303_silent_for_different_methods_or_non_string_path(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                CART_PATH = "/cart"
+
+                @app.get("/cart")
+                def get_cart():
+                    return "get"
+
+                @app.post("/cart")
+                def post_cart():
+                    return "post"
+
+                @app.get(CART_PATH)
+                def dynamic_cart():
+                    return "dyn"
+
+                @app.get(CART_PATH)
+                def dynamic_cart_2():
+                    return "dyn2"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+

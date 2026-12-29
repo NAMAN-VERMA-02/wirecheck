@@ -112,8 +112,55 @@ def _missed_hub(ctx: CheckContext, m: Module):
     return hub
 
 
+def _duplicate_routes(ctx: CheckContext) -> Iterator[Finding]:
+    """WC303: a new route with the same method and path as another on the same object."""
+    import ast
+
+    http_methods = {"get", "post", "put", "delete", "patch", "options", "head", "route"}
+    for path in ctx.changes.changed_files:
+        m = ctx.index.by_path.get(path)
+        if m is None or m.is_test:
+            continue
+        try:
+            tree = ast.parse((ctx.index.root / path).read_text(encoding="utf-8"), filename=path)
+        except (OSError, SyntaxError):
+            continue
+        is_new_file = path in ctx.changes.new_files
+        added_lines = ctx.changes.added_lines.get(path, set()) if hasattr(ctx.changes, "added_lines") else set()
+        seen: dict[tuple[str, str, str], tuple[int, str]] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+                    continue
+                method = dec.func.attr
+                if method not in http_methods:
+                    continue
+                if not dec.args or not isinstance(dec.args[0], ast.Constant) or not isinstance(dec.args[0].value, str):
+                    continue
+                obj = ast.unparse(dec.func.value)
+                route_path = dec.args[0].value
+                key = (obj, method, route_path)
+                if key in seen:
+                    first_line, first_name = seen[key]
+                    if is_new_file or not added_lines or node.lineno in added_lines or dec.lineno in added_lines:
+                        yield finding(
+                            "WC303",
+                            Severity.ERROR,
+                            m,
+                            node.lineno,
+                            f"route `@{obj}.{method}({route_path!r})` on `{node.name}` duplicates `{first_name}` (line {first_line})",
+                            f"Use a distinct path or method, or remove the duplicate handler `{node.name}`.",
+                            f"{m.name}.{node.name}",
+                        )
+                else:
+                    seen[key] = (node.lineno, node.name)
+
+
 def missed_registrations(ctx: CheckContext) -> Iterator[Finding]:
-    """WC303: a new module missing from the hub that registers all its siblings."""
+    """WC303: a new module missing from the hub that registers all its siblings, or duplicate routes."""
+    yield from _duplicate_routes(ctx)
     for m in _new_library_modules(ctx):
         hub = _missed_hub(ctx, m)
         if hub is None:
