@@ -33,6 +33,12 @@ from .claims import (
     _content_text,
     _test_command,
     _test_outcome,
+    finished,
+    handoff,
+    moves_files,
+    quiet_subagent,
+    settled,
+    subagent_log,
 )
 
 PASSED, FAILED, UNCLEAR, RAN, NOTHING = "passed", "failed", "unclear", "ran", "nothing"
@@ -160,9 +166,35 @@ def _is_prompt(entry: dict, content: object, blocks: list[dict]) -> bool:
     return isinstance(content, str) or not any(b.get("type") == "tool_result" for b in blocks)
 
 
-def follow(lines: Iterable[bytes], state: State, seen: set[str] | None = None) -> Iterator[Stop]:
-    """Read log lines in order, keep `state` current, and yield each stop after a code change."""
+def follow(
+    lines: Iterable[bytes], state: State, seen: set[str] | None = None, session: Path | None = None
+) -> Iterator[Stop]:
+    """Read log lines in order, keep `state` current, and yield each stop after a code change.
+
+    With the path of the `session` log, what its `Task`/`Agent` subagents ran is read from their own logs.
+    """
     calls: dict[str, tuple[str, str]] = {}
+    # tool use id -> (line, moves then, what it was given) of `Task`/`Agent` calls without an answer yet
+    given_to: dict[str, tuple] = {}
+    waiting: dict[str, tuple] = {}  # agent id -> (state before it was launched, moves then, folder) while it runs
+    spans: dict[str, list] = {}  # agent id -> [line it started, line it finished or None]
+    answered: set[str] = set()
+    quiet: dict[str, bool] = {}
+    moves = 0  # how often the state changed; a subagent's runs count only if nothing else happened while it ran
+    n = 0  # line number
+
+    def alone(agent: str, start: int, end: int) -> bool:
+        """Whether no other subagent that may have edited or run tests was running between `start` and `end`."""
+        if given_to:  # one that runs in the foreground, and whose log is not known before it answers
+            return False
+        for other, (began, ended) in spans.items():
+            if other != agent and began < end and (ended is None or ended > start):
+                if other not in quiet:
+                    quiet[other] = quiet_subagent(session, other)
+                if not quiet[other]:
+                    return False
+        return True
+
     touched: list[str] = []
     who = ("", "")
     where = day = ""
@@ -172,7 +204,8 @@ def follow(lines: Iterable[bytes], state: State, seen: set[str] | None = None) -
         return Stop(state.result, state.looked, *who, day, where, list(touched))
 
     for raw in lines:
-        if b'"message"' not in raw:
+        n += 1
+        if b'"message"' not in raw and not (waiting and b"<task-notification>" in raw):
             continue
         # Most of a log is the text of files the agent read. Nothing here needs those answers, so they are
         # neither decoded nor parsed.
@@ -183,13 +216,34 @@ def follow(lines: Iterable[bytes], state: State, seen: set[str] | None = None) -
         if len(raw) > MAX_LINE:  # still count it as the answer to its call, judged by the end of the output
             if ids and ids[0] in calls:
                 end = raw[-8000:].decode("utf-8", "replace").replace("\\n", "\n")
+                before = (state.result, list(state.changed))
                 _answer(state, touched, *calls.pop(ids[0]), end, False)
+                moves += (state.result, state.changed) != before
             continue
         try:
             entry = json.loads(raw.decode("utf-8-sig", "replace"))
         except json.JSONDecodeError:
             continue
-        if not isinstance(entry, dict) or not isinstance(msg := entry.get("message"), dict):
+        if not isinstance(entry, dict):
+            continue
+        if (waiting or answered) and (done := [d for d in finished(entry) if d[0] in waiting or d[0] in answered]):
+            # A subagent that ran in the background has finished. That is not a new task from the user.
+            for agent, completed in done:
+                if agent not in waiting:
+                    continue
+                spans[agent][1] = n
+                before, then, folder = waiting.pop(agent)
+                answered.add(agent)
+                if not (
+                    completed
+                    and then == moves
+                    and alone(agent, spans[agent][0], n)
+                    and settled(session, agent, folder)
+                    and _replay(state, subagent_log(session, agent), before)
+                ):
+                    state.test(None)  # it may have run the tests after what this session did meanwhile
+            continue
+        if not isinstance(msg := entry.get("message"), dict):
             continue
         if entry.get("type") not in ("user", "assistant"):  # other entries repeat messages that were already read
             continue
@@ -205,6 +259,7 @@ def follow(lines: Iterable[bytes], state: State, seen: set[str] | None = None) -
             if touched and not text.startswith(_INTERRUPTED):
                 yield stop()
             touched, handed_back = [], False
+            given_to.clear()  # interrupted
             continue
         if entry.get("type") == "assistant":
             day, where = str(entry.get("timestamp") or day)[:10], str(entry.get("cwd") or where)
@@ -224,11 +279,78 @@ def follow(lines: Iterable[bytes], state: State, seen: set[str] | None = None) -
                     calls[str(b.get("id"))] = ("shell", str(given.get("command") or ""))
                 elif _DELEGATES.search(name):
                     calls[str(b.get("id"))] = ("delegate", "")
+                    if name in ("Task", "Agent"):
+                        given_to[str(b.get("id"))] = (n, moves, given)
             elif b.get("type") == "tool_result" and str(b.get("tool_use_id")) in calls:
-                call = calls.pop(str(b.get("tool_use_id")))
-                _answer(state, touched, *call, _content_text(b.get("content")), bool(b.get("is_error")))
+                tid = str(b.get("tool_use_id"))
+                call, before = calls.pop(tid), (state.result, list(state.changed), state.looked)
+                start, then, given = given_to.pop(tid, (n, moves, None))
+                how = (
+                    handoff(entry, given)
+                    if session is not None
+                    and given is not None
+                    and not b.get("is_error")
+                    and sum(x.get("type") == "tool_result" for x in blocks) == 1  # the entry's result is this one's
+                    else None
+                )
+                if how:
+                    spans[how[1]] = [start, n if how[0] == "completed" else None]
+                if (given_to or waiting) and call[0] == "shell" and moves_files(call[1]):
+                    moves += 1
+                if not (
+                    how
+                    and how[0] == "completed"
+                    and then == moves  # nothing else changed while it ran
+                    and alone(how[1], start, n)
+                    and settled(session, how[1], how[2])
+                    and _replay(state, subagent_log(session, how[1]))
+                ):
+                    _answer(state, touched, *call, _content_text(b.get("content")), bool(b.get("is_error")))
+                if (state.result, state.changed) != before[:2]:
+                    moves += 1
+                if how and how[0] == "async_launched":
+                    waiting[how[1]] = (before, moves, how[2])
     if touched and handed_back:
         yield stop()
+
+
+def _replay(state: State, log: Path, before: tuple | None = None) -> bool:
+    """Run a subagent's log through `state`, as if this session had run its commands; False if it cannot be read."""
+    try:
+        lines = log.read_bytes().splitlines()
+    except OSError:
+        return False  # what it ran stays unknown
+    kinds = list(map(_asks, lines))
+    asks = [i for i, kind in enumerate(kinds) if kind == 1]
+    forked = next((i for i, kind in enumerate(kinds) if kind == 2), None)
+    if forked is not None and (not asks or forked < asks[0]):
+        asks = sorted([forked, *asks])
+    if len(asks) != 1:  # a resumed subagent may have run more after it answered
+        return False
+    if before is not None:
+        state.result, state.changed, state.looked = before[0], list(before[1]), before[2]
+    for _ in follow(lines[asks[0] + 1 :], state):  # its own subagents stay unknown
+        pass
+    return True
+
+
+def _asks(raw: bytes) -> int:
+    """1 if a log line gives a subagent a task (its first, or a later one after it answered), 2 if it may be the
+    start of a forked subagent's log (the answer to the call that forked it, with its task beside it), else 0."""
+    if b'"user"' not in raw or len(raw) > MAX_LINE:
+        return 0
+    try:
+        entry = json.loads(raw.decode("utf-8-sig", "replace"))
+    except json.JSONDecodeError:
+        return 0
+    msg = entry.get("message") if isinstance(entry, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
+        return 0
+    if isinstance(content, str):
+        return 1
+    blocks = [b.get("type") for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    return 0 if "text" not in blocks else 2 if "tool_result" in blocks else 1
 
 
 def _answer(state: State, touched: list[str], kind: str, what: str, output: str, failed: bool) -> None:
@@ -394,7 +516,7 @@ def read_logs(root: Path, days: int = 0) -> tuple[list[Stop], int, int]:
             with path.open("rb", buffering=BUFFER) as fh:
                 if _ends_before(fh, since):
                     continue
-                found = [s for s in follow(fh, State(), seen) if s.day >= since]
+                found = [s for s in follow(fh, State(), seen, path) if s.day >= since]
         except (OSError, MemoryError):
             skipped += 1  # one unreadable log must not cost the whole report
             continue
@@ -478,7 +600,7 @@ def current(path: Path) -> State:
     with path.open("rb", buffering=BUFFER) as fh:
         # shortcut: reads the last 8 MB only, so an edit further back is not shown; keep a cache if that matters
         fh.seek(max(0, path.stat().st_size - TAIL))
-        for _ in follow(fh, state):
+        for _ in follow(fh, state, session=path):
             pass
     return state
 

@@ -1593,6 +1593,9 @@ def _workflow(step: str) -> dict:
         "      - run: python -m pytest -q || :",
         "      - run: |\n          ruff check .\n          pytest -q || true",
         "      - run: pytest\n        continue-on-error: true",
+        "      - run: pytest\n        if: false",
+        "      - run: pytest\n        if: ${{ false }}",
+        "      - run: pytest\n        if: '${{ false }}'",
     ],
 )
 def test_wc403_masked_test_step_is_reported(repo, step):
@@ -1612,6 +1615,10 @@ def test_wc403_masked_test_step_is_reported(repo, step):
         "      - run: pytest || true  # wirecheck: ignore[WC403]",
         "      - run: pytest\n        continue-on-error: ${{ matrix.experimental }}",
         "      - run: pytest\n        continue-on-error: false",
+        "      - run: pytest\n        if: github.event_name == 'push'",
+        "      - run: pytest\n        if: true",
+        "      - run: echo done\n        if: false",
+        "      - run: pytest\n        if: false  # wirecheck: ignore[WC403]",
     ],
 )
 def test_wc403_ordinary_test_step_is_quiet(repo, step):

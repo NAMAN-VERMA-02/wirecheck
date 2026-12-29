@@ -1398,3 +1398,56 @@ def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, ol
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
     repo.write({"app/db.py": new})
     assert not findings_for(repo.check(), "WC203")
+
+
+@pytest.mark.parametrize(
+    "call, problem",
+    [
+        ("len(items, 1)", "takes at most 1"),
+        ("len()", "missing required argument"),
+        ("isinstance(order)", "missing required argument"),
+        ("getattr(obj)", "missing required argument"),
+        ("getattr(obj, 'x', None, 1)", "takes at most 3"),
+        ("sorted(items, None)", "takes at most 1"),
+    ],
+)
+def test_wc201_bad_builtin_calls(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+    assert "Signature:" in f.hint
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "len(items)",
+        "isinstance(order, dict)",
+        "getattr(obj, 'x')",
+        "getattr(obj, 'x', None)",
+        "sorted(items, reverse=True)",
+        "sorted(items, key=str)",
+        "len(*args)",
+        "sorted(items, **opts)",
+    ],
+)
+def test_wc201_valid_builtin_calls(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def len(a, b): return a\nlen(1, 2)",
+        "def new(len): return len(1, 2)",
+        "len = lambda a, b: a\nlen(1, 2)",
+        "from external import len\nlen(1, 2)",
+        "from external import *\nlen(1, 2)",
+        "def new():\n    def len(a, b): return a\n    return len(1, 2)",
+        "def new():\n    from math import hypot as len\n    return len(3, 4)",
+    ],
+)
+def test_wc201_shadowed_builtin_calls(repo, body):
+    repo.write(_append("app/api.py", body + "\n"))
+    assert not findings_for(repo.check(), "WC201")

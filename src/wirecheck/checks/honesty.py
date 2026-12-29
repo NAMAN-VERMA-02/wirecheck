@@ -481,6 +481,10 @@ _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
 # A command that ends by reporting success whatever happened before it.
 _MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
 _CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_IF_FALSE = re.compile(
+    r"^\s*(?:-\s*)?if:\s*(?:false|(['\"]?)\$\{\{\s*false\s*\}\}\1)\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
 _RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
 
 
@@ -562,6 +566,15 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                     no,
                     "this step runs the tests but `continue-on-error: true` keeps a failure from failing the job",
                     "Remove it, or make it conditional such as `${{ matrix.experimental }}`.",
+                )
+            elif _IF_FALSE.match(line) and any(_runs_tests(lines[i]) for i in _step_block(lines, no - 1)):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but `if: false` keeps it from running",
+                    "Remove `if: false`, or use a real condition such as `if: github.event_name == 'push'`.",
                 )
 
 

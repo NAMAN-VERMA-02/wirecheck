@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from functools import cache
 from pathlib import PurePosixPath
 
 from ..deps import _NEWER_STDLIB
@@ -236,7 +237,7 @@ def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
     """True when some file that may be `dotted` defines `name`, or has `name` as a submodule."""
     idx = ctx.index
     submodule = f"{dotted}.{name}"
-    if files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
+    if submodule in ctx.deps.maturin_modules or files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
         return True
     for path in files_for_module(ctx, dotted):
         mod = idx.module_at(path)
@@ -247,6 +248,8 @@ def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
 
 def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     """A module we cannot judge: it may be a third-party library of the same name, or generated."""
+    if dotted in ctx.deps.maturin_modules:
+        return True  # compiled by Maturin, with unknown exports
     top = dotted.split(".")[0]
     if ctx.deps.is_external(top):
         return True  # e.g. a Home Assistant integration named after the library it wraps
@@ -766,11 +769,101 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A method from another language, or from an old Python, and the real one for the same job.
+_BUILTIN_ALIASES: dict[str, dict[str, str]] = {
+    "list": {
+        "push": "`append`",
+        "push_back": "`append`",
+        "add": "`append`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "count_of": "`count`",
+        "removeAt": "`pop`",
+        "remove_at": "`pop`",
+        "contains": "`in`",
+        "includes": "`in`",
+        "isEmpty": "`not items`",
+        "forEach": "a `for` loop",
+    },
+    "dict": {
+        "has_key": "`key in d`",
+        "hasKey": "`key in d`",
+        "containsKey": "`key in d`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "remove": "`pop`",
+        "push": "`d[key] = value`",
+    },
+    "str": {
+        "trim": "`strip`",
+        "trimStart": "`lstrip`",
+        "trimEnd": "`rstrip`",
+        "toUpperCase": "`upper`",
+        "toLowerCase": "`lower`",
+        "startsWith": "`startswith`",
+        "endsWith": "`endswith`",
+        "includes": "`sub in s`",
+        "contains": "`sub in s`",
+        "length": "`len()`",
+        "size": "`len()`",
+        "substr": "a slice",
+        "substring": "a slice",
+    },
+    "tuple": {"size": "`len()`", "length": "`len()`", "push": "`+`", "append": "`+`"},
+    "set": {"size": "`len()`", "length": "`len()`", "push": "`add`", "contains": "`in`"},
+    "int": {"toString": "`str()`", "to_s": "`str()`", "abs": "`abs()`"},
+    "float": {"toString": "`str()`", "to_s": "`str()`"},
+}
+
+
+def builtin_members(ctx: CheckContext) -> Iterator[Finding]:
+    """WC105: a method or attribute that the builtin a name holds does not have.
+
+    The parse keeps every attribute access on a name of a known builtin type; whether the type
+    has that attribute is decided here, so the answer comes from the interpreter that runs the
+    check and not from the one that wrote the parse cache.
+    """
+    for m in ctx.changed_modules():
+        reported: set[tuple[str, str]] = set()
+        for ref in m.typed_attrs:
+            if (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
+                continue
+            known = _builtin_attrs(ref.type_name)
+            if ref.attr in known:
+                continue
+            reported.add((ref.base, ref.attr))
+            alias = _BUILTIN_ALIASES.get(ref.type_name, {}).get(ref.attr, "")
+            hint = f"`{ref.type_name}` has no `{ref.attr}`. Use {alias} instead."
+            if not alias:
+                near = did_you_mean(ref.attr, known)
+                hint = (
+                    near
+                    or f"`{ref.type_name}` objects have no `{ref.attr}`. Check the real name in `dir({ref.type_name})`."
+                )
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                ref.line,
+                f"`{ref.base}.{ref.attr}`: `{ref.type_name}` has no `{ref.attr}`",
+                hint,
+                f"{ref.type_name}.{ref.attr}",
+            )
+
+
+@cache
+def _builtin_attrs(type_name: str) -> frozenset[str]:
+    cls = getattr(builtins, type_name, None)
+    return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
+
+
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
-    Also setterless properties and missing names in `patch.object` or `monkeypatch.setattr`.
+    Also setterless properties, missing names in `patch.object` or `monkeypatch.setattr`, and a
+    method that the builtin a name holds does not have.
     """
+    yield from builtin_members(ctx)
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():

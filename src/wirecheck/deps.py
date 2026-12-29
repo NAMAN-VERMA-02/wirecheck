@@ -529,6 +529,7 @@ def _conda_dependencies(text: str) -> set[str]:
 _MANIFEST_PATTERNS = (
     "pyproject.toml",
     "hatch.toml",
+    "pixi.toml",
     "setup.cfg",
     "setup.py",
     "Pipfile",
@@ -632,6 +633,38 @@ def _lowest_python(spec: object) -> tuple[int, int] | None:
     return max(limits, default=None)
 
 
+# The tables of a Pixi manifest that name a dependency, and the ones that hold further tables.
+_PIXI_DEPENDENCY_TABLES = (
+    "dependencies",
+    "pypi-dependencies",
+    "host-dependencies",
+    "build-dependencies",
+    "run-dependencies",
+)
+_PIXI_GROUPS = ("feature", "target", "package")
+
+
+def _pixi_dependencies(table: object) -> set[str]:
+    """Names from a Pixi dependency table, including the ones nested in `feature`, `target` and `package`."""
+    names: set[str] = set()
+    if not isinstance(table, dict):
+        return names
+    for key in _PIXI_DEPENDENCY_TABLES:
+        deps = table.get(key)
+        if isinstance(deps, dict):
+            names |= {normalise(name) for name in deps}
+    for key in _PIXI_GROUPS:
+        group = table.get(key)
+        if not isinstance(group, dict):
+            continue
+        if key == "package":  # `[package.run-dependencies]`
+            names |= _pixi_dependencies(group)
+        else:
+            for entry in group.values():
+                names |= _pixi_dependencies(entry)
+    return names
+
+
 def declared_distributions(root: Path) -> set[str]:
     return _parse_manifests(_manifest_files(root))
 
@@ -686,6 +719,10 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
             hatch_envs = hatch.get("envs")
         build = data.get("build-system", {}).get("requires", [])
         names |= _walk_dep_tables(build)
+        names |= _pixi_dependencies(data.get("tool", {}).get("pixi", {}))
+    if "pixi.toml" in files:
+        with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
+            names |= _pixi_dependencies(tomllib.loads(files["pixi.toml"]))
     if "hatch.toml" in files:
         try:
             # Hatch shallow-merges its standalone configuration over tool.hatch.
@@ -866,6 +903,19 @@ class DependencyOracle:
                     if isinstance(name, str):
                         out.add(normalise(name))
         return out
+
+    @cached_property
+    def maturin_modules(self) -> set[str]:
+        """Explicit native module names whose exports Python source cannot describe."""
+        names: set[str] = set()
+        for files in self._manifests:
+            with contextlib.suppress(tomllib.TOMLDecodeError):
+                tool = tomllib.loads(files.get("pyproject.toml", "")).get("tool")
+                maturin = tool.get("maturin") if isinstance(tool, dict) else None
+                name = maturin.get("module-name") if isinstance(maturin, dict) else None
+                if isinstance(name, str) and all(part.isidentifier() for part in name.split(".")):
+                    names.add(name)
+        return names
 
     def min_python(self, path: str) -> tuple[int, int] | None:
         """The oldest Python that the project of the file at `path` says it runs on."""
