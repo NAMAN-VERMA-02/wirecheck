@@ -29,6 +29,7 @@ from .model import (
     NameUse,
     PatchTarget,
     Symbol,
+    TypedAttr,
 )
 
 # Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
@@ -500,6 +501,10 @@ class _Collector(ast.NodeVisitor):
         self.guards.pop()
         self.envs.pop()
         self.scope = outer_scope
+        self.mod.builtin_attrs.extend(
+            TypedAttr(name, attr, line, typ)
+            for name, attr, line, typ in pyfacts.builtin_attr_refs(node, node.body, self_type)
+        )
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._add_function(node)
@@ -1255,6 +1260,10 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         for use, scope in collector.scoped_loads
         if use.name in mod.bound_names and scope.binder(use.name) is None
     ]
+    module_level = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    mod.builtin_attrs.extend(
+        TypedAttr(name, attr, line, typ) for name, attr, line, typ in pyfacts.builtin_attr_refs(None, module_level)
+    )
     # A read whose every local binding in the same function comes below it: the name is a local of
     # that function, so the read cannot fall back to the module, and it raises UnboundLocalError.
     # A binding inside a loop or a `try` may already have run, so those names are left alone.
