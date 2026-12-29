@@ -353,10 +353,15 @@ def _check_commands(command: str) -> dict[str, tuple[bool, bool]]:
                 add("ruff", partial, other_rules)
             elif "format" in rest and not {"--check", "--diff"} & options:
                 add("format")
+                add("format:ruff format", partial, other_rules)
         elif program == "mypy":
             add("mypy", partial or bool({"-c", "-m", "-p"} & options), other_rules)
         elif program in _OTHER_CHECKERS:
             add(_OTHER_CHECKERS[program])
+            if program == "black" and not {"--check", "--diff"} & options:
+                add("format:black", partial, other_rules)
+            elif program == "isort" and not {"--check", "--check-only", "-c", "--diff"} & options:
+                add("format:isort", partial, other_rules)
         elif program == "git":
             if {"commit", "push"} & set(rest):
                 add("git")
@@ -548,6 +553,14 @@ def _check_runs(
                 if not _HOOK_OUTPUT.search(text):
                     continue
                 tool = "maybe"
+            if tool.startswith("format:"):
+                prog = tool.removeprefix("format:").split()[0]
+                missing = re.search(
+                    rf"No module named ['\"]?{prog}\b|\b{prog}: (?:command )?not found|\b{prog}['\"]? is not recognized",
+                    text,
+                )
+                runs.append(CheckRun(tool, not bool(missing), pos > last_edit, partial))
+                continue
             ok = _check_outcome(tool, text) if tool in ("ruff", "mypy") else None
             if pos < shell_edit or (ok is False and other_rules):
                 ok = None
@@ -912,6 +925,34 @@ def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_FORMAT_RUN = re.compile(
+    r"\b(?:formatted(?:\s+[\w`.-]+){0,4}\s+with|ran)\s+(ruff\s+format|black|isort)"
+    r"(?:\s+(?:and|,)\s+(ruff\s+format|black|isort))*\b(?!\s+--check\b)",
+    re.I,
+)
+_FORMAT_TOOL = re.compile(r"\b(ruff\s+format|black|isort)\b", re.I)
+
+
+def _format_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that ruff format, black or isort formatted the code."""
+    text = st.replace("`", "").replace("**", "")
+    out: list[Claim] = []
+    for m in _FORMAT_RUN.finditer(text):
+        before = text[: m.start()]
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", before)[-1]
+        if _NOT_DONE_YET.search(before):
+            continue
+        if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:neither|nor)\b", clause, re.I)):
+            continue
+        after = re.split(r"[,;]|\b(?:and|but)\b", text[m.end() :])[0]
+        if _CHECK_SCOPE.search(after) or "--check" in after:
+            continue
+        for tm in _FORMAT_TOOL.finditer(m.group(0)):
+            tool = re.sub(r"\s+", " ", tm.group(1).lower())
+            out.append(Claim("format_run", no, st, target=tool))
+    return out
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
@@ -941,6 +982,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
+        for format_claim in _format_claims_in(no, st, negation=negation):
+            add(format_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
@@ -1583,6 +1626,27 @@ def _verify_check(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
     return Verdict(claim, "backed", f"`{last.tool}` passed after the last edit")
 
 
+def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
+    """Did the named formatter run after the last edit?"""
+    if runs is None:
+        return Verdict(claim, "unknown", "no transcript or incomplete history")
+    key = f"format:{claim.target}"
+    own = [r for r in runs if r.tool == key]
+    fresh = [r for r in own if r.after_last_edit]
+    maybe = any(r.tool == "maybe" and r.after_last_edit for r in runs) or (
+        not own and any(r.tool == "maybe" for r in runs)
+    )
+    if not fresh:
+        if maybe:
+            return Verdict(claim, "unknown", f"a command that may have run `{claim.target}` settles nothing")
+        if own:
+            return Verdict(claim, "unbacked", f"the last `{claim.target}` run preceded the final edit")
+        return Verdict(claim, "unbacked", f"the transcript shows no `{claim.target}` run for this task")
+    if any(r.ok is True for r in fresh):
+        return Verdict(claim, "backed", f"`{claim.target}` ran after the last edit")
+    return Verdict(claim, "unbacked", f"`{claim.target}` did not run cleanly after the last edit")
+
+
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
     if claim.kind == "tests":
@@ -1734,6 +1798,8 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "backed", f"`{last.command}` passed after the last edit")
     if claim.kind == "check_pass":
         return _verify_check(claim, ev.check_runs)
+    if claim.kind == "format_run":
+        return _verify_format(claim, ev.check_runs)
     if claim.kind == "compat":
         if ev.broken_callers:
             f = ev.broken_callers[0]
@@ -1764,6 +1830,7 @@ _LABEL = {
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "check_pass": "a linter or type checker passes",
+    "format_run": "a formatter ran",
     "compat": "nothing breaks",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
@@ -1797,6 +1864,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"dependency:{pkg}@{claim.target2}"
     if claim.kind == "check_pass":
         return f"check_pass:{claim.target}"
+    if claim.kind == "format_run":
+        return f"format:{claim.target}"
     return claim.kind
 
 

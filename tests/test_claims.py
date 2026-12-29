@@ -1786,6 +1786,61 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     assert not any(c.kind == "version" for c in C.extract_claims(message))
 
 
+# ------------------------------------------------------ formatter claims (#442)
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("I formatted the code with ruff format.", [("format_run", "", "ruff format")]),
+        ("Formatted with `black`.", [("format_run", "", "black")]),
+        ("Ran isort.", [("format_run", "", "isort")]),
+        ("Ran black and isort.", [("format_run", "", "black"), ("format_run", "", "isort")]),
+    ],
+)
+def test_extracts_formatter_claims(message, expected):
+    assert kinds(message) == expected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Will format with ruff format.",
+        "I did not run black.",
+        "Not formatted with isort.",
+        "Ran black --check.",
+        "Formatted the output as JSON.",
+    ],
+)
+def test_formatter_near_misses_are_not_claims(message):
+    assert not any(c.kind == "format_run" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    ("claim", "calls", "status"),
+    [
+        ("I formatted the code with ruff format.", [_edit(), _bash("ruff format .", "")], "backed"),
+        ("Formatted with black.", [_edit(), _bash("black .", "")], "backed"),
+        ("Ran isort.", [_edit(), _bash("isort .", "")], "backed"),
+        ("I formatted the code with ruff format.", [_edit()], "unbacked"),
+        ("Formatted with black.", [_edit(), _bash("black --check .", "")], "unbacked"),
+        ("I formatted the code with ruff format.", [_edit(), _bash("ruff format --check .", "")], "unbacked"),
+        ("I formatted the code with ruff format.", [_bash("ruff format .", ""), _edit()], "unbacked"),
+    ],
+)
+def test_formatter_claims_against_transcript(tmp_path, claim, calls, status):
+    entries = [_user("fix it")]
+    for i, (name, inp, out, *error) in enumerate(calls):
+        entries += [_tool(str(i), name, inp), _result(str(i), out, *error)]
+    report, _, _, runs = C.read_task(_transcript(tmp_path, *entries, _say(claim)))
+    (v,) = [v for v in C.check_report(report, ev(check_runs=runs))[0] if v.claim.kind == "format_run"]
+    assert v.status == status
+
+
+def test_formatter_claim_unknown_without_transcript():
+    verdicts, findings = C.check_report("I formatted the code with ruff format.", ev())
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
 @pytest.mark.parametrize(
     "message, target",
     [
