@@ -1662,3 +1662,18 @@ def test_wc105_finding_survives_the_parse_cache(repo):
     second = findings_for(repo.check(use_cache=True), "WC105")
     assert [f.message for f in first] == [f.message for f in second]
     assert second
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["bpy", "bmesh", "gdb", "lldb", "idaapi", "idc", "maya", "hou", "unreal", "machine", "micropython"],
+)
+def test_wc102_silent_for_host_supplied_modules(repo, module):
+    repo.write({"app/api.py": f"import {module}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_reports_near_miss_for_host_supplied_module(repo):
+    repo.write({"app/api.py": "import bpy_helper\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "bpy_helper" in f.message

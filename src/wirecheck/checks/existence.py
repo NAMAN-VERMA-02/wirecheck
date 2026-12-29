@@ -86,6 +86,24 @@ _REMOVED_STDLIB = {
 # standard-library module that prints the Zen of Python.
 _STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
 
+# Modules that only exist inside another program (embedded Python / host runtime)
+# and are not distributed on PyPI in that form.
+_HOST_SUPPLIED_MODULES = frozenset(
+    {
+        "bpy",          # Blender
+        "bmesh",        # Blender
+        "gdb",          # GDB
+        "lldb",         # LLDB
+        "idaapi",       # IDA Pro
+        "idc",          # IDA Pro
+        "maya",         # Autodesk Maya
+        "hou",          # SideFX Houdini
+        "unreal",       # Unreal Engine
+        "machine",      # MicroPython
+        "micropython",  # MicroPython
+    }
+)
+
 
 def _public_names(m: Module) -> set[str]:
     return {n for n in (set(m.symbols) | m.top_bound) if "." not in n}
@@ -499,7 +517,7 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
             top = imp.module.split(".")[0]
-            if _is_tool_supplied_package(m.path, top):
+            if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
             tops.add(top)
     for m in ctx.index.scripts.values():
@@ -576,7 +594,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
-            if _is_tool_supplied_package(m.path, top):
+            if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
