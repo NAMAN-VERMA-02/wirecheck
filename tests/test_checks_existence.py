@@ -534,6 +534,54 @@ def test_wc102_removed_module_with_a_fallback(repo):
     assert not findings_for(repo.check(), "WC102")
 
 
+@pytest.mark.parametrize(
+    ("filename", "package"),
+    [
+        ("noxfile.py", "nox"),
+        ("tasks.py", "invoke"),
+        ("fabfile.py", "fabric"),
+        ("SConstruct", "SCons"),
+        ("conanfile.py", "conans"),
+        ("conanfile.py", "conan"),
+    ],
+)
+def test_wc102_silent_for_tool_file_imports(repo, filename, package):
+    repo.write({filename: f"import {package}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "package",
+    ["nox", "invoke", "fabric", "SCons", "conans", "conan"],
+)
+def test_wc102_tool_imports_checked_in_other_files(repo, package):
+    repo.write({"app/api.py": f"import {package}\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert package in f.message
+
+
+def test_wc102_tool_file_does_not_hide_unknown_packages(repo):
+    repo.write({"noxfile.py": "import fastjsonxyz_not_real\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "fastjsonxyz_not_real" in f.message
+
+
+def test_wc102_existing_tool_import_does_not_hide_new_import(repo):
+    repo.write({"noxfile.py": "import nox\n"}).commit()
+    repo.write({"app/api.py": "import nox\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.path == "app/api.py"
+    assert "nox" in f.message
+
+
+def test_wc102_tool_file_does_not_allow_other_tool_packages(repo):
+    repo.write({"noxfile.py": "import fabric\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "fabric" in f.message
+
+
 # WC103 ------------------------------------------------------------------------------
 def test_wc103_missing_module_attribute(repo):
     repo.write({"app/api.py": "from app import users\n\nusers.fetch_user(1)\n"})
@@ -812,6 +860,73 @@ def test_wc104_one_finding_for_a_name_read_twice_before_its_local(repo):
 def test_wc104_silent_when_a_local_binding_may_already_hold_the_name(repo, source):
     repo.write({"app/api.py": source})
     assert not findings_for(repo.check(), "WC104")
+
+
+def test_wc105_method_a_list_does_not_have(repo):
+    repo.write({"app/api.py": "def add():\n    items = []\n    items.push(1)\n"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`items.push`: `list` has no `push`" in f.message
+    assert "`append`" in f.hint
+
+
+def test_wc105_method_a_string_does_not_have(repo):
+    repo.write({"app/api.py": 'def clean():\n    text = " a "\n    text.trim()\n'})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`text.trim`: `str` has no `trim`" in f.message
+    assert "`strip`" in f.hint
+
+
+def test_wc105_method_a_dict_does_not_have(repo):
+    repo.write({"app/api.py": 'def load():\n    row = {}\n    row.has_key("a")\n'})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`row.has_key`: `dict` has no `has_key`" in f.message
+    assert "`key in d`" in f.hint
+
+
+def test_wc105_on_a_literal_and_an_annotated_parameter(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def clean():
+                    " a ".trim()
+
+
+                def show(count: int):
+                    return count.toString()
+            """
+        }
+    )
+    found = findings_for(repo.check(), "WC105")
+    assert {f.message for f in found} == {
+        "`' a '.trim`: `str` has no `trim`",
+        "`count.toString`: `int` has no `toString`",
+    }
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def add():\n    items = []\n    items.append(1)\n",
+        "def add():\n    items = []\n    items = [1]\n    items.push(1)\n",
+        "def add(make):\n    items = make()\n    items.push(1)\n",
+        "def add(items: Unknown):\n    items.push(1)\n",
+        "def add():\n    items = []\n    try:\n        items.push(1)\n    except AttributeError:\n        pass\n",
+        'def add():\n    items = []\n    if hasattr(items, "push"):\n        items.push(1)\n',
+        "def add():\n    items = []\n    return items.__class__\n",
+    ],
+    ids=[
+        "real method",
+        "assigned twice",
+        "from a call",
+        "unknown annotation",
+        "inside a try",
+        "probed with hasattr",
+        "dunder",
+    ],
+)
+def test_wc105_silent_when_the_builtin_type_is_not_certain(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC105")
 
 
 # A name that a function binds itself is not the module of that name.
@@ -1415,3 +1530,150 @@ def test_wc104_databricks_near_misses_still_report(repo, code):
     repo.write({"app/nb.py": code})
     symbols = {f.symbol for f in findings_for(repo.check(), "WC104")}
     assert "spark" in symbols
+
+
+def test_wc105_silent_about_a_name_a_nested_function_rebinds(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def f():
+                    attrs = ["a"]
+
+                    def up(attrs):  # another `attrs`
+                        return attrs.items()
+
+                    return up({}), attrs
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_silent_when_a_function_rebinds_a_module_name_as_global(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                x = []
+
+
+                def load():
+                    global x
+                    x = open("a")
+
+
+                load()
+                x.readline()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_silent_about_a_name_a_match_captures(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def f(cmd):
+                    match cmd:
+                        case [x]:
+                            return x.push(1)
+                        case {"rows": rows, **rest}:
+                            return rows.push(1), rest.size()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize("name", ["list", "str"])
+def test_wc105_silent_when_the_project_has_its_own_class_of_that_name(repo, name):
+    repo.write(
+        {
+            "app/api.py": f"""
+                class {name}:
+                    def push(self, value):
+                        return value
+
+
+                def f(items: {name}):
+                    return items.push(1)
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():\n    values = []\n    with pytest.raises(AttributeError):\n        values.push(1)\n",
+        "def f():\n    values = []\n    with suppress(AttributeError):\n        values.push(1)\n",
+        'def f():\n    with pytest.raises(AttributeError):\n        " a ".trim()\n',
+    ],
+    ids=["pytest-raises", "suppress", "literal"],
+)
+def test_wc105_silent_where_the_missing_attribute_is_expected(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_prefers_the_value_over_the_annotation(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                from collections import Counter
+
+
+                def g():
+                    c: dict = Counter()
+                    return c.most_common()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_still_reports_an_annotated_name_with_no_value(repo):
+    repo.write({"app/api.py": "def f(items: list):\n    return items.push(1)\n"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`items.push`: `list` has no `push`" in f.message
+
+
+def test_wc105_reads_the_attributes_from_the_running_interpreter(repo):
+    # `float.from_number` is real from 3.14 on, so the answer has to come from this interpreter
+    # and not from a name list written down here.
+    repo.write({"app/api.py": "def f(count: float):\n    return count.from_number(1)\n"})
+    found = findings_for(repo.check(), "WC105")
+    if hasattr(float, "from_number"):
+        assert not found
+    else:
+        assert [f.message for f in found] == ["`count.from_number`: `float` has no `from_number`"]
+
+
+def test_wc105_reports_an_attribute_no_python_version_has(repo):
+    repo.write({"app/api.py": "def f(count: float):\n    return count.from_text(1)\n"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`count.from_text`: `float` has no `from_text`" in f.message
+
+
+def test_wc105_finding_survives_the_parse_cache(repo):
+    repo.write({"app/api.py": "def add():\n    items = []\n    items.push(1)\n"})
+    first = findings_for(repo.check(use_cache=True), "WC105")
+    second = findings_for(repo.check(use_cache=True), "WC105")
+    assert [f.message for f in first] == [f.message for f in second]
+    assert second
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["bpy", "bmesh", "gdb", "lldb", "idaapi", "idc", "maya", "hou", "unreal", "machine", "micropython"],
+)
+def test_wc102_silent_for_host_supplied_modules(repo, module):
+    repo.write({"app/api.py": f"import {module}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_reports_near_miss_for_host_supplied_module(repo):
+    repo.write({"app/api.py": "import bpy_helper\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "bpy_helper" in f.message

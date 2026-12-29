@@ -28,6 +28,31 @@ class Target:
     is_method: bool = False
 
 
+_BUILTIN_SPECS = {
+    "len": ParamSpec(
+        positional=["obj"],
+        n_required=1,
+        posonly=1,
+    ),
+    "isinstance": ParamSpec(
+        positional=["obj", "classinfo"],
+        n_required=2,
+        posonly=2,
+    ),
+    "getattr": ParamSpec(
+        positional=["obj", "name", "default"],
+        n_required=2,
+        posonly=3,
+    ),
+    "sorted": ParamSpec(
+        positional=["iterable"],
+        n_required=1,
+        posonly=1,
+        kwonly=["key", "reverse"],
+    ),
+}
+
+
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
@@ -107,9 +132,28 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for nc in m.name_calls:
         if not nc.call.checkable:
             continue
+
         target = resolve_name_call(idx, m, nc.callee)
+
+        if (
+            target is None
+            and m.language == "python"
+            and nc.callee in _BUILTIN_SPECS
+            and nc.callee not in m.bound_names
+            and not m.has_star_import
+        ):
+            target = Target(
+                label=nc.callee,
+                spec=_BUILTIN_SPECS[nc.callee],
+                skip_first=False,
+                mode="call",
+                sym=None,
+                fq=f"builtins.{nc.callee}",
+            )
+
         if target is not None:
             yield nc.call, target
+
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
@@ -123,6 +167,7 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
 
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: new calls to project callables with arguments they do not accept."""
+    yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
@@ -138,6 +183,81 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
                 if close:
                     hint = f"{close} {hint}"
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
+
+
+def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a method that takes no parameter at all, so `instance.method()` raises TypeError."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        if {"getattr", "setattr", "vars", "globals", "locals"} & m.referenced_names:
+            continue  # a name looked up at run time may be a method this class never calls directly
+        # A bare `total` is the class body calling it, or an alias. `Cart.total` is not bare: a class
+        # used as a namespace is legal, so it is looked for as an attribute instead.
+        bare = {use.name for use in m.name_loads}
+        for cls in m.classes.values():
+            if cls.dynamic or not _plain_mro(idx, f"{m.name}.{cls.name}"):
+                continue  # a metaclass or a base we do not know may turn the name into something else
+            for name, spec in cls.methods.items():
+                if spec is None or name.startswith("__") or name in bare:
+                    continue
+                if cls.method_kinds.get(name, "instance") != "instance":
+                    continue
+                if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
+                    continue
+                sym = m.symbols.get(f"{cls.name}.{name}")
+                if sym is None or sym.decorators or sym.stub or not ctx.is_new_line(m, sym.line):
+                    continue  # a stub is a placeholder that a subclass or a later change fills in
+                if _read_on_the_class(idx, cls.name, name):
+                    continue  # `Cart.total()` from this or another module: the class is used as a namespace
+                yield finding(
+                    "WC201",
+                    Severity.ERROR,
+                    m,
+                    sym.line,
+                    f"`{cls.name}.{name}` takes no `self`",
+                    f"`{cls.name}().{name}()` raises `TypeError`, because an instance method gets the instance as its "
+                    "first parameter. Add `self`, or decorate the method with `@staticmethod` if it never uses the "
+                    "instance.",
+                    f"{cls.name}.{name}",
+                )
+
+
+def _read_on_the_class(idx: ProjectIndex, cls: str, name: str) -> bool:
+    """Some module may read `Cart.total` on the class itself, also as `C.total` or `cart.Cart.total`."""
+    for mod in idx.modules.values():
+        if name not in mod.referenced_names:
+            continue
+        local = {cls, *(imp.alias for imp in mod.imports if imp.name == cls)}
+        if any(ref.attr == name and ref.base in local for ref in mod.attr_refs):
+            return True
+        if cls in mod.referenced_names and cls not in {use.name for use in mod.name_loads}:
+            return True  # reached through its module
+    return False
+
+
+def _plain_mro(idx: ProjectIndex, fq: str) -> bool:
+    """Every class up the bases is a plain project class: no metaclass, no base we cannot resolve.
+
+    A metaclass on any ancestor can make an attribute mean something else, so the whole chain has
+    to be plain before a method with no parameters is called wrong.
+    """
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind != "class":
+                continue
+            entry = idx.class_info(base.fq)
+            if entry is None or entry[1].dynamic:
+                return False
+            stack.append(base.fq)
+    return True
 
 
 def _names(m: Module, written: str, target: str) -> bool:

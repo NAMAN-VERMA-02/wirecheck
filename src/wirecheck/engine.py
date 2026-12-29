@@ -304,7 +304,11 @@ def run_check(
             f.severity = cfg.severity.get(f.rule, f.severity)
 
     # Workflow and pytest config files are read as text by WC403, so their added lines stay in the change set.
-    kept = lambda p: gitdiff.has_code(p) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p)  # noqa: E731
+    def kept(p: str) -> bool:
+        return (
+            gitdiff.has_code(p) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p) or gitdiff.is_recipe_file(p)
+        )
+
     changes = replace(
         changes,
         added_lines={p: v for p, v in changes.added_lines.items() if kept(p)},

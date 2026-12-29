@@ -90,6 +90,11 @@ def is_workflow(path: str) -> bool:
     return bool(_WORKFLOW_PATH.match(path))
 
 
+def is_recipe_file(path: str) -> bool:
+    """Makefiles and justfiles read as text by WC403."""
+    return path.rsplit("/", 1)[-1].lower() in {"makefile", "justfile"}
+
+
 _PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
 
 

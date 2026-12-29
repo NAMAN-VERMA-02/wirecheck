@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
-from .. import pyfacts
+from .. import gitdiff, pyfacts
 from ..model import Finding, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
@@ -481,6 +481,10 @@ _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
 # A command that ends by reporting success whatever happened before it.
 _MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
 _CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_IF_FALSE = re.compile(
+    r"^\s*(?:-\s*)?if:\s*(?:false|(['\"]?)\$\{\{\s*false\s*\}\}\1)\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
 _RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
 
 
@@ -525,6 +529,27 @@ def _step_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
+def _strip_recipe_comment(command: str) -> str:
+    """Remove an unquoted shell comment while preserving quoted hashes."""
+    quote = None
+    escaped = False
+    for i, char in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#" and (i == 0 or command[i - 1].isspace()):
+            return command[:i].rstrip()
+    return command
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a CI step that runs the tests and can no longer fail.
 
@@ -533,11 +558,19 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     for the job. The workflow file is read as text: wirecheck has no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
-        if not _WORKFLOW_PATH.match(path):
+        recipe = gitdiff.is_recipe_file(path)
+        if recipe and ctx.config.is_excluded(path):
+            continue
+        if not recipe and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        old_recipe_lines = (
+            {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
+            if recipe
+            else set()
+        )
         for no in sorted(ctx.changes.added_lines[path]):
             if not 1 <= no <= len(lines):
                 continue
@@ -545,6 +578,31 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
                 continue
+            if recipe:
+                if not line[:1].isspace():
+                    continue
+
+                command = line.strip()
+                if command.startswith("#") or command in old_recipe_lines:
+                    continue
+                command = _strip_recipe_comment(command)
+
+                is_makefile = PurePosixPath(path).name.lower() == "makefile"
+                prefixes = re.match(r"^[@+-]*", command) if is_makefile else re.match(r"^@*", command)
+                prefix = prefixes.group() if prefixes else ""
+                command = command[len(prefix) :].lstrip()
+
+                if _runs_tests(command) and ("-" in prefix or _MASKING.search(command)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this recipe runs the tests but hides test failures",
+                        "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
             if _MASKING.search(line) and _runs_tests(line):
                 yield finding(
                     "WC403",
@@ -562,6 +620,15 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                     no,
                     "this step runs the tests but `continue-on-error: true` keeps a failure from failing the job",
                     "Remove it, or make it conditional such as `${{ matrix.experimental }}`.",
+                )
+            elif _IF_FALSE.match(line) and any(_runs_tests(lines[i]) for i in _step_block(lines, no - 1)):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but `if: false` keeps it from running",
+                    "Remove `if: false`, or use a real condition such as `if: github.event_name == 'push'`.",
                 )
 
 
@@ -945,6 +1012,21 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     new.line,
                     f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
+                    qual,
+                )
+            elif (
+                old.test_exact_asserts > new.test_exact_asserts
+                and new.test_weak_asserts > old.test_weak_asserts
+                and new.test_asserts >= old.test_asserts
+            ):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    new.line,
+                    f"test `{qual}` has an assertion that became weaker: an exact check was "
+                    "replaced by `is not None`, a truth check, or `in`",
+                    "Restore the exact expected value, unless the spec changed.",
                     qual,
                 )
         lost = [old for old in gone if not _renamed_test(ctx, m, old)]
