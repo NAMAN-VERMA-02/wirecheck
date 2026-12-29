@@ -104,6 +104,8 @@ def test_wc101_url_for_unknown_flask_view(repo):
     repo.write(
         {
             "app/routes.py": """
+                from flask import url_for
+
                 @app.get("/cart")
                 def cart():
                     return "cart"
@@ -123,6 +125,8 @@ def test_wc101_url_for_silent_for_valid_views_static_blueprints_and_dynamic_add_
     repo.write(
         {
             "app/routes.py": """
+                from flask import url_for
+
                 @app.get("/cart")
                 def cart():
                     return "cart"
@@ -146,6 +150,8 @@ def test_wc101_url_for_silent_for_valid_views_static_blueprints_and_dynamic_add_
     repo.write(
         {
             "app/dynamic.py": """
+                from flask import url_for
+
                 app.add_url_rule("/dyn", endpoint=dynamic_name)
 
                 def broken():
@@ -153,6 +159,41 @@ def test_wc101_url_for_silent_for_valid_views_static_blueprints_and_dynamic_add_
             """
         }
     )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_url_for_silent_for_non_flask_and_dynamic_patterns_and_old_lines(repo):
+    # Starlette/FastAPI request.url_for and local def url_for must stay silent
+    repo.write(
+        {
+            "app/starlette_app.py": """
+                def url_for(name):
+                    return name
+
+                def home(request):
+                    return request.url_for("home"), url_for("missing")
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+    # Flask-RESTful add_resource / Rule + @app.endpoint / helper returning app.route stay silent
+    for idx, snippet in enumerate(
+        [
+            "api.add_resource(Item, '/i')\n",
+            "Rule('/i', endpoint='index')\n@app.endpoint('index')\ndef idx(): ...\n",
+            "def route_helper(p):\n    return app.route(p)\n",
+        ]
+    ):
+        repo.write(
+            {f"app/ext_{idx}.py": f"from flask import url_for\n{snippet}def f():\n    return url_for('missing')\n"}
+        )
+        assert not findings_for(repo.check(), "WC101")
+
+    # Old wrong url_for on an unchanged line stays silent when another line changes
+    base = 'from flask import url_for\n\ndef old():\n    return url_for("crat")\n'
+    repo.write({"app/legacy.py": base}).commit("legacy")
+    repo.write({"app/legacy.py": base + "\ndef ok():\n    return 1\n"})
     assert not findings_for(repo.check(), "WC101")
 
 

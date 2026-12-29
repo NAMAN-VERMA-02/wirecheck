@@ -412,8 +412,35 @@ def _const_str(node: ast.AST | None) -> str | None:
     return None
 
 
+def _flask_url_for_names(tree: ast.AST) -> set[str]:
+    """Return local names bound to `flask.url_for` in a module AST."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "flask":
+            for alias in node.names:
+                if alias.name == "url_for":
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _has_dynamic_flask_routing(tree: ast.AST) -> bool:
+    """Return True if the module uses Flask routing patterns we cannot statically enumerate."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"add_resource", "endpoint"}:
+                return True
+            if isinstance(node.func, ast.Name) and node.func.id == "Rule":
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "Rule":
+                return True
+        elif isinstance(node, ast.Return) and isinstance(node.value, ast.Call):
+            if isinstance(node.value.func, ast.Attribute) and node.value.func.attr in _FLASK_ROUTE_ATTRS:
+                return True
+    return False
+
+
 def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
-    """Return known Flask endpoint names, or None if unreadable add_url_rule is present."""
+    """Return known Flask endpoint names, or None if unreadable routing is present."""
     views: set[str] = {"static"}
     for mod in ctx.index.modules.values():
         if mod.is_test:
@@ -423,6 +450,8 @@ def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
             tree = ast.parse(source)
         except (OSError, SyntaxError):
             continue
+        if _has_dynamic_flask_routing(tree):
+            return None
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in node.decorator_list:
@@ -436,9 +465,7 @@ def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
                         if ep_name:
                             views.add(ep_name)
             elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "add_url_rule"
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_url_rule"
             ):
                 ep = next((kw.value for kw in node.keywords if kw.arg == "endpoint"), None)
                 if ep is not None:
@@ -457,7 +484,7 @@ def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
 
 
 def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
-    """WC101: `url_for("name")` referencing a Flask view that does not exist."""
+    """WC101: `flask.url_for("name")` referencing a Flask view that does not exist."""
     views = _collect_flask_views(ctx)
     if views is None:
         return
@@ -471,13 +498,15 @@ def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
             tree = ast.parse(source)
         except (OSError, SyntaxError):
             continue
+        url_for_names = _flask_url_for_names(tree)
+        if not url_for_names:
+            continue
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            is_url_for = (isinstance(node.func, ast.Name) and node.func.id == "url_for") or (
-                isinstance(node.func, ast.Attribute) and node.func.attr == "url_for"
-            )
-            if not is_url_for or not node.args:
+            if not (isinstance(node.func, ast.Name) and node.func.id in url_for_names):
+                continue
+            if not node.args or not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod.path, node.lineno)):
                 continue
             target = _const_str(node.args[0])
             if target is None or "." in target or target in views:
