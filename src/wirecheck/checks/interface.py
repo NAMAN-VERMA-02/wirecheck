@@ -553,9 +553,49 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _normalise_data_path(raw: str) -> str:
+    path = raw.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203 (warning): deleted or renamed non-Python files still referenced by exact repo-relative path."""
+    deleted = ctx.changes.deleted_other
+    if not deleted:
+        return
+    # Skip paths that still exist in the working tree (e.g. recreated after deletion).
+    gone = {
+        _normalise_data_path(old): new
+        for old, new in deleted.items()
+        if ctx.changes.staged or not (ctx.index.root / old).exists()
+    }
+    if not gone:
+        return
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for ref in m.path_refs:
+            norm = _normalise_data_path(ref.name)
+            if norm not in gone or (ref.line, norm) in reported:
+                continue
+            reported.add((ref.line, norm))
+            new_path = gone[norm]
+            if new_path:
+                msg = f"references `{norm}`, which this change renames to `{new_path}`"
+                hint = f"Update this path to `{new_path}`."
+            else:
+                msg = f"references `{norm}`, which this change deletes"
+                hint = f"Remove or update this reference, or restore `{norm}`."
+            yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
-    """WC203: removed or renamed symbols and modules that other code still uses."""
+    """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
+    yield from _dangling_data_files(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:

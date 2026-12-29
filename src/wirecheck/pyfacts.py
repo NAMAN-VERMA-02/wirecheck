@@ -1126,13 +1126,10 @@ def catches_attribute_error(node: ast.Try) -> bool:
 
 _EXPECTS_RE = re.compile(r"suppress$|raises$|assertRaises")
 _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
+_FILE_ERRORS = {"FileNotFoundError", "OSError", "IOError"}
 
 
-def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
-    """`with pytest.raises(TypeError):` / `with self.assertRaises*(TypeError, ...):`.
-
-    A test that asserts a call fails with TypeError makes a bad call on purpose.
-    """
+def _expects_with_error(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     for item in node.items:
         call = item.context_expr
         if not isinstance(call, ast.Call) or not call.args:
@@ -1142,9 +1139,31 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
             continue
         first = call.args[0]
         elts = first.elts if isinstance(first, ast.Tuple) else [first]
-        if any(dotted(e).rsplit(".", 1)[-1] in _CALL_ERRORS for e in elts):
+        if any(dotted(e).rsplit(".", 1)[-1] in errors for e in elts):
             return True
     return False
+
+
+def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(TypeError):` / `with self.assertRaises*(TypeError, ...):`.
+
+    A test that asserts a call fails with TypeError makes a bad call on purpose.
+    """
+    return _expects_with_error(node, _CALL_ERRORS)
+
+
+def expects_file_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(FileNotFoundError):` / `with self.assertRaises*(OSError):`: the file may be missing."""
+    return _expects_with_error(node, _FILE_ERRORS)
+
+
+def is_file_error_assert_raises(node: ast.Call) -> bool:
+    """`self.assertRaises*(FileNotFoundError | OSError, fn, ...)` call form."""
+    if len(node.args) < 2 or not dotted(node.func).rsplit(".", 1)[-1].startswith("assertRaises"):
+        return False
+    first = node.args[0]
+    elts = first.elts if isinstance(first, ast.Tuple) else [first]
+    return any(dotted(e).rsplit(".", 1)[-1] in _FILE_ERRORS for e in elts)
 
 
 _IMPORT_ERRORS = {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}

@@ -267,8 +267,8 @@ def run_check(
         raise ValueError("--files cannot be combined with --staged, --base or path filters")
     cfg = config or load_config(root, staged=staged)
     changes, has_git = _collect(root, cfg, base, staged, paths, files)
-    # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
-    if not include_contracts and not changes.added_lines and not changes.deleted_files:
+    # CLI and hooks don't consume the contract map. No Python or deleted data diff means no code rules to run.
+    if not include_contracts and not changes.added_lines and not changes.deleted_files and not changes.deleted_other:
         result = CheckResult(root, changes.base, [], [], 0.0)
         if report is not None or transcript is not None:
             result.claim_verdicts = _check_claims(
@@ -293,7 +293,7 @@ def run_check(
         touched=changes.touched if has_git else None,
     )
     contracts.hubs = ctx.hubs
-    findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    findings = run_checks(ctx, rules) if changed or changes.deleted_files or changes.deleted_other else []
     verdicts = None
     if report is not None or transcript is not None:
         verdicts = _check_claims(root, cfg, changes, has_git, findings, report, transcript, rules, report_path)

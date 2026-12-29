@@ -351,3 +351,40 @@ def test_ignore_comment_rules(comment, expected):
 def test_malformed_bracket_never_silences_all(comment):
     m = parse(f"import a  {comment}\n")
     assert "*" not in m.suppressions.get(1, set())
+
+
+def test_path_refs_capture_literals_and_skip_docstrings_and_urls():
+    from wirecheck.model import NameUse
+
+    m = parse(
+        r'''
+        """Module mentions data/module_doc.json."""
+        from pathlib import Path
+
+        PLAIN = "plain text"
+        ROOT = "root.json"
+        URL = "https://example.com/data/rates.json"
+
+
+        class Loader:
+            """Class mentions data/class_doc.json."""
+
+            def load(self):
+                """Method mentions data/func_doc.json."""
+                raw = open("data/rates.json").read()
+                win = Path(r"data\win_rates.json").read_text()
+
+                def inner():
+                    """Nested function mentions data/inner_doc.json."""
+                    return "data/nested.json"
+
+                return raw, win, inner()
+        '''
+    )
+    assert m.path_refs == [
+        NameUse("root.json", 6),
+        NameUse("data/rates.json", 15),
+        NameUse(r"data\win_rates.json", 16),
+        NameUse("data/nested.json", 20),
+    ]
+    assert {"data", "rates", "json"} <= m.string_refs

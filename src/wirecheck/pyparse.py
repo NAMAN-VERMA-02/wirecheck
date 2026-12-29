@@ -38,6 +38,7 @@ _RULE_IDS = {key.lower(): rule for rule, name in ALL_RULES.items() for key in (r
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_FILE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]*")
 _DYNAMIC_IMPORT_CALLS = {
     "import_module",
     "__import__",
@@ -248,6 +249,7 @@ class _Collector(ast.NodeVisitor):
         self.type_checking_depth = 0
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
+        self._docstring_nodes: set[int] = set()
         self._value_reads: dict[
             int, tuple[str, int, int]
         ] = {}  # only direct attribute operands, not nested callable arguments
@@ -256,6 +258,7 @@ class _Collector(ast.NodeVisitor):
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
+        self.file_error_depth = 0  # inside `with pytest.raises(FileNotFoundError | OSError)` and friends
         self.own_name = ""  # the module-level function whose body is being read
         self.module_scope = self.scope = _Scope("module")
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
@@ -288,6 +291,9 @@ class _Collector(ast.NodeVisitor):
         return any(key in g for g in self.guards)
 
     def _docstring_markers(self, node: ast.AST) -> None:
+        body = getattr(node, "body", None)
+        if body and _is_docstring(body[0]):
+            self._docstring_nodes.add(id(body[0].value))
         doc = ast.get_docstring(node, clean=False)  # type: ignore[arg-type]
         if doc:
             first = node.body[0]  # type: ignore[attr-defined]
@@ -376,6 +382,7 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        outer_file_error_depth, self.file_error_depth = self.file_error_depth, 0
         outer_name_error_depth, self.name_error_depth = self.name_error_depth, 0
         if self._at_top:
             self.own_name = node.name
@@ -387,6 +394,7 @@ class _Collector(ast.NodeVisitor):
             self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
+        self.file_error_depth = outer_file_error_depth
         self.name_error_depth = outer_name_error_depth
         self.guards.pop()
         self.envs.pop()
@@ -657,18 +665,21 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        expects_file = pyfacts.expects_file_error(node)
         may_fail = pyfacts.expects_import_error(node)
         probes_name = pyfacts.expects_name_error(node)
         for item in node.items:
             self.visit(item)
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.file_error_depth += expects_file
         self.name_error_depth += probes_name
         self.try_depth += may_fail
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.file_error_depth -= expects_file
         self.name_error_depth -= probes_name
         self.try_depth -= may_fail
 
@@ -833,7 +844,10 @@ class _Collector(ast.NodeVisitor):
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 self.mod.string_refs.add(arg.value)
+        expects_file = pyfacts.is_file_error_assert_raises(node)
+        self.file_error_depth += expects_file
         self.generic_visit(node)
+        self.file_error_depth -= expects_file
 
     def _import_module_literal(self, node: ast.Call) -> str | None:
         """The string argument of importlib.import_module() when it is a literal."""
@@ -867,6 +881,13 @@ class _Collector(ast.NodeVisitor):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", node.value))
         if isinstance(node.value, str) and len(node.value) <= 300:
             self.mod.string_refs.update(_IDENT_RE.findall(node.value))
+            if (
+                id(node) not in self._docstring_nodes
+                and not self.file_error_depth
+                and ("/" in node.value or "\\" in node.value or _FILE_NAME_RE.fullmatch(node.value))
+                and "://" not in node.value
+            ):
+                self.mod.path_refs.append(NameUse(node.value, node.lineno))
 
 
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
