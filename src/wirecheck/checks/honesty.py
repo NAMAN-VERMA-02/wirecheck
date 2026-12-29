@@ -8,6 +8,7 @@ import shlex
 import tomllib
 from collections import Counter
 from collections.abc import Collection, Iterator
+from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .. import gitdiff, pyfacts
@@ -845,6 +846,136 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _format_threshold(value: float) -> str:
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def _ini_fail_under(text: str, filename: str) -> tuple[float, int] | None:
+    target_section = "coverage:report" if filename == "setup.cfg" else "report"
+    section = ""
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip().lower()
+            continue
+        if section != target_section:
+            continue
+        if match := re.match(r"^fail_under\s*[:=]\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:[#;].*)?$", stripped, re.I):
+            try:
+                return float(match.group(1)), idx
+            except ValueError:
+                return None
+    return None
+
+
+def _toml_fail_under(text: str) -> tuple[float, int] | None:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    raw = data.get("tool", {}).get("coverage", {}).get("report", {}).get("fail_under")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    in_section = False
+    line_no = 1
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == "[tool.coverage.report]"
+            continue
+        if in_section and re.match(r"^fail_under\s*=", stripped):
+            line_no = idx
+            break
+    return float(raw), line_no
+
+
+def _extract_cov_fail_under(tokens: list[str]) -> float | None:
+    result: float | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith("--cov-fail-under="):
+            raw_val = tok.split("=", 1)[1]
+            with suppress(ValueError):
+                result = float(raw_val)
+        elif tok == "--cov-fail-under" and idx + 1 < len(tokens):
+            with suppress(ValueError):
+                result = float(tokens[idx + 1])
+            idx += 1
+        idx += 1
+    return result
+
+
+def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: coverage fail_under / --cov-fail-under lowered or removed."""
+    paths = sorted(set(ctx.changes.added_lines) | set(ctx.changes.base_sources))
+    for path in paths:
+        name = PurePosixPath(path).name
+        if name not in _PYTEST_INI_FILES and name not in ("pyproject.toml", ".coveragerc"):
+            continue
+        old_text = _read_text(ctx, path, base=True)
+        if old_text is None:
+            continue
+        new_text = _read_text(ctx, path, base=False) or ""
+
+        checks: list[tuple[str, tuple[float, int] | None, tuple[float, int] | None]] = []
+        if name == "pyproject.toml":
+            checks.append(("`fail_under`", _toml_fail_under(old_text), _toml_fail_under(new_text)))
+            old_opts = _toml_addopts(old_text)
+            new_opts = _toml_addopts(new_text)
+            old_cov = _extract_cov_fail_under(old_opts[0]) if old_opts else None
+            new_cov = _extract_cov_fail_under(new_opts[0]) if new_opts else None
+            checks.append((
+                "`--cov-fail-under`",
+                (old_cov, old_opts[1]) if old_cov is not None and old_opts else None,
+                (new_cov, new_opts[1]) if new_cov is not None and new_opts else None,
+            ))
+        elif name in (".coveragerc", "setup.cfg"):
+            checks.append(("`fail_under`", _ini_fail_under(old_text, name), _ini_fail_under(new_text, name)))
+
+        if name in _PYTEST_INI_FILES:
+            old_ini = _ini_addopts(old_text, name)
+            new_ini = _ini_addopts(new_text, name)
+            old_cov = _extract_cov_fail_under(_split_addopts(old_ini[0])) if old_ini else None
+            new_cov = _extract_cov_fail_under(_split_addopts(new_ini[0])) if new_ini else None
+            checks.append((
+                "`--cov-fail-under`",
+                (old_cov, old_ini[1]) if old_cov is not None and old_ini else None,
+                (new_cov, new_ini[1]) if new_cov is not None and new_ini else None,
+            ))
+
+        for label, old_pair, new_pair in checks:
+            if old_pair is None:
+                continue
+            old_val, old_line = old_pair
+            if new_pair is None:
+                line_no = old_line if new_text else 1
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    line_no,
+                    f"coverage limit {label} removed (was {_format_threshold(old_val)})",
+                    "Keep the coverage threshold instead of removing it to make checks pass.",
+                )
+            else:
+                new_val, new_line = new_pair
+                if new_val >= old_val or _is_suppressed_wc403(new_text, new_line):
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    new_line,
+                    f"coverage limit {label} lowered from {_format_threshold(old_val)} to {_format_threshold(new_val)}",
+                    "Restore the previous coverage threshold or cover the new code with tests.",
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces.
@@ -855,6 +986,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
+    yield from _coverage_limit_weakened(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)

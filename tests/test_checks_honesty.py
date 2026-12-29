@@ -2068,3 +2068,48 @@ def test_wc403_existing_masked_recipe_is_quiet(repo, new):
 def test_wc403_recipe_inline_comment_is_quiet(repo, path):
     repo.write({path: "test:\n\tpytest  # was pytest || true\n"})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_fail_under_lowered_pyproject(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 40\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert found[0].severity.value == "warning"
+    assert "90" in found[0].message and "40" in found[0].message
+
+
+def test_wc403_coverage_fail_under_removed_and_raised(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nshow_missing = true\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "90" in found[0].message and "removed" in found[0].message
+
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 95\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_coverage_fail_under_coveragerc_and_setup_cfg(repo):
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 85\n",
+            "setup.cfg": "[coverage:report]\nfail_under = 80\n",
+        }
+    ).commit()
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 50\n",
+            "setup.cfg": "[coverage:report]\nfail_under = 70\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert {f.path for f in found} == {".coveragerc", "setup.cfg"}
+
+
+def test_wc403_cov_fail_under_in_pytest_addopts(repo):
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=90"\n'}).commit()
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=60"\n'})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "90" in found[0].message and "60" in found[0].message
