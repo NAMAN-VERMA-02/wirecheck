@@ -6,6 +6,7 @@ import builtins
 import os
 import re
 import sys
+import tomllib
 from collections.abc import Iterator
 from functools import cache
 from pathlib import PurePosixPath
@@ -13,6 +14,7 @@ from pathlib import PurePosixPath
 from ..deps import _NEWER_STDLIB
 from ..gitdiff import ChangeSet, decode_source, decode_text
 from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -85,6 +87,24 @@ _REMOVED_STDLIB = {
 # These names are intentional in practice: CPython's test package and the
 # standard-library module that prints the Zen of Python.
 _STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
+
+# Modules that only exist inside another program (embedded Python / host runtime)
+# and are not distributed on PyPI in that form.
+_HOST_SUPPLIED_MODULES = frozenset(
+    {
+        "bpy",  # Blender
+        "bmesh",  # Blender
+        "gdb",  # GDB
+        "lldb",  # LLDB
+        "idaapi",  # IDA Pro
+        "idc",  # IDA Pro
+        "maya",  # Autodesk Maya
+        "hou",  # SideFX Houdini
+        "unreal",  # Unreal Engine
+        "machine",  # MicroPython
+        "micropython",  # MicroPython
+    }
+)
 
 
 def _public_names(m: Module) -> set[str]:
@@ -369,6 +389,106 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
 
 
+def _script_entries(text: str) -> dict[tuple[str, str], str]:
+    """Read only the three supported script tables, including their dotted-key forms."""
+    data = tomllib.loads(text)
+    entries = {}
+    for table in ("project.scripts", "project.gui-scripts", "tool.poetry.scripts"):
+        values = data
+        for part in table.split("."):
+            values = values.get(part) if isinstance(values, dict) else None
+        if isinstance(values, dict):
+            entries.update({(table, key): value for key, value in values.items() if isinstance(value, str)})
+    return entries
+
+
+def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> int:
+    """Locate a simple entry in its table, not another entry with the same value."""
+    header = ""
+    for number, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if stripped.startswith("["):
+            header = raw
+        if "=" not in raw or stripped.startswith("#") or (value not in raw and "\\" not in raw):
+            continue
+        try:
+            if _script_entries(f"{header}\n{raw}").get(entry) == value:
+                return number
+        except tomllib.TOMLDecodeError:
+            continue
+    return next((n for n, raw in enumerate(lines, 1) if value in raw and not raw.lstrip().startswith("#")), 1)
+
+
+def unresolved_script_entries(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: newly declared simple script entry points must resolve in this project."""
+    idx = ctx.index
+    for path in ctx.changes.changed_files:
+        if PurePosixPath(path).name != "pyproject.toml" or ctx.config.is_excluded(path) or ctx.is_test_data(path):
+            continue
+        if ctx.changes.staged:
+            text = ctx.changes.current_sources.get(path, "")
+        else:
+            try:
+                file = idx.root / path
+                if file.stat().st_size > ctx.config.max_file_bytes:
+                    continue
+                text = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+        try:
+            old = _script_entries(ctx.changes.base_sources.get(path) or "")
+            new = _script_entries(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        lines = text.splitlines()
+        for entry, value in new.items():
+            if old.get(entry) == value:
+                continue
+            module, _, name = (part.strip() for part in value.partition(":"))
+            if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+                continue  # extras, dotted attributes and non-object script entries
+            if not idx.is_project_module(module):
+                continue
+            line = _script_entry_line(lines, entry, value)
+            ignore = _SUPPRESS_RE.search(lines[line - 1]) if lines else None
+            if ignore and _ignored_rules(ignore[1]) & {"*", "WC101"}:
+                continue
+            target = idx.resolve(module)
+            if target is None:
+                parent_name, _, last = module.rpartition(".")
+                parent = idx.resolve(parent_name) if parent_name else None
+                if parent is not None and idx.module_defines(parent, last) is not False:
+                    continue
+                if any(n.startswith(module + ".") for n in idx.modules) or unknowable_module(ctx, module):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line,
+                    f"`{module}` is not a module in this project (script entry point `{entry[1]}`)",
+                    _missing_module_hint(ctx, module, name),
+                    module,
+                )
+            elif idx.module_defines(target, name) is False:
+                if (
+                    defined_in_any_copy(ctx, module, name)
+                    or name in idx.foreign_attr_stores
+                    or (target.is_package and ctx.deps.is_external(module.split(".")[0]))
+                    or module in ctx.deps.maturin_modules
+                ):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line,
+                    f"`{name}` is not defined in `{module}` ({target.path})",
+                    did_you_mean(name, _public_names(target)) or f"Check `{target.path}` for the real name.",
+                    f"{module}.{name}",
+                )
+
+
 def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: a new source-root module must not shadow a standard-library module."""
     for m in ctx.changed_modules(importable_only=True):
@@ -405,6 +525,7 @@ def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
 
 
@@ -499,7 +620,7 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
             top = imp.module.split(".")[0]
-            if _is_tool_supplied_package(m.path, top):
+            if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
             tops.add(top)
     for m in ctx.index.scripts.values():
@@ -576,7 +697,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
-            if _is_tool_supplied_package(m.path, top):
+            if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`

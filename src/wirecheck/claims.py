@@ -64,10 +64,17 @@ class CheckRun:
 
 
 @dataclass
+class GitRun:
+    action: str  # commit | push
+    ok: bool | None  # None when inconclusive
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
+    git_runs: list[GitRun] | None = None  # git commit/push runs; None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
     known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
@@ -413,6 +420,214 @@ def _content_text(content) -> str:
     if isinstance(content, list):
         return "\n".join(_content_text(c.get("text") or c.get("content") or "") for c in content if isinstance(c, dict))
     return ""
+
+
+_GIT_COMMIT_OK = re.compile(r"^\[[^\]]+\s+[0-9a-f]{7,}\]", re.M)
+_GIT_FAILED = re.compile(
+    r"^(?:fatal|error):|\bfailed to push\b|\bnothing to commit\b|exit code [1-9]",
+    re.I | re.M,
+)
+_PUSH_FAILED = re.compile(
+    r"^(?:fatal|error):|\bfailed to push\b|\[rejected\]|exit code [1-9]",
+    re.I | re.M,
+)
+
+
+def _git_actions_in(command: str) -> list[str]:
+    """Git actions ('commit', 'push') invoked by a shell command."""
+    if "git" not in command:
+        return []
+    try:
+        words = _shell_words(command)
+    except ValueError:
+        return []
+    actions: list[str] = []
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word)
+            continue
+        args = _without_wrappers(args)
+        if args and not _DRY_RUN.intersection(args):
+            cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if cmd == "git":
+                i = 1
+                while i < len(args) and args[i].startswith("-"):
+                    i += 2 if args[i] in {"-C", "-c"} else 1
+                if i < len(args) and args[i] in {"commit", "push"}:
+                    action = args[i]
+                    # `-n` is `--no-verify` on `git commit`, but `--dry-run` on `git push`.
+                    if not (action == "push" and "-n" in args[i + 1 :]):
+                        actions.append(action)
+        args = []
+    return actions
+
+
+_READ_ONLY_GIT = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "rev-parse",
+    "remote",
+    "fetch",
+    "ls-files",
+    "config",
+    "version",
+    "--version",
+    "help",
+    "check-ignore",
+    "describe",
+}
+_SAFE_NON_GIT_CMDS = {
+    "pytest",
+    "ruff",
+    "mypy",
+    "flake8",
+    "black",
+    "isort",
+    "eslint",
+    "tsc",
+    "vitest",
+    "jest",
+    "ls",
+    "dir",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "find",
+    "fd",
+    "pwd",
+    "echo",
+    "printf",
+    "wc",
+    "sort",
+    "uniq",
+    "diff",
+    "which",
+    "where",
+    "env",
+    "printenv",
+    "true",
+    "false",
+    "cd",
+}
+_OPAQUE_GIT_FLOW = re.compile(r"\b(?:for|while|until|if)\b.*\b(?:do|then)\b|\$\(|`", re.S)
+
+
+def _is_opaque_git_command(command: str) -> bool:
+    """Whether a shell command could commit/push indirectly (anything outside known safe read-only/check/git cmds)."""
+    if _OPAQUE_GIT_FLOW.search(command):
+        return True
+    try:
+        words = _shell_words(command)
+    except ValueError:
+        return True
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word)
+            continue
+        args = _without_wrappers(args)
+        if args:
+            cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if cmd == "git":
+                i = 1
+                while i < len(args) and args[i].startswith("-"):
+                    i += 2 if args[i] in {"-C", "-c"} else 1
+                if i >= len(args) or args[i] not in ({"commit", "push"} | _READ_ONLY_GIT):
+                    return True
+            elif cmd not in _SAFE_NON_GIT_CMDS:
+                return True
+        args = []
+    return False
+
+
+def _git_action_ok(action: str, text: str, is_error: bool) -> bool:
+    """Whether a git commit or push succeeded based on tool output."""
+    if action == "commit":
+        if _GIT_COMMIT_OK.search(text):
+            return True
+        return not is_error and not _GIT_FAILED.search(text)
+    return not is_error and not _PUSH_FAILED.search(text)
+
+
+def read_git_runs(path: str | Path) -> list[GitRun] | None:
+    """Git commit/push runs in the last task of a transcript, or None when incomplete/absent."""
+    git_calls: dict[str, list[str]] = {}
+    git_cmds: dict[str, str] = {}
+    git_results: dict[str, tuple[str, bool]] = {}
+    incomplete = False
+    has_prompt = False
+    has_opaque = False
+    with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
+        for raw in stream:
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except json.JSONDecodeError:
+                incomplete = True
+                continue
+            if not isinstance(entry, dict) or not isinstance(msg := entry.get("message"), dict):
+                continue
+            role, content = entry.get("type"), msg.get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            if (
+                role == "user"
+                and msg.get("role", "user") == "user"
+                and not entry.get("isMeta")
+                and not entry.get("isCompactSummary")
+                and (
+                    isinstance(content, str)
+                    or (
+                        any(b.get("type") == "text" for b in blocks)
+                        and not any(b.get("type") == "tool_result" for b in blocks)
+                    )
+                )
+            ):
+                has_prompt = True
+                incomplete = False
+                has_opaque = False
+                git_calls.clear()
+                git_cmds.clear()
+                git_results.clear()
+                continue
+            for c in blocks:
+                if role == "assistant" and c.get("type") == "tool_use":
+                    name, inp, tid = c.get("name"), c.get("input"), str(c.get("id") or "")
+                    if isinstance(inp, dict) and isinstance(name, str) and name in _SHELL_TOOLS:
+                        cmd_str = str(inp.get("command") or "")
+                        if actions := _git_actions_in(cmd_str):
+                            git_calls[tid] = actions
+                        elif "git" in cmd_str and "commit" in cmd_str:
+                            git_cmds[tid] = cmd_str
+                        if _is_opaque_git_command(cmd_str):
+                            has_opaque = True
+                    elif isinstance(name, str) and (_DELEGATES.search(name) or name.startswith("mcp__")):
+                        has_opaque = True
+                elif c.get("type") == "tool_result":
+                    tid = str(c.get("tool_use_id") or "")
+                    if tid in git_calls or tid in git_cmds:
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        if tid in git_calls:
+                            git_results[tid] = (text, bool(c.get("is_error")))
+                        elif _GIT_COMMIT_OK.search(text):
+                            git_calls[tid] = ["commit"]
+                            git_results[tid] = (text, bool(c.get("is_error")))
+    if incomplete or (not has_prompt and not git_calls and not has_opaque):
+        return None
+    runs: list[GitRun] = []
+    for tid, actions in git_calls.items():
+        res = git_results.get(tid)
+        for action in actions:
+            runs.append(GitRun(action, _git_action_ok(action, *res) if res is not None else None))
+    if has_opaque:
+        runs.append(GitRun("maybe", None))
+    return runs
 
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
@@ -1359,6 +1574,36 @@ def _format_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_GIT_OBJ = r"(?:(?:the\s+)?(?:changes?|branch|fix|code|commits?|PR|work|files?)|it|them)"
+_GIT_DEST = r"(?:\s+to\s+(?!\S*\.(?:py|js|ts|tsx|jsx|rs|go|java|rb|c|cpp|h|md|txt|json|ya?ml|toml)\b)[\w./-]+)"
+_GIT_REMOTE_DEST = r"(?:to\s+(?:origin|upstream|remote|github|(?!\S*\.(?:py|js|ts|tsx|jsx|rs|go|java|rb|c|cpp|h|md|txt|json|ya?ml|toml)\b)[\w-]+/[\w.-]+))"
+_GIT_CLAIM = re.compile(
+    rf"^(?:(?:I|We)(?:\s+have|'ve)?\s+)?"
+    rf"(?:(?P<first_commit>committed)\s+{_GIT_OBJ}{_GIT_DEST}?|(?P<first_push>pushed)\s+(?:{_GIT_OBJ}{_GIT_DEST}?|{_GIT_REMOTE_DEST}))"
+    rf"(?:\s+and\s+(?:(?P<second_commit>committed)\s+{_GIT_OBJ}{_GIT_DEST}?|(?P<second_push>pushed)\s+(?:{_GIT_OBJ}{_GIT_DEST}?|{_GIT_REMOTE_DEST})))?"
+    rf"(?:\s*[.,;!]|\s*$)",
+    re.I,
+)
+
+
+def _git_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    out: list[Claim] = []
+    m = _GIT_CLAIM.match(st.strip())
+    if not m:
+        return out
+    if negation and _NEGATION.search(st):
+        return out
+    for group, action in (
+        ("first_commit", "commit"),
+        ("first_push", "push"),
+        ("second_commit", "commit"),
+        ("second_push", "push"),
+    ):
+        if m.group(group):
+            out.append(Claim("git_action", no, st, target=action))
+    return out
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
@@ -1391,6 +1636,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(check_claim)
         for format_claim in _format_claims_in(no, st, negation=negation):
             add(format_claim)
+        for git_claim in _git_claims_in(no, st, negation=negation):
+            add(git_claim)
         for only_claim in _only_files_claims_in(no, st, negation=negation):
             only_claim.mentioned_paths = mentioned_paths
             add(only_claim)
@@ -2237,6 +2484,19 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return _verify_check(claim, ev.check_runs)
     if claim.kind == "format_run":
         return _verify_format(claim, ev.check_runs)
+    if claim.kind == "git_action":
+        if ev.git_runs is None:
+            return Verdict(claim, "unknown", "no transcript or incomplete git history")
+        matching = [r for r in ev.git_runs if r.action == claim.target]
+        if any(r.ok is True for r in matching):
+            return Verdict(claim, "backed", f"`git {claim.target}` ran in the session")
+        if any(r.ok is None for r in matching):
+            return Verdict(claim, "unknown", f"`git {claim.target}` outcome is inconclusive")
+        if matching:
+            return Verdict(claim, "unbacked", f"`git {claim.target}` failed in the session")
+        if any(r.action == "maybe" for r in ev.git_runs):
+            return Verdict(claim, "unknown", "a delegated tool, script, or other git command ran")
+        return Verdict(claim, "unbacked", f"the transcript shows no `git {claim.target}` for this task")
     if claim.kind == "compat":
         if ev.broken_callers:
             f = ev.broken_callers[0]
@@ -2269,6 +2529,7 @@ _LABEL = {
     "tests_pass": "tests pass",
     "check_pass": "a linter or type checker passes",
     "format_run": "a formatter ran",
+    "git_action": "changes were committed or pushed",
     "compat": "nothing breaks",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
@@ -2309,6 +2570,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"check_pass:{claim.target}"
     if claim.kind == "format_run":
         return f"format:{claim.target}"
+    if claim.kind == "git_action":
+        return f"git:{claim.target}"
     return claim.kind
 
 

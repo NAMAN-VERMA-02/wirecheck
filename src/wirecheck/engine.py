@@ -176,6 +176,7 @@ def _check_claims(
     if transcript is not None:
         try:
             final, edits, ev.test_runs, ev.check_runs = claims.read_task(transcript)
+            ev.git_runs = claims.read_git_runs(transcript)
         except OSError as exc:
             raise ValueError(f"cannot read transcript {transcript}: {exc}") from exc
         if report is None:

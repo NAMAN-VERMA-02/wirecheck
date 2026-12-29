@@ -52,6 +52,91 @@ def repo(tmp_path):
 
 
 # WC101 ------------------------------------------------------------------------------
+@pytest.mark.parametrize("table", ["project.scripts", "project.gui-scripts", "tool.poetry.scripts"])
+@pytest.mark.parametrize("target, missing", [("app.user:get_user", "app.user"), ("app.users:get_uesr", "get_uesr")])
+def test_wc101_new_script_entry_point(repo, table, target, missing):
+    manifest = dedent(BASE["pyproject.toml"]).lstrip() + f'\n[{table}]\nshop = "{target}"\n'
+    repo.write({"pyproject.toml": manifest})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "pyproject.toml"
+    assert f.line == len(manifest.splitlines())
+    assert missing in f.message
+    assert "Did you mean" in f.hint
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "app.users:get_user",
+        "requests:unknown",
+        "app.dynamic:unknown",
+        "app.star:unknown",
+        "app.users:UserRepository.unknown",
+        "app.users:get_uesr [extra]",
+    ],
+)
+def test_wc101_script_entry_point_near_miss(repo, target):
+    repo.write(
+        {
+            "app/dynamic.py": "def __getattr__(name): return None\n",
+            "app/star.py": "from requests import *\n",
+        }
+    ).commit()
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + f'\n[project.scripts]\nshop = "{target}"\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_unchanged(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nshop = "app.users:get_uesr"\n'
+    repo.write({"pyproject.toml": manifest}).commit()
+    repo.write({"pyproject.toml": manifest + "# unrelated edit\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_change_with_duplicate_target(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nold = "app.users:get_uesr"\n'
+    repo.write({"pyproject.toml": manifest}).commit()
+    repo.write({"pyproject.toml": manifest + 'new = "app.users:get_uesr"\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.line == len((manifest + 'new = "app.users:get_uesr"\n').lstrip().splitlines())
+
+
+def test_wc101_script_entry_point_ignores_other_tables(repo):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.other]\nshop = "app.users:get_uesr"\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_invalid_manifest(repo):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + "\n[project.scripts]\nshop = \n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_changed_target(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nshop = "app.users:get_user"\n'
+    repo.write({"pyproject.toml": manifest}).commit()
+    repo.write({"pyproject.toml": manifest.replace("get_user", "get_uesr")})
+    assert findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_suppressed(repo):
+    repo.write(
+        {
+            "pyproject.toml": dedent(BASE["pyproject.toml"])
+            + '\n[project.scripts]\nshop = "app.users:get_uesr" # wirecheck: ignore[WC101]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_staged(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nshop = "app.users:get_uesr"\n'
+    repo.write({"pyproject.toml": manifest})
+    repo.git("add", "pyproject.toml")
+    repo.write({"pyproject.toml": BASE["pyproject.toml"]})
+    assert findings_for(repo.check(staged=True), "WC101")
+    assert not findings_for(repo.check(), "WC101")
+
+
 @pytest.mark.parametrize("name", ["json", "logging", "random"])
 def test_wc101_new_stdlib_module_at_repository_root(repo, name):
     repo.write({f"{name}.py": "VALUE = 1\n"})
@@ -1662,3 +1747,18 @@ def test_wc105_finding_survives_the_parse_cache(repo):
     second = findings_for(repo.check(use_cache=True), "WC105")
     assert [f.message for f in first] == [f.message for f in second]
     assert second
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["bpy", "bmesh", "gdb", "lldb", "idaapi", "idc", "maya", "hou", "unreal", "machine", "micropython"],
+)
+def test_wc102_silent_for_host_supplied_modules(repo, module):
+    repo.write({"app/api.py": f"import {module}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_reports_near_miss_for_host_supplied_module(repo):
+    repo.write({"app/api.py": "import bpy_helper\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "bpy_helper" in f.message

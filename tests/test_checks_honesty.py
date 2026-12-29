@@ -322,6 +322,36 @@ def test_wc401_silent_when_a_short_function_got_simpler(repo):
 
 
 @pytest.mark.parametrize(
+    "weak",
+    [
+        "assert charge(1) is not None",
+        "assert charge(1)",
+        "assert charge(1) in (100, 200, 300)",
+    ],
+)
+def test_wc403_exact_assertion_replaced_by_weaker_one(repo, weak):
+    text = dedent(BASE["tests/test_pay.py"]).replace("assert charge(1) == 100", weak)
+    repo.write({"tests/test_pay.py": text})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "weaker" in f.message and f.severity.value == "warning"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # Still exact, just a different expected value.
+        "assert charge(1) == 101",
+        # Weak check added alongside the exact one, nothing lost.
+        "assert charge(1) == 100\n    assert charge(1) is not None",
+    ],
+)
+def test_wc403_silent_when_exact_assertion_is_kept(repo, change):
+    text = dedent(BASE["tests/test_pay.py"]).replace("assert charge(1) == 100", change)
+    repo.write({"tests/test_pay.py": text})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "return {'paid': 1, 'open': 2}",
@@ -1947,6 +1977,28 @@ def test_wc403_cases_survive_the_cache_and_an_old_cache_is_reparsed(repo):
             symbol.pop("param_cases", None)
     cache.write_text(json.dumps(saved), encoding="utf-8")
     assert not findings_for(repo.check(use_cache=True), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("assert charge(1) == True", "assert charge(1)"),
+        ("assert charge(1) == False", "assert not charge(1)"),
+        ("assert len(charge(1)) == 0", "assert not charge(1)"),
+        ("assert charge(1) == []", "assert not charge(1)"),
+        ("assert type(charge(1)) == int", "assert isinstance(charge(1), int)"),
+        ("assert charge(1) == 3.0", "assert math.isclose(charge(1), 3.0)"),
+        ("assert charge(1) == [1, 2]", "assert np.array_equal(charge(1), [1, 2])"),
+        ("assert charge(1) == frame", "assert charge(1).equals(frame)"),
+        ("assert charge(1) == saved", "assert filecmp.cmp(charge(1), saved)"),
+        ("self.assertEqual(charge(1), True)", "self.assertTrue(charge(1))"),
+    ],
+)
+def test_wc403_cleanup_rewrites_stay_silent(repo, before, after):
+    text = dedent(BASE["tests/test_pay.py"]).replace("assert charge(1) == 100", before)
+    repo.write({"tests/test_pay.py": "import math\n" + text}).commit()
+    repo.write({"tests/test_pay.py": "import math\n" + text.replace(before, after)})
+    assert not findings_for(repo.check(), "WC403")
 
 
 @pytest.mark.parametrize(
