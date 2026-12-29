@@ -1408,6 +1408,58 @@ def test_wc201_method_without_self(repo):
     assert "@staticmethod" in f.hint
 
 
+def test_wc201_reports_the_example_from_the_issue(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart().total()\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`Cart.total` takes no `self`" in f.message
+
+
+def test_wc201_silent_when_the_class_is_used_as_a_namespace(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart.total()\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_another_module_uses_the_class_as_a_namespace(repo):
+    repo.write(
+        {
+            "app/cart.py": "class Cart:\n    def total():\n        return 1\n",
+            "app/use.py": "from app.cart import Cart\n\n\nCart.total()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_a_base_has_a_metaclass(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Meta(type):
+                    pass
+
+
+                class Base(metaclass=Meta):
+                    pass
+
+
+                class Cart(Base):
+                    def total():
+                        return 1
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_a_grandparent_has_a_metaclass(repo):
+    repo.write(
+        {
+            "app/base.py": "class Base(metaclass=type):\n    pass\n",
+            "app/cart.py": "from app.base import Base\n\n\nclass Cart(Base):\n    def total():\n        return 1\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
 @pytest.mark.parametrize(
     "source",
     [
