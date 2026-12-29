@@ -1970,3 +1970,22 @@ def test_wc403_cases_survive_the_cache_and_an_old_cache_is_reparsed(repo):
             symbol.pop("param_cases", None)
     cache.write_text(json.dumps(saved), encoding="utf-8")
     assert not findings_for(repo.check(use_cache=True), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("assert charge(1) == True", "assert charge(1)"),
+        ("assert charge(1) == False", "assert not charge(1)"),
+        ("assert len(charge(1)) == 0", "assert not charge(1)"),
+        ("assert charge(1) == []", "assert not charge(1)"),
+        ("assert type(charge(1)) == int", "assert isinstance(charge(1), int)"),
+        ("assert charge(1) == 3.0", "assert math.isclose(charge(1), 3.0)"),
+        ("self.assertEqual(charge(1), True)", "self.assertTrue(charge(1))"),
+    ],
+)
+def test_wc403_cleanup_rewrites_stay_silent(repo, before, after):
+    text = dedent(BASE["tests/test_pay.py"]).replace("assert charge(1) == 100", before)
+    repo.write({"tests/test_pay.py": "import math\n" + text}).commit()
+    repo.write({"tests/test_pay.py": "import math\n" + text.replace(before, after)})
+    assert not findings_for(repo.check(), "WC403")
