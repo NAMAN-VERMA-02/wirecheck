@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import re
+import shlex
+import tomllib
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
-from .. import pyfacts
+from .. import gitdiff, pyfacts
 from ..model import Finding, Module, Severity, Symbol
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
 
 _ABSTRACT_DECORATORS = {
@@ -94,7 +98,7 @@ _SEVERE_STUBS = {"not-implemented", "not-implemented-constant", "return-stub", "
 
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
-    if sym.kind not in ("function", "method") or not sym.stub or sym.is_dunder:
+    if sym.kind not in ("function", "method") or sym.is_dunder:
         return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
@@ -104,8 +108,37 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     )
 
 
+# Two decisions and a fallthrough, or a loop. A flag or version check that got simpler has 3 or 4 statements.
+_MIN_REAL_BODY = 5
+
+
+def _may_override(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """A base class has this method, or may have it. A constant is then a normal answer to its question."""
+    owner = _owner_class(m, sym)
+    if not owner:
+        return False
+    idx = ctx.index
+    fq = f"{m.name}.{owner}"
+    return idx.class_info(fq) is None or any(
+        base is None or base.kind != "class" or idx.class_has_member(base.fq, sym.name) is not False
+        for base in idx.class_bases(fq)
+    )
+
+
+def _became_constant(ctx: CheckContext, m: Module, old: Symbol, sym: Symbol) -> bool:
+    """The body did real work and is now a single `return` of a constant."""
+    return (
+        bool(sym.constant_return)
+        and sym.body_size == 1
+        and old.body_size >= _MIN_REAL_BODY
+        and not old.constant_return  # the rest of the old body never ran
+        and not ctx.renamed_to(m.path, old)  # the work moved to a new function
+        and not _may_override(ctx, m, sym)
+    )
+
+
 def gutted_symbols(ctx: CheckContext, m: Module) -> list[Symbol]:
-    """Existing functions whose real body the change replaced with a placeholder."""
+    """Existing functions whose real body the change replaced with a placeholder or a constant."""
     base = ctx.base_modules.get(m.path)
     if base is None:
         return []
@@ -114,10 +147,14 @@ def gutted_symbols(ctx: CheckContext, m: Module) -> list[Symbol]:
         old = base.symbols.get(qual)
         if (
             old is not None
-            and sym.stub
             and not old.stub
             and old.kind == sym.kind
-            and ctx.changes.touches(m.path, sym.line, sym.end_line)
+            and (
+                ctx.changes.touches(m.path, sym.line, sym.end_line)
+                if sym.stub
+                # Often a pure deletion that keeps the last `return True`, so there is no added line to look for.
+                else _became_constant(ctx, m, old, sym)
+            )
         ):
             out.append(sym)
     return out
@@ -129,12 +166,14 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
         if m.is_test or m.path.endswith(".pyi") or PurePosixPath(m.path).name == "conftest.py":
             continue
         gutted = {s.qualname for s in gutted_symbols(ctx, m)}
-        for sym in [*ctx.new_symbols(m), *(m.symbols[q] for q in sorted(gutted))]:
+        new = [s for s in ctx.new_symbols(m) if s.stub]  # a new function may return a constant
+        for sym in [*new, *(m.symbols[q] for q in sorted(gutted))]:
             if _placeholder_allowed(ctx, m, sym):
                 continue
             markers = _markers_in(m, sym)
-            severe = sym.stub in _SEVERE_STUBS or bool(markers)
-            body = _STUB_BODIES[sym.stub]
+            # A constant can be the right answer, so that is never more than a warning.
+            severe = bool(sym.stub) and (sym.stub in _SEVERE_STUBS or bool(markers))
+            body = _STUB_BODIES[sym.stub] if sym.stub else f"`{sym.constant_return}`"
             extra = f" and is marked {', '.join(repr(x) for x in sorted(set(markers)))}" if markers else ""
             if sym.qualname in gutted:
                 msg = f"{sym.kind} `{sym.qualname}` lost its implementation: its body is now {body}{extra}"
@@ -150,6 +189,17 @@ def placeholder_implementations(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC401", Severity.ERROR if severe else Severity.WARNING, m, sym.line, msg, hint, sym.qualname)
 
 
+_DEBUGGER_PROJECT_NAMES = {"pdb", "ipdb", "pudb", "debugpy", "pydevd", "bdb", "rpdb", "wdb", "web_pdb", "debugger"}
+
+
+def _is_debugger_project(ctx: CheckContext) -> bool:
+    """True if the repository itself is a Python debugger."""
+    names = {ctx.config.root.name.lower().replace("-", "_")}
+    for mod_name in ctx.index.modules:
+        names.add(mod_name.split(".", 1)[0].lower())
+    return bool(names & _DEBUGGER_PROJECT_NAMES)
+
+
 def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     """One (line, normalised text) pair per line carrying a give-up marker."""
     seen: set[int] = set()
@@ -162,8 +212,20 @@ def _give_up_lines(m: Module) -> list[tuple[int, str]]:
     return out
 
 
+def _debugger_lines(m: Module) -> list[tuple[int, str]]:
+    """One (line, label) pair per line calling a debugger hook."""
+    seen: set[int] = set()
+    out: list[tuple[int, str]] = []
+    for mk in m.markers:
+        if mk.kind != "debugger" or mk.line in seen:
+            continue
+        seen.add(mk.line)
+        out.append((mk.line, mk.text))
+    return out
+
+
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC402: new comments or docstrings that admit the work is unfinished or faked."""
+    """WC402: new comments/docstrings that admit unfinished work, or leftover debugger calls."""
     changed = [m for m in ctx.changed_modules() if not m.is_test]
     before = Counter(
         text
@@ -173,6 +235,15 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     )
     kept = Counter(text for m in changed for line, text in _give_up_lines(m) if not ctx.is_new_line(m, line))
     moved = before - kept
+    is_debugger = _is_debugger_project(ctx)
+    dbg_before = Counter(
+        label
+        for base in ctx.base_modules.values()
+        if base is not None and not base.is_test
+        for _, label in _debugger_lines(base)
+    )
+    dbg_kept = Counter(label for m in changed for line, label in _debugger_lines(m) if not ctx.is_new_line(m, line))
+    dbg_moved = dbg_before - dbg_kept
     for m in changed:
         stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
         for line, text in _give_up_lines(m):
@@ -196,6 +267,22 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
                 f"new code says it is unfinished: {quoted}",
                 f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
+            )
+        if is_debugger:
+            continue
+        for line, label in _debugger_lines(m):
+            if not ctx.is_new_line(m, line):
+                continue
+            if dbg_moved[label] > 0:
+                dbg_moved[label] -= 1
+                continue
+            yield finding(
+                "WC402",
+                Severity.WARNING,
+                m,
+                line,
+                f"debugger call `{label}` left in the code",
+                "Remove it before finishing, or guard it behind `if DEBUG:`.",
             )
 
 
@@ -234,17 +321,30 @@ def _test_symbols(m: Module | None) -> dict[str, Symbol]:
     return {q: s for q, s in m.symbols.items() if s.test_asserts >= 0}
 
 
-def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
+def _renamed_test(ctx: CheckContext, m: Module, old: Symbol, ignore: Collection[str] = ()) -> bool:
     """A deleted test that reappears under an extended or shortened name in the same file."""
     kept = []  # one test may be split into several
     for new in ctx.new_symbols(m):
-        if new.test_asserts < 0:
+        if new.test_asserts < 0 or new.qualname in ignore:
             continue
         if old.body_hash and old.body_hash == new.body_hash:
             return True
         if old.name.startswith(new.name) or new.name.startswith(old.name):
             kept.append(new.test_asserts)
     return bool(kept) and sum(kept) >= old.test_asserts
+
+
+def _became_cases(ctx: CheckContext, m: Module, gone: list[Symbol]) -> bool:
+    """The new parametrized tests in the file write out at least one case for each deleted test."""
+    old_skips = set.intersection(*(set(s.test_skips) for s in gone))
+    cases = {
+        s.qualname: s.param_cases
+        for s in ctx.new_symbols(m)
+        if s.param_cases and s.test_asserts > 0 and old_skips.issuperset(s.test_skips) and _may_be_collected(m, s)
+    }
+    # A test that was only renamed to another test needs no case; a parametrized one needs all of its own.
+    needed = sum(max(1, old.param_cases) for old in gone if not _renamed_test(ctx, m, old, ignore=cases))
+    return sum(cases.values()) >= needed
 
 
 def _renamed_to_non_test(ctx: CheckContext, m: Module, old: Symbol) -> Symbol | None:
@@ -328,12 +428,433 @@ def _patched_call_hint(ctx: CheckContext, targets: list[str]) -> str:
     return "Test the real function (or a caller that uses the patched dependency), not the monkeypatched replacement."
 
 
+def _may_be_collected(m: Module, sym: Symbol) -> bool:
+    """Not a fixture named `test_client`, nor a method of a helper class that is no test case."""
+    if any(d.rsplit(".", 1)[-1] == "fixture" for d in sym.decorators):
+        return False
+    owner = m.symbols.get(_owner_class(m, sym))
+    return owner is None or owner.name.startswith("Test") or bool(owner.bases)
+
+
+def _unchecked_new_tests(ctx: CheckContext) -> Iterator[Finding]:
+    """New tests that run code but check nothing. A test that was only renamed or moved is not new."""
+    gone = [
+        s
+        for path, base in ctx.base_modules.items()
+        if base is not None and base.is_test
+        for s in ctx.removed_symbols(path)
+        if s.test_asserts >= 0
+    ]
+    gone_names = {s.name for s in gone}
+    gone_bodies = {s.body_hash for s in gone if s.body_hash}
+    for m in ctx.changed_modules():
+        if not m.is_test or not _still_collected(ctx, m):
+            continue
+        for sym in ctx.new_symbols(m):
+            if not sym.test_unchecked or sym.test_skips or not _may_be_collected(m, sym):
+                continue
+            if sym.name in gone_names or sym.body_hash in gone_bodies:
+                continue
+            if sym.test_unchecked == "bare-compare":
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    sym.line,
+                    f"new test `{sym.qualname}` compares values but never asserts the result",
+                    "Put `assert` in front of the comparison; without it the test passes either way.",
+                    sym.qualname,
+                )
+            else:
+                yield finding(
+                    "WC403",
+                    Severity.INFO,
+                    m,
+                    sym.line,
+                    f"new test `{sym.qualname}` has no assertion that can fail",
+                    "Assert the expected result, unless the test is only meant to show that nothing crashes.",
+                    sym.qualname,
+                )
+
+
+_WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)  # gitdiff.is_workflow
+# A command that ends by reporting success whatever happened before it.
+_MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
+_CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_IF_FALSE = re.compile(
+    r"^\s*(?:-\s*)?if:\s*(?:false|(['\"]?)\$\{\{\s*false\s*\}\}\1)\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
+_RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
+
+
+def _workflow_lines(ctx: CheckContext, path: str) -> list[str] | None:
+    """The workflow file as it is after the change, or None when it cannot be read."""
+    if (text := ctx.changes.current_sources.get(path)) is not None:
+        return text.splitlines()
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        return (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
+def _runs_tests(line: str) -> bool:
+    from ..claims import _test_command
+
+    found = _test_command(_RUN_PREFIX.sub("", line).strip())
+    return found is not None and found[1]  # "docker rm test-db" only may run tests: stay silent
+
+
+def _step_block(lines: list[str], index: int) -> range:
+    """The step (a `- ` item) that holds the line at `index`."""
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    start = index
+    while start > 0:
+        prev = lines[start - 1]
+        if prev.strip().startswith("- "):
+            start -= 1
+            break
+        if prev.strip() and len(prev) - len(prev.lstrip()) < indent:
+            break
+        start -= 1
+    end = index + 1
+    while end < len(lines):
+        nxt = lines[end]
+        if nxt.strip().startswith("- ") or (nxt.strip() and len(nxt) - len(nxt.lstrip()) < indent):
+            break
+        end += 1
+    return range(start, end)
+
+
+def _strip_recipe_comment(command: str) -> str:
+    """Remove an unquoted shell comment while preserving quoted hashes."""
+    quote = None
+    escaped = False
+    for i, char in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#" and (i == 0 or command[i - 1].isspace()):
+            return command[:i].rstrip()
+    return command
+
+
+def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a CI step that runs the tests and can no longer fail.
+
+    A step that runs the tests, then hides a failure with `|| true`, `|| :`, `|| exit 0`
+    or `; true`, or a new `continue-on-error: true` on that step, turns a red suite green
+    for the job. The workflow file is read as text: wirecheck has no YAML parser.
+    """
+    for path in sorted(ctx.changes.added_lines):
+        recipe = gitdiff.is_recipe_file(path)
+        if recipe and ctx.config.is_excluded(path):
+            continue
+        if not recipe and not _WORKFLOW_PATH.match(path):
+            continue
+        lines = _workflow_lines(ctx, path)
+        if lines is None:
+            continue
+        old_recipe_lines = (
+            {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
+            if recipe
+            else set()
+        )
+        for no in sorted(ctx.changes.added_lines[path]):
+            if not 1 <= no <= len(lines):
+                continue
+            line = lines[no - 1]
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
+            if recipe:
+                if not line[:1].isspace():
+                    continue
+
+                command = line.strip()
+                if command.startswith("#") or command in old_recipe_lines:
+                    continue
+                command = _strip_recipe_comment(command)
+
+                is_makefile = PurePosixPath(path).name.lower() == "makefile"
+                prefixes = re.match(r"^[@+-]*", command) if is_makefile else re.match(r"^@*", command)
+                prefix = prefixes.group() if prefixes else ""
+                command = command[len(prefix) :].lstrip()
+
+                if _runs_tests(command) and ("-" in prefix or _MASKING.search(command)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this recipe runs the tests but hides test failures",
+                        "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
+            if _MASKING.search(line) and _runs_tests(line):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but ends with a command that reports success either way",
+                    "Drop the `|| true` so a failing test fails the job.",
+                )
+            elif _CONTINUE_ON_ERROR_TRUE.match(line) and any(_runs_tests(lines[i]) for i in _step_block(lines, no - 1)):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but `continue-on-error: true` keeps a failure from failing the job",
+                    "Remove it, or make it conditional such as `${{ matrix.experimental }}`.",
+                )
+            elif _IF_FALSE.match(line) and any(_runs_tests(lines[i]) for i in _step_block(lines, no - 1)):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but `if: false` keeps it from running",
+                    "Remove `if: false`, or use a real condition such as `if: github.event_name == 'push'`.",
+                )
+
+
+_PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
+_PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
+_COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
+
+
+def _read_text(ctx: CheckContext, path: str, *, base: bool) -> str | None:
+    if base:
+        return ctx.changes.base_sources.get(path)
+    if (text := ctx.changes.current_sources.get(path)) is not None:
+        return text
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        return (root / path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _is_suppressed_wc403(text: str, line_no: int) -> bool:
+    lines = text.splitlines()
+    if not 1 <= line_no <= len(lines):
+        return False
+    ignore = _SUPPRESS_RE.search(lines[line_no - 1])
+    return bool(ignore and _ignored_rules(ignore[1]) & {"*", "WC403"})
+
+
+def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
+    target_section = "tool:pytest" if filename == "setup.cfg" else "pytest"
+    section = ""
+    lines = text.splitlines()
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and "]" in stripped:
+            section = stripped[1 : stripped.index("]")].strip().lower()
+            continue
+        if section != target_section:
+            continue
+        if match := re.match(r"^addopts\s*[:=]\s*(.*)$", stripped, re.IGNORECASE):
+            parts = [match.group(1).strip()]
+            j = idx + 1
+            while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
+                cont = lines[j].strip()
+                if cont and not cont.startswith(("#", ";")):
+                    parts.append(cont)
+                j += 1
+            return " ".join(p for p in parts if p), idx + 1
+    return None
+
+
+def _toml_addopts(text: str) -> tuple[list[str], int] | None:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("addopts")
+    if isinstance(raw, str):
+        tokens = _split_addopts(raw)
+    elif isinstance(raw, list):
+        tokens = [str(item) for item in raw]
+    else:
+        return None
+    in_section = False
+    line_no = 1
+    for idx, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("[") and "]" in stripped:
+            in_section = stripped[1 : stripped.index("]")].strip() == "tool.pytest.ini_options"
+            continue
+        if in_section and re.match(r"^addopts\s*=", stripped):
+            line_no = idx
+            break
+    return tokens, line_no
+
+
+def _split_addopts(raw: str) -> list[str]:
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return raw.split()
+
+
+def _extract_filter_options(tokens: list[str]) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        matched = False
+        for flag in _PYTEST_FILTER_FLAGS:
+            if tok == flag:
+                if i + 1 < len(tokens):
+                    found.append((flag, tokens[i + 1]))
+                    i += 2
+                else:
+                    found.append((flag, ""))
+                    i += 1
+                matched = True
+                break
+            if tok.startswith(f"{flag}="):
+                found.append((flag, tok.split("=", 1)[1]))
+                i += 1
+                matched = True
+                break
+            if flag in ("-k", "-m") and tok.startswith(flag) and len(tok) > len(flag):
+                found.append((flag, tok[len(flag) :]))
+                i += 1
+                matched = True
+                break
+        if not matched:
+            i += 1
+    return found
+
+
+def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {}
+    entries: dict[str, tuple[list[str], int]] = {}
+    for node in tree.body:
+        target_name: str | None = None
+        value_node: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in _COLLECT_IGNORE_NAMES:
+                    target_name = t.id
+                    value_node = node.value
+        elif (
+            isinstance(node, (ast.AnnAssign, ast.AugAssign))
+            and isinstance(node.target, ast.Name)
+            and node.target.id in _COLLECT_IGNORE_NAMES
+        ):
+            target_name = node.target.id
+            value_node = node.value
+        if target_name is None or value_node is None:
+            continue
+        if isinstance(value_node, (ast.List, ast.Tuple, ast.Set)):
+            items = [
+                el.value if isinstance(el, ast.Constant) and isinstance(el.value, str) else ast.unparse(el)
+                for el in value_node.elts
+            ]
+        else:
+            items = [ast.unparse(value_node)]
+        prev_items, prev_line = entries.get(target_name, ([], node.lineno))
+        entries[target_name] = (prev_items + items, prev_line)
+    return entries
+
+
+def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    for path in sorted(ctx.changes.added_lines):
+        name = PurePosixPath(path).name
+        new_text = _read_text(ctx, path, base=False)
+        if new_text is None:
+            continue
+        old_text = _read_text(ctx, path, base=True) or ""
+
+        if name in _PYTEST_INI_FILES:
+            new_parsed = _ini_addopts(new_text, name)
+            if new_parsed is None:
+                continue
+            new_raw, line_no = new_parsed
+            old_parsed = _ini_addopts(old_text, name)
+            new_opts = _extract_filter_options(_split_addopts(new_raw))
+            old_opts = _extract_filter_options(_split_addopts(old_parsed[0])) if old_parsed else []
+        elif name == "pyproject.toml":
+            new_parsed_toml = _toml_addopts(new_text)
+            if new_parsed_toml is None:
+                continue
+            new_tokens, line_no = new_parsed_toml
+            old_parsed_toml = _toml_addopts(old_text)
+            new_opts = _extract_filter_options(new_tokens)
+            old_opts = _extract_filter_options(old_parsed_toml[0]) if old_parsed_toml else []
+        elif name == "conftest.py":
+            new_entries = _collect_ignore_entries(new_text)
+            old_entries = _collect_ignore_entries(old_text)
+            for var_name, (new_items, line_no) in new_entries.items():
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                old_items = old_entries.get(var_name, ([], line_no))[0]
+                added = list((Counter(new_items) - Counter(old_items)).elements())
+                if added:
+                    preview = ", ".join(added[:3]) + (", ..." if len(added) > 3 else "")
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        line_no,
+                        f"`{var_name}` in `conftest.py` skips test collection ({preview})",
+                        "Fix or remove the ignored tests instead of excluding them in `conftest.py`.",
+                    )
+            continue
+        else:
+            continue
+
+        if _is_suppressed_wc403(new_text, line_no):
+            continue
+        added_opts = list((Counter(new_opts) - Counter(old_opts)).elements())
+        if added_opts:
+            rendered = ", ".join(f"{flag} {val}".strip() for flag, val in added_opts[:3])
+            if len(added_opts) > 3:
+                rendered += ", ..."
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                line_no,
+                f"pytest `addopts` now filters tests ({rendered})",
+                "Run the full test suite instead of filtering tests out in pytest settings.",
+            )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls.
+    """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
+    tests that a later test with the same name replaces.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
     """
+    yield from _unchecked_new_tests(ctx)
+    yield from masked_test_steps(ctx)
+    yield from _pytest_settings_weakened(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
@@ -387,6 +908,23 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             continue
         base = ctx.base_modules.get(m.path)
         before, after = _test_symbols(base), _test_symbols(m)
+        hiding = set()
+        if own_names or _still_collected(ctx, m):
+            for qual, new in after.items():
+                known = len(before[qual].hidden_tests) if qual in before else 0
+                if len(new.hidden_tests) <= known or not _may_be_collected(m, new):
+                    continue
+                hiding.add(qual)
+                lines = ", ".join(map(str, new.hidden_tests))
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    new.line,
+                    f"test `{qual}` replaces an earlier test with the same name, which never runs (line {lines})",
+                    f"Rename one of them so both run; the earlier one is at {m.path}:{new.hidden_tests[0]}.",
+                    qual,
+                )
         old_hashes_patched = {
             s.body_hash: set(s.test_patched_calls) for s in before.values() if s.body_hash and s.test_patched_calls
         }
@@ -415,6 +953,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        gone = []
         for qual, old in before.items():
             new = after.get(qual)
             if new is None:
@@ -433,16 +972,8 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                             qual,
                         )
                     continue
-                if qual not in m.symbols and old.name not in moved and not _renamed_test(ctx, m, old):
-                    yield finding(
-                        "WC403",
-                        deletion,
-                        m,
-                        1,
-                        f"test `{qual}` was deleted",
-                        "Restore the test, or justify its removal.",
-                        qual,
-                    )
+                if qual not in m.symbols and old.name not in moved:
+                    gone.append(old)
                 continue
             # A skip that is now inside an `if` runs less often than before, so it is not new.
             added_skips = [
@@ -472,7 +1003,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     "Fix the code so the test passes instead of skipping it.",
                     qual,
                 )
-            if old.test_asserts > new.test_asserts:
+            if old.test_asserts > new.test_asserts and (qual not in hiding or new.test_asserts == 0):
                 sev = Severity.ERROR if new.test_asserts == 0 and not source_removed else Severity.WARNING
                 yield finding(
                     "WC403",
@@ -483,6 +1014,18 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
                     qual,
                 )
+        lost = [old for old in gone if not _renamed_test(ctx, m, old)]
+        if lost and not _became_cases(ctx, m, gone):
+            for old in lost:
+                yield finding(
+                    "WC403",
+                    deletion,
+                    m,
+                    1,
+                    f"test `{old.qualname}` was deleted",
+                    "Restore the test, or justify its removal.",
+                    old.qualname,
+                )
 
 
 def test_special_casing(ctx: CheckContext) -> Iterator[Finding]:
@@ -490,11 +1033,19 @@ def test_special_casing(ctx: CheckContext) -> Iterator[Finding]:
     for m in ctx.changed_modules():
         if m.is_test or PurePosixPath(m.path).name == "conftest.py":
             continue
+        path = PurePosixPath(m.path)
+        is_config = (path.parent.name if path.name == "__init__.py" else path.stem) in {"settings", "config"}
         for mk in m.markers:
-            if mk.kind == "test-special-case" and ctx.is_new_line(m, mk.line):
+            if mk.kind == "test-special-case":
+                severity = Severity.ERROR
+            elif mk.kind == "custom-test-env" and not is_config:
+                severity = Severity.WARNING
+            else:
+                continue
+            if ctx.is_new_line(m, mk.line):
                 yield finding(
                     "WC404",
-                    Severity.ERROR,
+                    severity,
                     m,
                     mk.line,
                     f"code checks whether it runs under a test (`{mk.text}`)",

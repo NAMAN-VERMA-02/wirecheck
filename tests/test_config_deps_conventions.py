@@ -207,6 +207,98 @@ def test_staged_check_reads_utf16_requirements_and_includes(tmp_path):
     assert f.symbol == "third_fake_pkg"
 
 
+def test_pixi_dependencies_from_pixi_toml(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [dependencies]
+                polars = "1.*"
+
+                [pypi-dependencies]
+                rich = "*"
+
+                [feature.test.dependencies]
+                pytest = "*"
+
+                [feature.lint.pypi-dependencies]
+                ruff = ">=0.6"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "rich", "pytest", "ruff"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependencies_from_target_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [target.linux-64.dependencies]
+                numpy = "*"
+
+                [feature.gpu.target.linux-64.pypi-dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"numpy", "cupy"} <= names
+
+
+def test_pixi_dependencies_from_host_and_build_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [host-dependencies]
+                python = "3.12.*"
+
+                [build-dependencies]
+                cmake = "*"
+
+                [package.run-dependencies]
+                rich = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"python", "cmake", "rich"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependencies_from_pyproject_tool_pixi(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.pixi.dependencies]
+                polars = "1.*"
+
+                [tool.pixi.pypi-dependencies]
+                rich = "*"
+
+                [tool.pixi.feature.gpu.dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "rich", "cupy"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependency_is_not_reported_as_undeclared(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "pixi.toml": '[dependencies]\nfirst_fake_pkg = "1.*"\n'})
+    repo.commit()
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\n"})
+    repo.git("add", "-A")
+    (f,) = findings_for(repo.check(staged=True), "WC102")
+    assert f.symbol == "second_fake_pkg"
+
+
 @pytest.mark.parametrize(("manifest", "prefix"), [("pyproject.toml", "tool.hatch."), ("hatch.toml", "")])
 def test_hatch_dependencies_from_all_environments(tmp_path, manifest, prefix):
     write(
@@ -468,6 +560,23 @@ def test_requirements_follows_r_and_requirement_includes(tmp_path):
     assert "should-not-be-read" not in names
 
 
+def test_requirements_include_without_a_known_extension(tmp_path):
+    # pip reads `-r deps/base` whatever the name, so its lines count as declared.
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "-r deps/base\n-r deps/base.reqs\n-r pyproject.toml\n",
+            "deps/base": "polars\n-r nested/extra\n",
+            "deps/base.reqs": "httpx\n",
+            "deps/nested/extra": "duckdb\n",
+            "pyproject.toml": '[project]\nname = "shop"\ndependencies = ["attrs>=23"]\n',
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "httpx", "duckdb", "attrs"} <= names
+    assert "shop" not in names
+
+
 def test_requirements_include_in_staged_tree(tmp_path):
     import subprocess
 
@@ -486,6 +595,28 @@ def test_requirements_include_in_staged_tree(tmp_path):
     # Remove working-tree files to prove reads come from the git index.
     (tmp_path / "deps" / "base.txt").unlink()
     (tmp_path / "deps" / "loop.txt").unlink()
+    oracle = DependencyOracle(tmp_path, set(), staged_tree=StagedTree.load(tmp_path))
+    assert {"polars", "duckdb"} <= oracle.declared
+
+
+def test_requirements_include_without_extension_in_staged_tree(tmp_path):
+    import subprocess
+
+    from wirecheck.gitdiff import StagedTree
+
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "-r deps/base\n",
+            "deps/base": "polars\n-r nested/extra\n",
+            "deps/nested/extra": "duckdb\n",
+        },
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    # Remove working-tree files to prove reads come from the git index.
+    (tmp_path / "deps" / "base").unlink()
+    (tmp_path / "deps" / "nested" / "extra").unlink()
     oracle = DependencyOracle(tmp_path, set(), staged_tree=StagedTree.load(tmp_path))
     assert {"polars", "duckdb"} <= oracle.declared
 
@@ -846,6 +977,25 @@ def test_wc102_conda_variant_filename_and_short_form_pass_check(tmp_path, staged
         ("bluetooth", "pybluez"),
         ("memcache", "python-memcached"),
         ("telebot", "pyTelegramBotAPI"),
+        ("playhouse", "peewee"),
+        ("grpc_tools", "grpcio-tools"),
+        ("grpc_status", "grpcio-status"),
+        ("skbio", "scikit-bio"),
+        ("sksurv", "scikit-survival"),
+        ("piptools", "pip-tools"),
+        ("odf", "odfpy"),
+        ("past", "future"),
+        ("osgeo", "gdal"),
+        ("pwn", "pwntools"),
+        ("shapefile", "pyshp"),
+        ("whisper", "openai-whisper"),
+        ("talib", "ta-lib"),
+        ("airflow", "apache-airflow"),
+        ("airflow", "apache-airflow-core"),
+        ("win32file", "pywin32"),
+        ("win32event", "pywin32"),
+        ("win32process", "pywin32"),
+        ("win32service", "pywin32"),
     ],
 )
 def test_import_name_that_differs_from_the_package_is_declared(tmp_path, module, dist):
@@ -918,3 +1068,100 @@ def test_conventions_and_hubs_are_mined_with_evidence(tmp_path):
     hubs = find_hubs(idx, set())
     assert hubs["plugins"].hub_path == "plugins/__init__.py" and len(hubs["plugins"].registered) == 4
     assert conv.to_dict()["conventions"]
+
+
+def _python_project(tmp_path, requires=">=3.9", files=None):
+    pyproject = f'[project]\nname = "x"\nversion = "0"\nrequires-python = "{requires}"\n'
+    base = {"pyproject.toml": pyproject, "app/__init__.py": "", "app/a.py": "import sys\n"}
+    return Repo(tmp_path).write({**base, **(files or {})}).commit()
+
+
+@pytest.mark.parametrize("requires", [">=3.9", ">=3.8,<4", "~=3.10", ">3.8", "==3.10.*"])
+def test_wc102_stdlib_module_newer_than_requires_python(tmp_path, requires):
+    repo = _python_project(tmp_path, requires).write({"app/a.py": "import tomllib\n"})
+    (found,) = findings_for(repo.check(), "WC102")
+    assert found.severity == Severity.ERROR and found.symbol == "tomllib"
+    assert "3.11" in found.message and "tomli" in found.hint
+
+
+@pytest.mark.parametrize("requires", [">=3.11", ">=3.12,<4", "~=3.11", "<4", "!=3.9.*", ""])
+def test_wc102_stdlib_module_allowed_by_requires_python(tmp_path, requires):
+    repo = _python_project(tmp_path, requires).write({"app/a.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "try:\n    import tomllib\nexcept ImportError:\n    tomllib = None\n",
+        "import sys\nif sys.version_info >= (3, 11):\n    import tomllib\n",
+        "import sys\nif sys.version_info < (3, 11):\n    pass\nelse:\n    import tomllib\n",
+        "import sys\nif sys.version_info < (3, 11):\n    raise RuntimeError\nimport tomllib\n",
+        "import sys\nNEW = sys.version_info >= (3, 11)\nif NEW:\n    import tomllib\n",
+        "from .compat import PY311\nif PY311:\n    import tomllib\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import tomllib\n",
+        "import importlib.util\nif importlib.util.find_spec('tomllib'):\n    import tomllib\n",
+    ],
+)
+def test_wc102_guarded_newer_stdlib_import_is_silent(tmp_path, code):
+    repo = _python_project(tmp_path, files={"app/compat.py": "PY311 = True\n"}).write({"app/a.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_a_version_check_covers_only_its_own_block(tmp_path):
+    code = "import sys\nif sys.version_info >= (3, 11):\n    pass\nimport tomllib\n"
+    repo = _python_project(tmp_path).write({"app/a.py": code})
+    assert findings_for(repo.check(), "WC102")
+
+
+def test_wc102_an_early_return_covers_only_its_function(tmp_path):
+    code = "import sys\ndef f():\n    if sys.version_info < (3, 11):\n        return\n    import tomllib\nimport zoneinfo\n"
+    repo = _python_project(tmp_path, ">=3.8").write({"app/a.py": code})
+    assert [f.symbol for f in findings_for(repo.check(), "WC102")] == ["zoneinfo"]
+
+
+def test_wc102_module_that_is_only_imported_after_a_version_check(tmp_path):
+    user = "import sys\nif sys.version_info >= (3, 11):\n    from app import _py311\n"
+    repo = _python_project(tmp_path, files={"app/b.py": user})
+    repo.write({"app/_py311.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_newer_stdlib_import_that_the_project_already_needs(tmp_path):
+    repo = _python_project(tmp_path, files={"app/old.py": "import tomllib\n"})
+    repo.write({"app/a.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_guarded_use_elsewhere_does_not_excuse_an_unguarded_one(tmp_path):
+    old = "try:\n    import tomllib\nexcept ImportError:\n    tomllib = None\n"
+    repo = _python_project(tmp_path, files={"app/old.py": old}).write({"app/a.py": "import tomllib\n"})
+    assert findings_for(repo.check(), "WC102")
+
+
+def test_wc102_lazy_and_test_imports_of_a_newer_module(tmp_path):
+    repo = _python_project(tmp_path)
+    repo.write(
+        {
+            "app/a.py": "def load():\n    import tomllib\n",
+            "tests/test_a.py": "def test_a():\n    import zoneinfo\n",
+            "tests/test_b.py": "import sys\nimport pytest\n"
+            "pytestmark = pytest.mark.skipif(sys.version_info < (3, 11), reason='new')\nimport tomllib\n",
+        }
+    )
+    (found,) = findings_for(repo.check(), "WC102")
+    assert found.path == "app/a.py" and found.severity == Severity.WARNING
+
+
+def test_wc102_requires_python_of_the_nearest_project(tmp_path):
+    inner = '[project]\nname = "new"\nversion = "0"\nrequires-python = ">=3.12"\n'
+    repo = _python_project(tmp_path, files={"packages/new/pyproject.toml": inner})
+    repo.write({"packages/new/new/__init__.py": "import tomllib\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_staged_check_reads_the_staged_requires_python(tmp_path):
+    repo = _python_project(tmp_path).write({"app/a.py": "import tomllib\n"})
+    repo.git("add", "-A")
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.12"\n')
+    assert findings_for(repo.check(staged=True), "WC102")

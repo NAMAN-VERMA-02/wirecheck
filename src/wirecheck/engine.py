@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import claims, gitdiff
+from . import claims, gitdiff, notebook
 from .checks import CheckContext, build_base_modules, run_checks
+from .checks.existence import merge_conflicts
 from .config import Config, load_config
 from .conventions import Conventions, find_hubs, mine
-from .deps import DependencyOracle
+from .deps import DependencyOracle, declared_at
 from .gitdiff import ChangeSet
 from .index import ProjectIndex, build_index, list_files
 from .model import Finding, Severity
@@ -70,18 +71,39 @@ def _collect(
             missing = _missing_paths(root, paths, set())
             if missing:
                 raise ValueError("no such path: " + ", ".join(missing))
-        listed = [p for p in list_files(root, cfg) if p.endswith(".py")]
+        listed = [p for p in list_files(root, cfg) if p.endswith(".py") or gitdiff.is_notebook(p)]
         if paths is not None:
             wanted = gitdiff._normalise_paths(root, paths)
             listed = [p for p in listed if gitdiff._selected(p, wanted)]
         return gitdiff.changes_for_files(root, listed), False
     resolved = gitdiff.resolve_base(root, base) if base is not None else "HEAD"
-    changes = gitdiff.collect_at_root(root, resolved, staged=staged, paths=paths)
+    changes = gitdiff.collect_at_root(root, resolved, only_python=False, staged=staged, paths=paths)
     if paths is not None:
         missing = _missing_paths(root, paths, changes.touched)
         if missing:
             raise ValueError("no such path: " + ", ".join(missing))
     return changes, True
+
+
+def _load_notebooks(root: Path, cfg: Config, changes: ChangeSet) -> dict[str, notebook.Notebook]:
+    """The changed notebooks. Nothing imports a notebook, so the index does not need the others.
+
+    `max_file_bytes` does not apply: a few plots in the outputs exceed it, however short the code is.
+    """
+    out = {}
+    for path in changes.changed_notebooks:
+        if cfg.is_excluded(path):
+            continue
+        text = changes.current_sources.get(path)
+        if text is None:
+            try:
+                text = gitdiff.decode_source((root / path).read_bytes())
+            except OSError:
+                continue
+        loaded = notebook.load(text, path, changes.base_sources.get(path))
+        if loaded is not None:
+            out[path] = loaded
+    return out
 
 
 def _diff_evidence(root: Path, base: str | None, staged: bool) -> claims.Evidence:
@@ -117,6 +139,17 @@ def _diff_evidence(root: Path, base: str | None, staged: bool) -> claims.Evidenc
                 data = path.read_bytes()
                 text = "" if b"\x00" in data[:8000] else data.decode("utf-8-sig", "replace")
                 ev.files.append(claims.FileDiff(path=rel, status="added", added=text.splitlines()))
+        reqs = [
+            f
+            for f in ev.files
+            if f.added and claims.is_requirements(f.path) and (staged or not (root / f.path).is_symlink())
+        ]
+        if base and reqs:
+            ev.known_dependencies = declared_at(root, base)
+        staged_texts = gitdiff.read_blobs(root, [f":{f.path}" for f in reqs]) if staged else {}
+        for f in reqs:
+            raw = staged_texts.get(f":{f.path}") if staged else (root / f.path).read_bytes()
+            f.text = None if raw is None else gitdiff.decode_text(raw)
     except (gitdiff.GitError, OSError):
         ev.truncated = True
     return ev
@@ -142,7 +175,7 @@ def _check_claims(
     ev.broken_callers = [f for f in findings if f.rule in ("WC202", "WC203")]
     if transcript is not None:
         try:
-            final, edits, ev.test_runs = claims.read_transcript(transcript)
+            final, edits, ev.test_runs, ev.check_runs = claims.read_task(transcript)
         except OSError as exc:
             raise ValueError(f"cannot read transcript {transcript}: {exc}") from exc
         if report is None:
@@ -256,9 +289,39 @@ def run_check(
         raise ValueError("--files cannot be combined with --staged, --base or path filters")
     cfg = config or load_config(root, staged=staged)
     changes, has_git = _collect(root, cfg, base, staged, paths, files)
+    conflict_findings = []
+    if cfg.rule_enabled("WC100") and (rules is None or "WC100" in rules):
+        conflict_changes = replace(
+            changes,
+            added_lines={
+                path: lines
+                for path, lines in changes.added_lines.items()
+                if not path.endswith(".py") and not cfg.is_excluded(path)
+            },
+        )
+        conflict_findings = list(merge_conflicts(conflict_changes))
+        for f in conflict_findings:
+            f.severity = cfg.severity.get(f.rule, f.severity)
+
+    # Workflow and pytest config files are read as text by WC403, so their added lines stay in the change set.
+    def kept(p: str) -> bool:
+        return (
+            gitdiff.has_code(p) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p) or gitdiff.is_recipe_file(p)
+        )
+
+    changes = replace(
+        changes,
+        added_lines={p: v for p, v in changes.added_lines.items() if kept(p)},
+        new_files={p for p in changes.new_files if kept(p)},
+        deleted_files={p for p in changes.deleted_files if p.endswith(".py")},
+        renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
+        base_sources={p: v for p, v in changes.base_sources.items() if kept(p)},
+        current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},
+    )
+    has_python_changes = bool(changes.added_lines or changes.deleted_files)
     # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
-    if not include_contracts and not changes.added_lines and not changes.deleted_files:
-        result = CheckResult(root, changes.base, [], [], 0.0)
+    if not include_contracts and not has_python_changes:
+        result = CheckResult(root, changes.base, conflict_findings, [], 0.0)
         if report is not None or transcript is not None:
             result.claim_verdicts = _check_claims(
                 root, cfg, changes, has_git, result.findings, report, transcript, rules, report_path
@@ -277,23 +340,27 @@ def run_check(
             root, index.top_packages, cfg.known_packages, manifest_dirs=index.manifests, staged_tree=tree
         ),
         base_modules=build_base_modules(index, changes),
+        notebooks=_load_notebooks(root, cfg, changes),
         hubs=find_hubs(index, set(changes.new_files)),
         history_loader=_history_loader(root, use_cache) if has_git else None,
         touched=changes.touched if has_git else None,
     )
     contracts.hubs = ctx.hubs
-    findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    checked = sorted(changes.added_lines)
+    findings = run_checks(ctx, rules) if checked or changes.deleted_files else []
+    findings.extend(conflict_findings)
+    findings.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
     verdicts = None
     if report is not None or transcript is not None:
         verdicts = _check_claims(root, cfg, changes, has_git, findings, report, transcript, rules, report_path)
     index.save_cache()
     stats = dict(index.stats)
-    stats.update({"changed_files": len(changed), "deleted_files": len(changes.deleted_files)})
+    stats.update({"changed_files": len(checked), "deleted_files": len(changes.deleted_files)})
     return CheckResult(
         root=root,
         base=changes.base,
         findings=findings,
-        files_checked=sorted(changed),
+        files_checked=checked,
         duration_s=round(time.perf_counter() - started, 4),
         stats=stats,
         contracts=contracts,

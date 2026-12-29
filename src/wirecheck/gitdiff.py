@@ -74,6 +74,35 @@ def decode_source(data: bytes) -> str:
         return data.decode("latin-1")
 
 
+def is_notebook(path: str) -> bool:
+    return path.endswith(".ipynb")
+
+
+def has_code(path: str) -> bool:
+    return path.endswith(".py") or is_notebook(path)
+
+
+_WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
+
+
+def is_workflow(path: str) -> bool:
+    """A GitHub Actions workflow file: the one non-Python file whose text the checks read."""
+    return bool(_WORKFLOW_PATH.match(path))
+
+
+def is_recipe_file(path: str) -> bool:
+    """Makefiles and justfiles read as text by WC403."""
+    return path.rsplit("/", 1)[-1].lower() in {"makefile", "justfile"}
+
+
+_PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
+
+
+def is_pytest_settings(path: str) -> bool:
+    """Pytest config files read as text by WC403."""
+    return path.rsplit("/", 1)[-1] in _PYTEST_SETTINGS_NAMES
+
+
 @dataclass
 class ChangeSet:
     base: str | None
@@ -91,7 +120,12 @@ class ChangeSet:
 
     @property
     def changed_files(self) -> list[str]:
-        return sorted(self.added_lines)
+        return sorted(p for p in self.added_lines if not is_notebook(p))
+
+    @property
+    def changed_notebooks(self) -> list[str]:
+        """Kept apart from `changed_files`: their added lines are lines of JSON, not of Python."""
+        return sorted(p for p in self.added_lines if is_notebook(p))
 
     def removed_paths(self) -> set[str]:
         """Paths that no longer exist after the change: deleted files and renamed-away paths."""
@@ -491,7 +525,7 @@ def collect_at_root(
     wanted = _normalise_paths(top, paths)
 
     def keep(p: str | None) -> bool:
-        return p is not None and (p.endswith(".py") or not only_python)
+        return p is not None and (p.endswith(".py") or is_notebook(p) or not only_python)
 
     against = base_rev if base_rev is not None else _empty_tree_id(top)
     cmd = ["diff", *_diff_flags(), "--raw", "--numstat", "-z", "--no-abbrev"]
@@ -516,8 +550,20 @@ def collect_at_root(
             old_is_file = new_is_file = e.new is not None
         old = e.old if old_is_file and keep(e.old) else None
         new = e.new if new_is_file and keep(e.new) else None
+        if (
+            old is not None
+            and new is not None
+            and Path(old).suffix != Path(new).suffix
+            and (has_code(old) or has_code(new))
+        ):
+            # `a.py` renamed to `a.txt`, or converted to a notebook by jupytext: the module is gone, and the
+            # new file is not a version of it.
+            if old.endswith(".py"):
+                cs.deleted_files.add(old)
+                cs.base_sources[old] = None  # filled below
+            old = None
         if new is None:
-            if old is not None and (e.new != old or not new_is_file):
+            if old is not None and not is_notebook(old) and (e.new != old or not new_is_file):
                 cs.deleted_files.add(old)
                 cs.base_sources[old] = None  # filled below
             continue

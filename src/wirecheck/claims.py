@@ -6,7 +6,7 @@ model, and checks each one against evidence:
 
 * the diff (added and removed lines per file), from git or from a PR's patches;
 * the agent's transcript, when there is one: which files its tools edited, and whether a
-  test command ran after the last edit and passed.
+  test command, ruff or mypy ran after the last edit and passed.
 
 It is language-neutral: it looks at diff lines and paths, not at Python syntax.
 
@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .deps import _names_from_requirements, _strip_yaml_comment, normalise
 from .model import Finding, Severity
 
 UNBACKED = "WC601"
@@ -42,6 +43,8 @@ class FileDiff:
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     old_path: str = ""  # renamed: the path before the rename
+    text: str | None = None  # the whole file after the change; read for requirements files only
+    overwritten: bool = False  # written as a whole, and the content before is not known
 
 
 @dataclass
@@ -53,11 +56,21 @@ class TestRun:
 
 
 @dataclass
+class CheckRun:
+    tool: str  # ruff | mypy | lint (another linter) | types (another type checker) | maybe (a command that may run any)
+    ok: bool | None  # None when there is no conclusive result
+    after_last_edit: bool
+    partial: bool = False  # only named files or selected rules
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
+    check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
+    known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
 
     def added_text(self) -> str:
         return "\n".join(line for f in self.files for line in f.added)
@@ -136,19 +149,33 @@ _NEVER_TESTS = re.compile(
 _SHELL_EDIT = re.compile(
     r"\b(?:sed|perl)\s+-\w*i|\bgit\s+apply\b|\bpatch\s+-|\b(?:set|add)-content\b|\bout-file\b", re.I
 )
+# Commands that change files in a way that `_SHELL_EDIT` and `_written` do not tell.
+_MOVES_FILES = re.compile(
+    r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+(?:stash\b(?!\s+(?:list|show|drop|clear))|(?:checkout|switch)\b(?!\s+-[bc]\b)|"
+    r"(?:restore|reset|pull|merge|rebase|cherry-pick|revert|am|clean|rm|mv)\b)|"
+    r"(?:^|[;&|(\n])\s*(?:sudo\s+)?(?:rm|mv|cp|rsync|del|(?:remove|move|copy|rename)-item)\s",
+    re.I,
+)
+_STASH = re.compile(r"\bgit\b[^;&|\n]*\sstash\b(?!\s+(?:list|show|drop|clear|pop|apply))")
 _INSTALLS = {"install", "add", "sync", "lock", "uninstall", "remove", "ci"}
 _PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun", "uv", "poetry", "pipenv", "pdm", "cargo", "apt", "apt-get", "brew"}
 _RUN_PREFIXES = {"uv", "poetry", "pipenv", "pdm", "hatch", "pixi", "rye"}
 _SHELL_TOOLS = {"Bash", "PowerShell"}
 # Tools that can run a test suite where this transcript does not show it.
 _DELEGATES = re.compile(r"^(?:Task|Agent)$|^mcp__.*(?:run|exec|shell|bash|terminal|command|test)", re.I)
+# Claude Code keeps the log of each `Task`/`Agent` subagent next to the session's own log, and the hand-off's result
+# names it. A subagent that runs in the background reports back later in a `<task-notification>`.
+_AGENT_ID = re.compile(r"[\w-]{1,128}")
+_NOTICE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
+_TASK_ID = re.compile(r"<task-id>([\w-]+)</task-id>")
 _PARTIAL_OPTIONS = {"-k", "-m", "--lf", "--last-failed", "--testNamePattern", "-run", "--filter"}
 _ONE_TEST_FILE = re.compile(r"::|(?:^|[/\\])(?:test_[^/\\]*|[^/\\]*_test)\.(?:py|go)$|\.(?:test|spec)\.[cm]?[jt]sx?$")
 # Prose never makes a test run stale. Agents often update the README or changelog last.
 _PROSE = (".md", ".rst", ".txt", ".adoc")
 _TEST_FAILED = re.compile(
     r"\b[1-9]\d* (?:failed|errors?|failures?)\b|^FAILED\b|^ERROR\b|test result: FAILED|"
-    r"^[ \t]*[1-9]\d* failing\s*$|"  # Mocha: a line of its own, unlike a test title that ends in "2 failing"
+    r"^[ \t]*[1-9]\d* (?:fail|failing)\s*$|"  # Bun and Mocha: a line of its own, unlike a test title ending in "2 failing"
+    r"\b[1-9]\d* tests? failed out of [1-9]\d*\b|"  # CTest summary
     r"^FAIL\b|^--- FAIL|^Failed!|^[#ℹ] fail [1-9]|\bAssertionError\b|\bnpm ERR!|exit code [1-9]|(?:Failures|Errors):\s*[1-9]",
     re.MULTILINE,
 )
@@ -163,23 +190,48 @@ _JS_TOTALS = re.compile(r"^\s*Tests:?\s+(.*\b[1-9]\d* (?:passed|failed)\b.*)$", 
 _TEST_PASSED = re.compile(
     r"\b[1-9]\d* (?:passed|passing|successes)\b|^OK(?:\s|$)|^ok\s+(?!\| 0 passed)|^PASS\b|"
     r"test result: ok(?!\. 0 passed)|"
-    r"^Tests run: [1-9]\d*, Failures: 0, Errors: 0|^BUILD SUCCESS(?:FUL)?\b|^Passed!|^[#ℹ] pass [1-9]",
+    r"^Tests run: [1-9]\d*, Failures: 0, Errors: 0|^BUILD SUCCESS(?:FUL)?\b|^Passed!|^[#ℹ] pass [1-9]|"
+    r"^[ \t]*[1-9]\d* pass\s*$|"  # Bun summary line
+    r"\b[1-9]\d* examples?, 0 failures\b|"  # RSpec summary
+    r"\b100% tests passed, 0 tests failed out of [1-9]\d*\b|"  # CTest summary
+    r"\bExecuted [1-9]\d* tests?, with (?:\d+ tests? skipped and )?0 failures\b",  # Swift XCTest summary
     re.MULTILINE,
 )
 _DRY_RUN = {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--listTests", "--dry-run", "--no-run"}
 _EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "str_replace_editor"}
 
 
-def _test_command(command: str) -> tuple[str, bool, bool] | None:
-    """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
-    if not _TEST_WORD.search(command):
-        return None
+def _shell_words(command: str) -> list[str]:
+    """Words and separators of a shell command. ValueError for quoting we cannot follow."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.escape = ""  # preserve backslashes in Windows executable paths
+    return list(lexer)
+
+
+def _without_wrappers(args: list[str]) -> list[str]:
+    """The command that `env X=1`, `timeout 60`, `uv run` or `uvx` starts."""
+    while args and (args[0] in {"env", "npx", "time", "exec", "sudo"} or re.match(r"^\w+=", args[0])):
+        args = args[1:]
+    if args and args[0] == "timeout":
+        args = args[next((i + 1 for i, a in enumerate(args) if a[:1].isdigit()), 1) :]
+    if (len(args) > 1 and args[0] in _RUN_PREFIXES and args[1] == "run") or args[:2] in (
+        ["pnpm", "exec"],
+        ["bundle", "exec"],
+    ):
+        args = args[2:]
+    if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
+        args = args[1:]
+    return args
+
+
+def _test_command(command: str) -> tuple[str, bool, bool] | None:
+    """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
+    if not _TEST_WORD.search(command):
+        return None
     try:
-        words = list(lexer)
+        words = _shell_words(command)
     except ValueError:  # a heredoc or quoting we cannot follow
         return ("a shell command", False, False) if _MAYBE_TESTS.search(command) else None
     maybe = None
@@ -188,17 +240,7 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
         if word.strip(";&|\n"):
             args.append(word)
             continue
-        while args and (args[0] in {"env", "npx", "time", "exec", "sudo"} or re.match(r"^\w+=", args[0])):
-            args.pop(0)
-        if args and args[0] == "timeout":
-            args = args[next((i + 1 for i, a in enumerate(args) if a[:1].isdigit()), 1) :]
-        if (len(args) > 1 and args[0] in _RUN_PREFIXES and args[1] == "run") or args[:2] in (
-            ["pnpm", "exec"],
-            ["bundle", "exec"],
-        ):
-            args = args[2:]
-        if len(args) > 1 and args[0] == "uvx" and args[1][:1] != "-":
-            args = args[1:]
+        args = _without_wrappers(args)
         if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] == "-c":
             inner = _test_command(args[2])  # the quoted command is one word: split it again
             if inner and inner[1]:
@@ -238,6 +280,128 @@ def _test_outcome(text: str, is_error: bool, known: bool) -> bool | None:
     return True if _TEST_PASSED.search(text) else None
 
 
+# Linters and type checkers. Only the output of ruff and mypy is read.
+_OTHER_CHECKERS = {
+    **dict.fromkeys(("flake8", "pylint", "eslint", "biome", "oxlint", "black", "isort", "prettier"), "lint"),
+    **dict.fromkeys(("pyright", "basedpyright", "pyre", "pytype", "ty", "tsc", "vue-tsc"), "types"),
+}
+# A wrapper such as `make lint`, `pre-commit run` or `./ci.sh` may run them.
+_MAYBE_CHECKS = re.compile(
+    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|\bci\b|quality|style|format|\bfmt\b|pre-commit|"
+    r"^(?:make|just|task|tox|nox|invoke|poe|prek|hatch)\b|^\S+\.(?:sh|ps1|bat|cmd)\b",
+    re.I,
+)
+# No command without one of these words can start any of them. Splitting a long command is slow.
+_CHECK_WORD = re.compile(
+    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|quality|style|format|flake8|biome|black|isort|prettier|pyright|pyre|tsc|"
+    r"\.(?:sh|ps1|bat|cmd)\b|\b(?:ci|fmt|pre-commit|make|just|task|tox|nox|invoke|poe|prek|hatch|ty)\b",
+    re.I,
+)
+# Git hooks run linters too. Only then does the output of a commit look like this.
+_HOOK_OUTPUT = re.compile(r"\.{4,}\s*\(?.*(?:Passed|Failed|Skipped)|ruff|mypy|lint", re.I)
+# These choose other rules than the project does, so an error may be one that nobody asked about.
+_OTHER_RULES = {
+    *("--select", "--extend-select", "--ignore", "--extend-ignore", "--config", "--config-file", "--isolated"),
+    *("--preview", "--strict", "--python-version", "--platform"),
+}
+_NAMED_FILE = re.compile(r"\.(?:pyi?|ipynb)$", re.I)
+_RUFF_FIXED = re.compile(r"^Found [1-9]\d* errors? \(\d+ fixed, 0 remaining\)", re.M)
+_RUFF_PASSED = re.compile(r"^All checks passed!", re.M)
+_RUFF_FAILED = re.compile(
+    r"^Found [1-9]\d* errors?(?:\.| \(\d+ fixed, [1-9]\d* remaining\))|"
+    r"^\S.*?:\d+:\d+: (?:[A-Z]+\d{3,4}|invalid-syntax)\b|"  # cut-off output, `--output-format concise`
+    r"^(?:[A-Z]+\d{3,4}|invalid-syntax)\b.*\n\s*--> ",
+    re.M,
+)
+_MYPY_PASSED = re.compile(r"^Success: no issues found in [1-9]\d* source files?", re.M)
+_MYPY_FAILED = re.compile(r"^Found [1-9]\d* errors? in \d+ files?|^\S.*?:\d+(?::\d+)?: error: .*\[[a-z-]+\]\s*$", re.M)
+_NO_PYTHON_FILES = re.compile(r"No Python files found", re.I)
+# Only Python code and settings change what ruff and mypy say.
+_CHECKED_FILES = (".py", ".pyi", ".pyw", ".ipynb", ".toml", ".cfg", ".ini")
+
+
+def _check_commands(command: str) -> dict[str, tuple[bool, bool]]:
+    """{tool: (partial, other rules)} for the linters and type checkers a shell command runs, in order.
+
+    Besides the tools of `CheckRun` there is `format`, for a `ruff format` that rewrites files, and
+    `git`, for a commit or push that may start hooks.
+    """
+    found: dict[str, tuple[bool, bool]] = {}
+    word_found = _CHECK_WORD.search(command)
+    if not word_found and not re.search(r"\bgit\b", command):
+        return found
+    try:
+        words = _shell_words(command)
+    except ValueError:  # a heredoc or quoting we cannot follow
+        return {"maybe" if word_found else "git": (False, False)}
+
+    def add(tool: str, partial: bool = False, other_rules: bool = False) -> None:
+        old = found.pop(tool, (False, False))  # the last run decides the order
+        found[tool] = (old[0] or partial, old[1] or other_rules)
+
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word.strip("()") or word)
+            continue
+        args = _without_wrappers(args)
+        if args[:3] == ["uv", "tool", "run"] or args[:2] == ["pipx", "run"]:
+            args = args[args.index("run") + 1 :]
+        if len(args) > 2 and args[0] in {"bash", "sh"} and args[1] in {"-c", "-lc"}:
+            for tool, flags in _check_commands(args[2]).items():
+                add(tool, *flags)
+            args = []
+        if len(args) > 2 and re.fullmatch(r"(?:.*[/\\])?(?:py|python[\d.]*)(?:\.exe)?", args[0]) and args[1] == "-m":
+            args = args[2:]
+        if not args or _DRY_RUN.intersection(args):
+            args = []
+            continue
+        program = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe").split("@")[0]
+        rest, line = args[1:], " ".join([program, *args[1:]])
+        options = {a.split("=")[0] for a in rest}
+        other_rules = bool(_OTHER_RULES & options)
+        partial = other_rules or any(_NAMED_FILE.search(a) for a in rest)
+        if program == "ruff":
+            if "check" in rest:
+                add("ruff", partial, other_rules)
+            elif "format" in rest and not {"--check", "--diff"} & options:
+                add("format")
+        elif program == "mypy":
+            add("mypy", partial or bool({"-c", "-m", "-p"} & options), other_rules)
+        elif program in _OTHER_CHECKERS:
+            add(_OTHER_CHECKERS[program])
+        elif program == "git":
+            if {"commit", "push"} & set(rest):
+                add("git")
+        else:
+            installs = program in _PACKAGE_MANAGERS and _INSTALLS.intersection(rest[:2])
+            # A plain test run is no linter, whatever its test files are called.
+            tests = re.match(r"(?:pytest|py\.test|unittest)\b", program) and not re.search(r"ruff|mypy", line)
+            never = _NEVER_TESTS.fullmatch(program) and not re.search(r"-exec|\$\(|`", line)  # find -exec ruff check
+            if not never and not installs and not tests and _MAYBE_CHECKS.search(line):
+                add("maybe")
+        args = []
+    return found
+
+
+def _check_outcome(tool: str, text: str) -> bool | None:
+    """Whether ruff or mypy was clean; None when the output does not settle it.
+
+    The exit code is no help: it belongs to the whole command, and `| tail` hides it.
+    """
+    if re.search(
+        rf"No module named ['\"]?{tool}\b|\b{tool}: (?:command )?not found|\b{tool}['\"]? is not recognized", text
+    ):
+        return False
+    if tool == "ruff":
+        passed, failed = _RUFF_PASSED.search(text) or _RUFF_FIXED.search(text), _RUFF_FAILED.search(text)
+        if _NO_PYTHON_FILES.search(text):
+            return None
+    else:
+        passed, failed = _MYPY_PASSED.search(text), _MYPY_FAILED.search(text)
+    return None if bool(passed) == bool(failed) else bool(passed)
+
+
 def _content_text(content) -> str:
     if isinstance(content, str):
         return content
@@ -247,17 +411,220 @@ def _content_text(content) -> str:
 
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
-    """Read the last task in one pass. Incomplete logs cannot prove that no tests ran."""
+    """The report, the edits and the test runs of the last task."""
+    return read_task(path)[:3]
+
+
+def _edited_path(given: dict) -> str:
+    return str(given.get("file_path") or given.get("path") or given.get("notebook_path") or "")
+
+
+def subagent_log(session: str | Path, agent: str) -> Path:
+    """Where Claude Code writes the log of one subagent of a session."""
+    return Path(session).with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
+
+
+def handoff(entry: dict, given: object) -> tuple[str, str, str | None] | None:
+    """How a `Task`/`Agent` hand-off ran ("completed", or "async_launched" in the background), the id of its log and
+    the folder it was started from (None for a worktree of its own), or None when no log can show what it ran."""
+    result = entry.get("toolUseResult")
+    if not isinstance(result, dict) or not isinstance(given, dict):
+        return None
+    agent, status = result.get("agentId"), result.get("status")
+    if not isinstance(agent, str) or not _AGENT_ID.fullmatch(agent) or status not in ("completed", "async_launched"):
+        return None
+    apart = given.get("isolation") or result.get("worktreePath")
+    return status, agent, None if apart else str(entry.get("cwd") or "")
+
+
+def finished(entry: dict) -> list[tuple[str, bool]]:
+    """The background tasks that a log entry reports as finished, and whether each completed.
+
+    Claude Code logs the report when the task ends (`queue-operation`), and again when it is handed to the agent:
+    as a message of its own, or attached to the agent's turn when it was busy.
+    """
+    kind, text = entry.get("type"), None
+    if kind == "queue-operation":
+        text = entry.get("content")
+    elif kind == "attachment" and isinstance(attached := entry.get("attachment"), dict):
+        text = attached.get("prompt") or attached.get("content")
+    elif kind == "user" and isinstance(msg := entry.get("message"), dict):
+        text = msg.get("content")
+        if not isinstance(text, str) or not text.lstrip().startswith("<task-notification>"):
+            return []  # a prompt that quotes a report is still a prompt
+    if not isinstance(text, str):
+        return []
+    return [
+        (task.group(1), "<status>completed</status>" in notice.group(1))
+        for notice in _NOTICE.finditer(text)
+        if (task := _TASK_ID.search(notice.group(1)))
+    ]
+
+
+def moves_files(command: str) -> bool:
+    """Whether a command changes files without writing them itself, such as `git checkout -- a.py` or `rm a.py`."""
+    from .trust import _bare
+
+    return bool(_MOVES_FILES.search(_bare(command)))
+
+
+def settled(session: str | Path, agent: str, folder: str | None) -> bool:
+    """Whether the test runs in a subagent's log tell about the files that it left in `folder`.
+
+    Not when it worked in another folder (a worktree, which an agent's own definition can ask for), when its log is
+    cut off, when a subagent of its own was left running, or when it moved files after a test or stashed them.
+    """
+    if folder is None:
+        return False
+    try:
+        lines = subagent_log(session, agent).read_text(encoding="utf-8-sig", errors="replace").split("\n")
+    except OSError:
+        return False
+    began, tested = "", False
+    for raw in map(str.strip, lines):
+        if not raw:
+            continue
+        if not raw.endswith("}"):
+            return False
+        if began and '"tool_use"' not in raw and '"async_launched"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(entry, dict):
+            continue
+        began = began or str(entry.get("cwd") or "")
+        if folder and began and began != folder:
+            return False
+        result, msg = entry.get("toolUseResult"), entry.get("message")
+        if isinstance(result, dict) and result.get("status") == "async_launched":
+            return False
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or b.get("name") not in _SHELL_TOOLS:
+                continue
+            given = b.get("input")
+            command = str(given.get("command") or "") if isinstance(given, dict) else ""
+            if _STASH.search(command) or (tested and moves_files(command)):
+                return False
+            tested = tested or bool(_test_command(command))
+    return True
+
+
+def quiet_subagent(session: str | Path, agent: str) -> bool:
+    """Whether a subagent's own log shows a read-only run: no code edit, no command that changes files or may be a
+    test, and no subagent of its own. Another subagent running at the same time then cannot change what tests show."""
+    try:
+        lines = subagent_log(session, agent).read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return False
+    from .trust import _written
+
+    for raw in lines:
+        if '"tool_use"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        msg = entry.get("message") if isinstance(entry, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or not isinstance(given := b.get("input"), dict):
+                continue
+            name, command = str(b.get("name")), str(given.get("command") or "")
+            if (
+                (name in _EDIT_TOOLS and not _edited_path(given).lower().endswith(_PROSE))
+                or (
+                    name in _SHELL_TOOLS
+                    and (
+                        _SHELL_EDIT.search(command)
+                        or _written(command)
+                        or moves_files(command)
+                        or _test_command(command)
+                    )
+                )
+                or _DELEGATES.search(name)
+            ):
+                return False
+    return True
+
+
+def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None]:
+    """Read the last task in one pass. Incomplete logs cannot prove that no tests or linters ran."""
+    return _read_task(path)[:4]
+
+
+def _read_task(
+    path: str | Path, nested: bool = False
+) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None, bool, int]:
+    """`read_task`, plus whether a command may have edited files and how many prompts the log holds.
+
+    A subagent's log is read the same way (`nested`), and its test runs count as runs of this session at the point
+    where it finished, if nothing else that could change what tests show happened while it ran. Its own hand-offs
+    stay unknown.
+    """
     from .trust import _written
 
     report = ""
     changes: list[tuple[int, str, dict]] = []
     calls: dict[str, tuple[int, str, bool, bool]] = {}
     results: dict[str, bool | None] = {}
+    checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]] = {}
+    check_output: dict[str, str] = {}
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
-    shell_edit = -1
+    prompts = 0
+    shell_edit: float = -1
+    handoffs: dict[str, tuple[int, dict]] = {}  # tool use id -> (line, what the `Task`/`Agent` call was given)
+    open_calls: set[str] = set()  # tool use ids of `Task`/`Agent` calls without an answer yet
+    acting: set[str] = set()  # tool use ids of this session's edits, tests and other commands that change files
+    waiting: dict[str, tuple[str, int, str | None]] = {}  # agent id -> (tool use id, line, folder) while it runs
+    spans: dict[str, list] = {}  # agent id -> [line it started, line it finished or None]
+    answered: set[str] = set()  # finished; a later report about them is not a prompt either
+    activity: list[float] = []  # lines where this session edited or ran something that may be a test, in any task
+    quiet: dict[str, bool] = {}
+    delegated: list[tuple[float, TestRun]] = []
+    sub_edit = sub_checked_edit = -1.0
+
+    def alone(agent: str, start: int, end: int) -> bool:
+        """Whether no other subagent that may have edited or run tests was running between `start` and `end`."""
+        if open_calls:  # one that runs in the foreground, and whose log is not known before it answers
+            return False
+        for other, (began, ended) in spans.items():
+            if other != agent and began < end and (ended is None or ended > start):
+                if other not in quiet:
+                    quiet[other] = quiet_subagent(path, other)
+                if not quiet[other]:
+                    return False
+        return True
+
+    def adopt(tid: str, agent: str, at: int, folder: str | None) -> None:
+        """Count the test runs in a subagent's own log as runs of this session, made where its answer arrived."""
+        nonlocal shell_edit, sub_edit, sub_checked_edit
+        if not settled(path, agent, folder):
+            return
+        try:
+            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts = _read_task(subagent_log(path, agent), True)
+        except OSError:
+            return  # no log: what it ran stays unknown
+        if sub_runs is None or sub_prompts != 1:  # a resumed subagent may have run more after it answered
+            return
+        calls.pop(tid, None)
+        if sub_runs or sub_edits or sub_shell_edit:
+            activity.append(at)
+        # Runs before the subagent's own last edit stay stale, and its edits make the runs before them stale.
+        delegated.extend((at if run.after_last_edit else at - 1, run) for run in sub_runs)
+        paths = [f.path.lower() for f in sub_edits]
+        if any(not p.endswith(_PROSE) for p in paths):
+            sub_edit = max(sub_edit, at - 0.5)
+        if any(p.endswith(_CHECKED_FILES) for p in paths):
+            sub_checked_edit = max(sub_checked_edit, at - 0.5)
+        if sub_shell_edit:
+            shell_edit = max(shell_edit, at - 0.5)
+
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
         for i, raw in enumerate(stream):
             if not raw.strip():
@@ -267,7 +634,24 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
             except json.JSONDecodeError:
                 incomplete = True
                 continue
-            if not isinstance(entry, dict) or not isinstance(msg := entry.get("message"), dict):
+            if not isinstance(entry, dict):
+                continue
+            if (waiting or answered) and (done := [d for d in finished(entry) if d[0] in waiting or d[0] in answered]):
+                # A subagent that ran in the background has finished. That is not a new task from the user.
+                for agent, completed in done:
+                    if agent not in waiting:
+                        continue
+                    tid, start, folder = waiting.pop(agent)
+                    answered.add(agent)
+                    spans[agent][1] = i
+                    # An edit or test run here, or by another subagent, while it ran may come before or after its tests.
+                    busy = any(pos >= start for pos in activity) or not alone(agent, start, i)
+                    # Until its log says otherwise, it may have run the tests up to now, after what was done meanwhile.
+                    calls[tid], checks[tid] = (i, "Agent", False, False), (i, {"maybe": (False, False)})
+                    if completed and not busy:
+                        adopt(tid, agent, i, folder)
+                continue
+            if not isinstance(msg := entry.get("message"), dict):
                 continue
             role, content = entry.get("type"), msg.get("content")
             blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
@@ -280,15 +664,24 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                     isinstance(content, str)
                     or (
                         any(b.get("type") == "text" for b in blocks)
-                        and not any(b.get("type") == "tool_result" for b in blocks)
+                        and (
+                            not any(b.get("type") == "tool_result" for b in blocks)
+                            or (nested and not has_prompt)  # a forked subagent's log starts with its task
+                        )
                     )
                 )
             ):
                 has_prompt = True
+                prompts += 1
                 report, incomplete = "", False
+                delegated.clear()
+                sub_edit = sub_checked_edit = -1.0
+                open_calls.clear()  # interrupted
                 changes.clear()
                 calls.clear()
                 results.clear()
+                checks.clear()
+                check_output.clear()
                 failed_edits.clear()
                 continue
             if role == "assistant":
@@ -311,29 +704,73 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
                         continue
                     if name in _EDIT_TOOLS:
                         changes.append((i, tid, inp))
+                        if not _edited_path(inp).lower().endswith(_PROSE):
+                            activity.append(i)
+                            acting.add(tid)
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
                         if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
+                            activity.append(i)
+                            acting.add(tid)
                         if cmd := _test_command(command):
                             calls[tid] = (i, *cmd)
+                            activity.append(i)
+                            acting.add(tid)
+                        if tid not in acting and moves_files(command):
+                            activity.append(i)
+                            acting.add(tid)
+                        if tools := _check_commands(command):
+                            checks[tid] = (i, tools)
                     elif _DELEGATES.search(name):
                         calls[tid] = (i, name, False, False)
+                        checks[tid] = (i, {"maybe": (False, False)})
+                        if name in ("Task", "Agent") and not nested:
+                            handoffs[tid] = (i, inp)
+                            open_calls.add(tid)
+                        else:
+                            activity.append(i)
+                    elif re.search(r"diagnostic|lint|type_?check", name, re.I):  # an editor's own type checker
+                        checks[tid] = (i, {"maybe": (False, False)})
                 elif c.get("type") == "tool_result":
                     tid = str(c.get("tool_use_id") or "")
+                    open_calls.discard(tid)
+                    if tid in acting:  # it may have ended while a subagent was running
+                        activity.append(i)
                     if c.get("is_error"):
                         failed_edits.add(tid)
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
+                    elif (
+                        tid in calls
+                        and tid in handoffs
+                        and not c.get("is_error")
+                        and sum(b.get("type") == "tool_result" for b in blocks) == 1  # the entry's result is this one's
+                        and (how := handoff(entry, handoffs[tid][1]))
+                    ):
+                        start = handoffs[tid][0]
+                        if how[0] == "completed":
+                            spans[how[1]] = [start, i]
+                            if not any(pos >= start for pos in activity) and alone(how[1], start, i):
+                                adopt(tid, how[1], i, how[2])
+                        else:
+                            spans[how[1]] = [start, None]
+                            waiting[how[1]] = (tid, start, how[2])
+                    elif tid in handoffs and tid in calls:  # no log of this session shows what it did
+                        activity.append(i)
+                    if tid in checks:
+                        check_output[tid] = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
     edits: dict[str, FileDiff] = {}
-    last_edit = -1
+    last_edit = last_checked_edit = -1
     for pos, tid, inp in changes:
         if tid in failed_edits:
             continue
-        p = str(inp.get("file_path") or inp.get("path") or inp.get("notebook_path") or "")
+        p = _edited_path(inp)
         if not p.lower().endswith(_PROSE):
             last_edit = pos
+        if not p or p.lower().endswith(_CHECKED_FILES):
+            last_checked_edit = pos
         if not p:
             continue
         fd = edits.setdefault(p, FileDiff(path=p))
@@ -344,29 +781,67 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
             for key in ("new_string", "content", "new_source"):
                 if isinstance(edit.get(key), str):
                     fd.added.extend(edit[key].splitlines())
+            if isinstance(edit.get("content"), str):
+                fd.overwritten = True
             if isinstance(edit.get("old_string"), str):
                 fd.removed.extend(edit["old_string"].splitlines())
+    last_edit = max(last_edit, sub_edit)
+    last_checked_edit = max(last_checked_edit, sub_checked_edit)
+    found = [(pos, cmd, results.get(tid), partial) for tid, (pos, cmd, _, partial) in calls.items()]
+    found += [(pos, run.command, run.ok, run.partial) for pos, run in delegated]
     runs = []
-    for tid, (pos, cmd, _, partial) in calls.items():
-        ok = results.get(tid)
+    for pos, cmd, ok, partial in sorted(found, key=lambda run: run[0]):
         if ok and pos < shell_edit:
             ok = None
         runs.append(TestRun(cmd, ok, pos > last_edit, partial))
-    if incomplete or (not has_prompt and not calls):
-        return report, list(edits.values()), None
-    return report, list(edits.values()), runs
+    check_runs = _check_runs(checks, check_output, last_checked_edit, shell_edit)
+    return (
+        report,
+        list(edits.values()),
+        None if incomplete or (not has_prompt and not found) else runs,
+        None if incomplete or (not has_prompt and not check_runs) else check_runs,
+        shell_edit >= 0,
+        prompts,
+    )
+
+
+def _check_runs(
+    checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]],
+    output: dict[str, str],
+    last_edit: float,
+    shell_edit: float,
+) -> list[CheckRun]:
+    runs: list[CheckRun] = []
+    for tid, (pos, tools) in checks.items():
+        text = output.get(tid, "")
+        for tool, (partial, other_rules) in tools.items():
+            if tool == "format":  # it may have fixed what ruff reported before
+                for run in runs:
+                    if run.tool == "ruff" and run.ok is False:
+                        run.ok = None
+                continue
+            if tool == "git":
+                if not _HOOK_OUTPUT.search(text):
+                    continue
+                tool = "maybe"
+            ok = _check_outcome(tool, text) if tool in ("ruff", "mypy") else None
+            if pos < shell_edit or (ok is False and other_rules):
+                ok = None
+            runs.append(CheckRun(tool, ok, pos > last_edit, partial))
+    return runs
 
 
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat
+    kind: str  # tests | docs | file | only_files | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
-    target: str = ""  # file path, symbol name, or doc kind
+    target: str = ""  # file path, symbol name, doc kind, or ruff | mypy | lint | types
     target2: str = ""  # rename: new name
     count: int | None = None
+    mentioned_paths: tuple[str, ...] = ()
 
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -431,7 +906,7 @@ _EXTS = (
     r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in|"
     r"vue|svelte|ipynb|proto|tf|xml|gradle|csv|graphql|ps1|svg|(?<=env\.)example"  # `shop.example` is a host
 )
-_PATH = re.compile(rf"`?((?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
+_PATH = re.compile(rf"`?((?:(?<![\w./@*-])/)?(?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?:{_EXTS}))`?(?![\w/])")
 _PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
@@ -441,8 +916,11 @@ _STOP_WORDS = re.compile(
     re.IGNORECASE,
 )
 _TESTS_PASS = re.compile(
-    r"\b(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+(now\s+)?(pass(es|ed|ing)?|are\s+passing|succeed\w*|"
-    r"(are\s+)?green)\b|\btest suite pass\w*|\bpytest pass\w*|\ball checks pass\w*",
+    r"\b(all\s+)?((?:(?P<passed>\d+)\s+of\s+)?(?P<total>\d+)\s+)?(unit\s+|existing\s+)?tests?\s+"
+    r"(now\s+)?(pass(es|ed|ing)?|are\s+(all\s+)?passing|succeed\w*|(are\s+(now\s+)?)?green)\b"
+    r"|\btest suite (pass\w*|is green\b)|\bpytest pass\w*|\ball checks pass\w*"
+    r"|\btests:\s*\d+\s+passed,\s*0\s+failed\b"
+    r"|\btests\s+and\s+they\s+all\s+pass\b",
     re.IGNORECASE,
 )
 _COMPAT = re.compile(
@@ -450,8 +928,73 @@ _COMPAT = re.compile(
     r"without breaking (any )?(existing )?(callers|code|api|changes))\b",
     re.IGNORECASE,
 )
+_NO_DEPS = re.compile(
+    r"\b(?:no (?:new|additional|extra) (?:dependencies|deps)|"
+    r"without (?:adding|introducing) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps)|"
+    r"(?:did not|didn't) (?:add|introduce) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps))\b"
+    r"(?!\s+(?:on|between)\b)",  # "no new dependencies on the database layer" is about the design
+    re.IGNORECASE,
+)
+# A plan, or a sentence that names its own exception.
+_NOT_NO_DEPS = re.compile(
+    r"\b(?:should|could|would|will|might|may|must|needs? to|plan(?:ned|s)?|todo|if|"
+    r"except|other than|besides|apart from|aside from|beyond|unless|but)\b",
+    re.IGNORECASE,
+)
 _NEW_CODE = re.compile(r"\b[Aa] new\s+(?:[\w-]+\s+){0,2}?`([^`\n]{1,80})`")
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+(?=[A-Z`*])")
+_DEP_VERB = (
+    r"(?:upgrad(?:e|es|ed|ing)|updat(?:e|es|ed|ing)|"
+    r"bump(?:s|ed|ing)?|downgrad(?:e|es|ed|ing)|pinn?(?:s|ed|ing)?)"
+)
+_DEP_VER = r"v?(\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?)"
+_DEP_VER_TOKEN = re.compile(r"(?<![\w.])v?\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.]+)?(?![\w.])")
+_DEP_CLAIM = re.compile(
+    rf"\b({_DEP_VERB})\s+"
+    r"`?(@?[A-Za-z0-9][A-Za-z0-9_./-]*)`?\s+"
+    r"(?:from\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?\s+)?"
+    rf"to\s+`?{_DEP_VER}`?(?!%|[\w/-]|\.\w)",
+    re.IGNORECASE,
+)
+_DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
+_SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
+# "Bumped the version to 1.2.0": the project's own version, not a package's.
+# "Bumped the version from 1.1.0 to 1.2.0" names the old number first, and its
+# dots end a plain [^.;:] search, so the from-clause is matched as a whole.
+_BUMP_VERSION = re.compile(
+    r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
+    r"[^.;:\n]{0,30}?\bversion\b"
+    r"(?:[^.;:\n]{0,10}?\bfrom\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?)?"
+    r"[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
+    re.IGNORECASE,
+)
+_NON_PACKAGES = {
+    "version",
+    "project",
+    "package",
+    "app",
+    "release",
+    "library",
+    "python",
+    "node",
+    "temperature",
+    "timeout",
+    "threshold",
+    "limit",
+    "default",
+    "value",
+    "rate",
+    "ratio",
+    "score",
+    "size",
+    "count",
+    "index",
+    "level",
+    "number",
+    "it",
+    "this",
+    "that",
+}
 
 
 def _statements(message: str, templates: bool = True) -> Iterable[tuple[int, str]]:
@@ -502,6 +1045,12 @@ def _code_objects(clause: str) -> list[str]:
     return [m.group(1).strip() for m in _CODE.finditer(head)]
 
 
+def _cli_option(token: str) -> str | None:
+    """Extract a long CLI option, optionally followed by a value."""
+    match = re.fullmatch(r"(--[A-Za-z0-9][\w-]*)(?:[=\s]+.+)?", token.strip())
+    return match.group(1) if match else None
+
+
 def _symbol_name(token: str) -> str | None:
     tok = re.sub(r"\(.*\)$", "", token.strip()).strip()
     if not tok or " " in tok or tok.startswith(("-", ".", "@")) or "/" in tok or _PATH.fullmatch(tok):
@@ -512,10 +1061,256 @@ def _symbol_name(token: str) -> str | None:
     return last
 
 
+def _is_package_token(raw: str) -> bool:
+    if raw.startswith(".") or raw.endswith((".", "/")):
+        return False
+    if _PATH.fullmatch(raw) or raw.lower() in _NON_PACKAGES:
+        return False
+    if raw.isupper() and "_" in raw:
+        return False
+    if "/" in raw:
+        # Allow scoped npm packages (`@types/node`) and domain-prefixed Go modules (`github.com/gin-gonic/gin`).
+        head, *rest = raw.split("/")
+        if head.startswith("@"):
+            return len(rest) == 1 and bool(rest[0])
+        return "." in head and all(rest)
+    return True
+
+
+_CHECK_NAMES = {
+    "ruff": r"ruff(?:\s+check)?(?:\s+\.)?",
+    "mypy": r"mypy(?:\s+\.)?",
+    "lint": r"lint(?:ing|ers?|s)?(?:\s+checks?)?",
+    "types": r"type[- ]?check(?:s|ing|ers?)?",
+}
+_ANY_CHECK = "(?:" + "|".join(_CHECK_NAMES.values()) + ")"
+# "Lint and type checks pass", "tests, ruff and mypy are green": other names may stand in the list.
+_CHECK_ITEM = (
+    rf"(?:{_ANY_CHECK}|(?:unit\s+)?tests?|pytest|ruff\s+format(?:\s+--check)?|format(?:ting|ter)?(?:\s+checks?)?|"
+    r"pyright|build)"
+)
+_AND = r"(?:\s*(?:,\s*and|,|/|&|\+)\s*|\s+and\s+)(?:the\s+)?"
+_CHECK_LIST = rf"(?<![\w./-]){_CHECK_ITEM}(?:{_AND}{_CHECK_ITEM})*"
+_FOUND = r"(?:errors?|issues?|problems?|violations?|warnings?)"
+_CHECK_END = r"(?=\s*(?:$|[.,;:!?()]|[\u2013\u2014✅✓]|-\s|(?:and|but|while|with|on|for|in|after|now|again|too|as|cleanly|successfully|locally)\b))"
+_CHECKS_PASS = re.compile(
+    rf"({_CHECK_LIST})\s*(?::|(?:\s(?:is|are|was|were|now|all|both|also|still|runs?|comes?|came|back|reports?|reported|"
+    rf"shows?|finds?|found|has|have))*)[\s-]\s*(?:pass(?:es|ed|ing)?|clean(?:ly)?|green|succeed(?:s|ed)?|"
+    rf"(?:no|zero|0)\s+(?:(?:type|lint)\s+)?{_FOUND}){_CHECK_END}",
+    re.I,
+)
+_PASSES_CHECKS = re.compile(rf"\bpass(?:es|ed)?\s+(?:both\s+)?({_CHECK_LIST}){_CHECK_END}", re.I)
+_ERROR_OF = r"(?:type|typing|type[- ]check(?:ing|er)?|mypy|ruff|lint(?:ing|er)?)"
+_NO_CHECK_ERRORS = re.compile(
+    rf"\b(?:no|zero|0)\s+({_ERROR_OF}(?:(?:\s+{_FOUND})?\s*(?:,|/|\bor\b|\band\b)\s*{_ERROR_OF})*)\s+{_FOUND}"
+    r"(?=\s*(?:$|[.,;:!()]|[\u2013\u2014]|(?:and|or|but|remain(?:ing)?|left|found|reported|anywhere)\b))",
+    re.I,
+)
+# "There are no type errors" is about this change; "handles input with no type errors" is not.
+_STATES_NO_ERRORS = re.compile(
+    r"\W*(?:(?:there|are|is|were|was|now|still|currently|also|has|have|i|we|it|the|code|project|codebase|change|"
+    r"reports?|reported|shows?|found|finds?|got|mypy|ruff|pyright)\b\W*)*",
+    re.I,
+)
+# A condition, a wish or a purpose: "if ruff passes", "make sure mypy passes", "so that lint passes".
+_NOT_DONE_YET = re.compile(
+    r"\b(?:if|when|where|once|until|unless|whether|before|previously|ensur\w+|make sure|makes?|making|so|expect\w*|"
+    r"requir\w+|goal|let|lets|please)\b|^\W*run\b",
+    re.I,
+)
+# Claims about some files, about another place or with an exception: the transcript cannot settle them.
+_CHECK_SCOPE = re.compile(
+    r"\b(?:except|apart from|other than|aside from|besides|pre-?existing|baseline|if|when|once|until|unless|before|"
+    r"CI|pipelines?|workflows?|GitHub Actions)\b|"
+    r"\b(?:on|for|in)\s+(?!(?:the\s+)?(?:whole|entire|full|all|everything|repo|repository|project|codebase)\b)",
+    re.I,
+)
+
+
+def _version_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that the project's own version was raised to a number."""
+    out: list[Claim] = []
+    for m in _BUMP_VERSION.finditer(st):
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", st[: m.start()])[-1]
+        if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:never|neither|nor)\b", clause, re.I)):
+            continue
+        out.append(Claim("version", no, st, verb="bump", target=m.group(1)))
+    return out
+
+
+def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that ruff, mypy, "lint" or "type checks" passed. "No type errors" is not a negation."""
+    if re.search(r"`ruff clean`", st, re.I):  # a command that empties its cache
+        return []
+    text = st.replace("`", "").replace("**", "")
+    out: list[Claim] = []
+    for pattern in (_CHECKS_PASS, _PASSES_CHECKS, _NO_CHECK_ERRORS):
+        for m in pattern.finditer(text):
+            before = text[: m.start()]
+            clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", before)[-1]
+            if _NOT_DONE_YET.search(before) or (
+                pattern is _NO_CHECK_ERRORS and not _STATES_NO_ERRORS.fullmatch(clause)
+            ):
+                continue
+            if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:neither|nor)\b", clause, re.I)):
+                continue
+            # The scope ends with the clause: "ruff passes, and the parser handles it in one pass".
+            after = re.split(r"[,;]|\b(?:and|but)\b", text[m.end() :])[0]
+            if _CHECK_SCOPE.search(after):
+                continue
+            named = re.sub(r"\bruff\s+format\b", "", m.group(1), flags=re.I)
+            for target, name in _CHECK_NAMES.items():
+                if re.search(rf"\b{name}\b" if target != "types" else r"\btyp(?:e|ing)\b|\btypecheck", named, re.I):
+                    out.append(Claim("check_pass", no, st, target=target))
+    return out
+
+
+_ONLY_FILE_VERB = r"(?:changed|touched|modified|edited|updated)"
+_ONLY_ACTIVE = re.compile(
+    rf"^(?:(?:I|We|This PR|This change)\s+)?(?:only\s+{_ONLY_FILE_VERB}\b(.*)$|{_ONLY_FILE_VERB}\s+only\b(.*)$)",
+    re.I,
+)
+_ONLY_PASSIVE = re.compile(rf"^\s*only\s+(.+?)\s+(?:was|were|has been|have been|got)\s+{_ONLY_FILE_VERB}\b", re.I)
+_NO_OTHER_FILES = re.compile(
+    rf"^\s*no\s+(?:other\s+)?files?\s+"
+    rf"(?:(?:besides|except|apart from|other than)\s+(.+?)\s+|other\s+than\s+(.+?)\s+)?"
+    rf"(?:was|were|has been|have been|got)\s+{_ONLY_FILE_VERB}\b(.*)$",
+    re.I,
+)
+_ONLY_CONTRAST = re.compile(r"\b(?:not|except|but|without|rather than|instead of)\b", re.I)
+_ONLY_ALONG_WITH = re.compile(r"\b(?:along with|together with|as well as)\b", re.I)
+_ONLY_PART_SCOPE = re.compile(
+    r"\b(?:in|for|during|at|as part of)\s+(?:the\s+|this\s+|that\s+|the\s+first\s+|the\s+last\s+)?"
+    r"(?:first\s+|last\s+|next\s+|initial\s+)?(?:step|commit|phase|stage|part|iteration)\b",
+    re.I,
+)
+
+
+def _iter_paths(obj: str) -> list[tuple[str, int, int]]:
+    """File paths in `obj` with their `(path, start, end)` spans, skipping commands and URLs."""
+    code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
+    found: list[tuple[str, int, int]] = []
+    for pm in _PATH.finditer(obj):
+        p = pm.group(1)
+        span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
+        if span and " " in span[2]:
+            continue  # a file named inside a command (`tool compare urls.txt`) is an argument
+        pos = pm.start()
+        if span and pos > 0 and unicodedata.category(obj[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
+            # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
+            # backticks take the whole text as the path.
+            p, pos = span[2], span[0]
+        if p.lower() in _NOT_PATHS or "://" in obj[max(0, pos - 8) : pos + 1]:
+            continue
+        found.append((p, pos, pm.end()))
+    return found
+
+
+def _cut_object(rest: str) -> str:
+    """Slice `rest` before stop words, parenthetical asides, or negative contrasts."""
+    masked = _ONLY_ALONG_WITH.sub(lambda m: "x" * len(m.group(0)), _CODE.sub(lambda m: "x" * len(m.group(0)), rest))
+    cuts = [len(rest)]
+    if stop := _STOP_WORDS.search(masked):
+        cuts.append(stop.start())
+    if (paren := masked.find("(")) >= 0:
+        cuts.append(paren)
+    if contrast := _ONLY_CONTRAST.search(masked):
+        cuts.append(contrast.start())
+    return rest[: min(cuts)]
+
+
+def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that only the named file(s) were changed."""
+    if st.rstrip().endswith("?"):
+        return []
+    masked_st = _CODE.sub(lambda m: "x" * len(m.group(0)), st)
+    if _NOT_DONE_YET.search(masked_st) or _ONLY_PART_SCOPE.search(masked_st):
+        return []
+
+    def _has_negation(text: str) -> bool:
+        return bool(negation and (_NEGATION.search(text) or re.search(r"n't\b|\b(?:never|neither|nor)\b", text, re.I)))
+
+    span_text = ""
+    if m := _NO_OTHER_FILES.search(st):
+        before = st[: m.start()]
+        if _has_negation(before) or _has_negation(st[m.start() : m.end()].replace(m.group(0).split()[0], "", 1)):
+            return []
+        inline = m.group(1) or m.group(2)
+        if inline:
+            span_text = inline
+        else:
+            after = m.group(3) or ""
+            if am := re.match(r"^\s*(?:besides|except|apart from|other than)\s+(.+)$", after, re.I):
+                span_text = am.group(1)
+    elif m := _ONLY_ACTIVE.search(st):
+        before = st[: m.start()]
+        if _has_negation(before):
+            return []
+        span_text = m.group(1) if m.group(1) is not None else m.group(2)
+    elif m := _ONLY_PASSIVE.search(st):
+        before = st[: m.start()]
+        after = st[m.end() :]
+        if _has_negation(before) or _has_negation(_first_clause(after)):
+            return []
+        span_text = m.group(1)
+    else:
+        return []
+
+    # Reject modals/plans anywhere in the clause containing the verb (e.g., "Only a.py should be changed").
+    if negation and re.search(
+        r"\b(?:should|could|would|will|might|may|must|need(?:s|ed)?\s+to|todo|plan(?:ned|ning)?)\b",
+        masked_st,
+        re.I,
+    ):
+        return []
+    paths = [p for p, _, _ in _iter_paths(_cut_object(span_text))]
+    if not paths:
+        return []
+    deduped = list(dict.fromkeys(paths))
+    return [Claim("only_files", no, st, verb="only", target=", ".join(deduped))]
+
+
+def _dep_verb(word: str) -> str:
+    low = word.lower()
+    if low.startswith("pin"):
+        return "pin"
+    if low.startswith("downgrad"):
+        return "downgrade"
+    if low.startswith("updat"):
+        return "update"
+    return "upgrade"
+
+
+def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    out: list[Claim] = []
+    prev_end = 0
+    prev_negated = False
+    for dm in _DEP_CLAIM.finditer(st):
+        gap = st[prev_end : dm.start()]
+        breaks = list(_DEP_CLAUSE_BREAK.finditer(gap))
+        if breaks:
+            window = gap[breaks[-1].end() :]
+            carried = False
+        else:
+            window = gap
+            carried = prev_negated and bool(_SHARED_OR.match(gap))
+        is_negated = negation and (carried or bool(_NEGATION.search(window)))
+        prev_end = dm.end()
+        prev_negated = is_negated
+        if is_negated:
+            continue
+        raw_pkg = dm.group(2)
+        if not _is_package_token(raw_pkg):
+            continue
+        out.append(Claim("dependency", no, st, verb=_dep_verb(dm.group(1)), target=raw_pkg, target2=dm.group(3)))
+    return out
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
     seen: set[tuple] = set()
+    mentioned_paths = tuple(dict.fromkeys(p for p, _, _ in _iter_paths(message)))
 
     def add(c: Claim) -> None:
         key = (c.kind, c.verb, c.target, c.target2)
@@ -534,9 +1329,21 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             and not re.search(r"\b(is|are|was|this is) (a )?breaking\b", st, re.IGNORECASE)
         ):
             add(Claim("compat", no, st))
+        # Dependency claims handle negation per match so a negated second claim doesn't drop the first.
+        for dep_claim in _dep_claims_in(no, st, negation=negation):
+            add(dep_claim)
+        for version_claim in _version_claims_in(no, st, negation=negation):
+            add(version_claim)
+        for check_claim in _check_claims_in(no, st, negation=negation):
+            add(check_claim)
+        for only_claim in _only_files_claims_in(no, st, negation=negation):
+            only_claim.mentioned_paths = mentioned_paths
+            add(only_claim)
+        if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
+            add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
-        if _TESTS_PASS.search(st):
+        if any(m["passed"] is None or m["passed"] == m["total"] for m in _TESTS_PASS.finditer(st)):
             add(Claim("tests_pass", no, st))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:
@@ -599,29 +1406,20 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         paren = masked.find("(")
         cut = min(stop.start() if stop else len(rest), paren if paren >= 0 else len(rest))
         obj = rest[:cut]  # a path in parentheses is an aside, not the object of the verb
-        code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
-        for pm in _PATH.finditer(obj):
-            p = pm.group(1)
-            span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
-            if span and " " in span[2]:
-                continue  # a file named inside a command (`tool compare urls.txt`) is an argument
-            pos = pm.start()
-            if span and pos > 0 and unicodedata.category(obj[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
-                # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
-                # backticks take the whole text as the path.
-                p, pos = span[2], span[0]
-            if p.lower() in _NOT_PATHS or "://" in obj[max(0, pos - 8) : pos + 1]:
-                continue
+        for p, pos, end in _iter_paths(obj):
             if re.search(r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[:pos], re.IGNORECASE):
                 continue  # "Added support for pyproject.toml" is about a file format, not a file in the diff
             if verb == "remove" and re.match(
                 r"`?(?:'s\b|\s+(?!(?:and|or|as|since|entirely|completely|file|module|script)\b)\w)",
-                obj[pm.end() :],
+                obj[end:],
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
         if verb in ("add", "remove") and not _TYPE_HINTS.search(st):
             for tok in _code_objects(rest):
+                if verb == "add" and (option := _cli_option(tok)):
+                    add(Claim("cli_option", no, st, verb=verb, target=option))
+                    continue
                 name = _symbol_name(tok)
                 if name:
                     add(Claim("symbol", no, st, verb=verb, target=name))
@@ -643,6 +1441,8 @@ _TEST_DEF = re.compile(
 )
 _TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[^:]+)?\s*:")
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
+# Python doctest prompts in source files can provide executable examples.
+_PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
 # Rust unit tests live next to the code (issue #112): `#[test]` and `#[tokio::test]`.
 _RUST_TEST = re.compile(r"^\s*#\[(?:tokio::)?test\]")
 _DOC_PATH = re.compile(r"(^|/)(docs?|documentation)/|\.(md|rst|adoc|txt)$|(^|/)mkdocs\.ya?ml$", re.IGNORECASE)
@@ -664,8 +1464,17 @@ class Verdict:
 
 
 def _path_matches(claimed: str, actual: str) -> bool:
+    is_absolute = claimed.startswith("/")
     c = claimed.lower().removeprefix("./").lstrip("/")
     a = actual.lower()
+
+    if is_absolute and a:
+        claimed_parts = c.split("/")
+        actual_parts = a.split("/")
+
+        if claimed_parts[-len(actual_parts) :] == actual_parts:
+            return True
+
     return a == c or a.endswith("/" + c) or (("/" not in c) and a.rsplit("/", 1)[-1] == c)
 
 
@@ -680,7 +1489,501 @@ def _closest(name: str, text: str) -> str | None:
     return best[0] if best else None
 
 
+_REQUIREMENTS = re.compile(r"(^|/)[^/]*requirements[^/]*\.txt$|(^|/)requirements/[^/]+\.txt$", re.IGNORECASE)
+
+
+_TEST_DATA = re.compile(r"(^|/)(?:(?:__)?fixtures?(?:__)?|test[-_]?data|tests?/data)/", re.IGNORECASE)
+_PACKAGE = re.compile(r"[A-Za-z0-9][\w.-]*(?:\[[^\]]*\])?")
+
+
+def is_requirements(path: str) -> bool:
+    path = path.replace("\\", "/")
+    return bool(_REQUIREMENTS.search(path)) and not _TEST_DATA.search(path)
+
+
+def _brought_along(lines: list[str]) -> set[str]:
+    """Packages that are only there for other packages, by the `# via` comments of pip-compile and uv."""
+    entries: list[tuple[set[str], list[str]]] = []  # names, and who asked for them
+    in_via = False
+    for line in lines:
+        if names := _names_from_requirements([line]):
+            entries.append((names, []))
+            in_via = False
+        elif not line[:1].isspace():  # the comment of an entry is indented
+            in_via = False
+            continue
+        comment = line.partition("#")[2].strip()
+        if m := re.match(r"via\b(.*)", comment):
+            in_via, comment = True, m.group(1)
+        if in_via and entries:
+            sources = [s.strip() for s in comment.split(",")]
+            entries[-1][1].extend(s for s in sources if s and not s.startswith("-c "))  # a constraint asks for nothing
+    along: set[str] = set()
+    asked: set[str] = set()
+    for names, sources in entries:
+        # `-r requirements.in` and `shop (pyproject.toml)` are a person's choice, `requests` is a package.
+        only_packages = bool(sources) and all(_PACKAGE.fullmatch(s) for s in sources)
+        (along if only_packages else asked).update(names)
+    return along - asked
+
+
 _WHOLE_SUITE = re.compile(r"\b(?:all|every|full|entire|whole)\b", re.I)
+_DEP_PATH = re.compile(
+    r"(?:^|/)(?:"
+    r"pyproject\.toml|setup\.cfg|setup\.py|hatch\.toml|Pipfile|tox\.ini|noxfile\.py|"
+    r"requirements/.*\.(?:txt|in|lock)|[^/]*requirements[^/]*\.(?:txt|in|lock)|"
+    r"[^/]*constraints[^/]*\.(?:txt|in)|(?:environment|conda)[^/]*\.ya?ml|"
+    r"\.pre-commit-config\.ya?ml|Dockerfile(?:\.[^/]+)?|"
+    r"uv\.lock|poetry\.lock|pdm\.lock|Pipfile\.lock|Cargo\.lock|Gemfile\.lock|composer\.lock|"
+    r"yarn\.lock|pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|"
+    r"mix\.lock|pubspec\.lock|"
+    r"package\.json|Cargo\.toml|go\.mod|Gemfile|composer\.json|mix\.exs|pubspec\.yaml|"
+    r"pom\.xml|build\.gradle(?:\.kts)?|[^/]*\.csproj"
+    r")$",
+    re.IGNORECASE,
+)
+_LOCK_FILE = re.compile(
+    r"(?:^|/)(?:"
+    r"(?:uv|poetry|pdm|Pipfile|Cargo|Gemfile|composer|mix|pubspec|bun|flake)\.lock|"
+    r"bun\.lockb|"
+    r"yarn\.lock|pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|"
+    r"requirements[^/]*\.lock"
+    r")$",
+    re.IGNORECASE,
+)
+_TOML_LOCK_PATH = re.compile(r"(?:^|/)(?:uv|poetry|pdm|Cargo)\.lock$", re.IGNORECASE)
+_JSON_LOCK_PATH = re.compile(r"(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|Pipfile\.lock)$", re.IGNORECASE)
+_POM_XML_PATH = re.compile(r"(?:^|/)pom\.xml$", re.IGNORECASE)
+_PRECOMMIT_PATH = re.compile(r"(?:^|/)\.pre-commit-config\.ya?ml$", re.IGNORECASE)
+_PROJECT_TOML_PATH = re.compile(r"(?:^|/)(?:pyproject|Cargo)\.toml$", re.IGNORECASE)
+_PROJECT_JSON_PATH = re.compile(r"(?:^|/)package\.json$", re.IGNORECASE)
+_PY_VERSION_PATH = re.compile(r"(?:^|/)(?:__init__|_?version)\.py$", re.IGNORECASE)
+_PY_VERSION_LINE = re.compile(r"""^\s*(?:__version__|VERSION)\s*=\s*["']([^"']+)["']""")
+_DOCKERFILE_PATH = re.compile(r"(?:^|/)Dockerfile(?:\.[^/]+)?$", re.IGNORECASE)
+_DOCKER_VER_ARG = re.compile(
+    r"""^\s*(?:ARG|ENV)\s+([A-Za-z0-9_]+)_VERSION[=\s]+["']?([^"'\s]+)["']?\s*$""", re.IGNORECASE
+)
+_PROJECT_TOML_SECTIONS = {"", "[project]", "[package]", "[tool.poetry]"}
+_XML_ARTIFACT_RE = re.compile(r"^\s*<artifactId>\s*([^<\s]+)\s*</artifactId>\s*$", re.IGNORECASE)
+_XML_VERSION_RE = re.compile(r"^\s*<version>\s*([^<\s]+)\s*</version>\s*$", re.IGNORECASE)
+_XML_BLOCK_RESET = re.compile(r"^\s*(?:</?(?:dependency|plugin)>)\s*$", re.IGNORECASE)
+_PRECOMMIT_REPO_RE = re.compile(r"""^\s*-\s*repo\s*:\s*["']?([^"'\s#]+)["']?\s*$""")
+_PRECOMMIT_REV_RE = re.compile(r"""^\s*rev\s*:\s*["']?([^"'\s#]+)["']?\s*$""")
+_GOOD_VER_OPS = {"===", "==", ">=", "~=", "=", "~", "^"}
+_VER_OPS = r"===|==|>=|<=|!=|~=|>(?!=)|<(?!=)|=|~|\^"
+_SPEC_SPLIT_RE = re.compile(
+    r"""(?:\s*,\s*(?=["']|[A-Za-z@][\w./-]*\s*(?:===|==|>=|<=|!=|~=|[:=^~><]))|\s+(?=[A-Za-z@][\w./-]*(?:===|==|>=|<=|!=|~=|[:=^~><])))"""
+)
+_TOML_LOCK_RESET = re.compile(r"^\s*(?:$|\[|\])")
+_TOML_NAME_LINE = re.compile(r"""^\s*name\s*=\s*["']([^"']+)["']\s*$""")
+_TOML_VER_LINE = re.compile(r"""^\s*version\s*=\s*["']([^"']+)["']\s*$""")
+_JSON_OBJ_HEADER = re.compile(r"""^\s*"([^"]+)"\s*:\s*\{\s*$""")
+_JSON_VER_LINE = re.compile(r"""^\s*"version"\s*:\s*"([^"]+)"\s*,?\s*$""")
+_JSON_PKG_MAP_KEYS = {"packages", "dependencies", "devdependencies", "default", "develop"}
+_KEY_STRING_ASSIGN = re.compile(r"""^\s*["']?([A-Za-z0-9_./@-]+)["']?\s*[:=]\s*["'](.*)["']\s*,?\s*$""")
+_KEY_UNQUOTED_ASSIGN = re.compile(
+    r"""^\s*([A-Za-z0-9_.-]+)\s*(?:(?<!:):(?!:)|(?<![<>!=])=(?!=))\s*([^\s\[{"'].*\s.*)$"""
+)
+_DEP_LIST_KEY = re.compile(r"(?:dep|require|install|packages$)", re.IGNORECASE)
+_VERSION_SPEC_VAL = re.compile(rf"^\s*(?:(?:{_VER_OPS})\s*)?v?\d+(?:\.\d+)+")
+_DIRECT_CONSTRAINT_TAIL = re.compile(rf"^(?:\[[^\]]*\])?\s*((?:{_VER_OPS}|@)[^;\"')}}]+)")
+_KEY_VAL_TAIL = re.compile(r"""^["']?\s*(?:(?<!:):(?!:)|(?<![<>!=])=(?!=))\s*["']?([^"'\s,;{}]+)""")
+_INLINE_TABLE_VER = re.compile(r"""^\s*=\s*\{[^}]*\bversion\s*=\s*["']([^"']+)["']""")
+_PAREN_VER_TAIL = re.compile(r"""^\s*\(([^)]+)\)""")
+_GO_VER_TAIL = re.compile(r"""^\s+(v\d[\w.+-]*)(?:\s|/go\.mod|$)""")
+_GEM_VER_TAIL = re.compile(r"""^["']\s*,\s*["']([^"']+)["']""")
+_CSPROJ_VER_TAIL = re.compile(r"""^["']\s+Version\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def _is_go_module(pkg: str) -> bool:
+    return "/" in pkg and "." in pkg.split("/", 1)[0] and not pkg.startswith("@")
+
+
+def _dep_pkg_regex(pkg: str) -> re.Pattern[str]:
+    if _is_go_module(pkg):
+        return re.compile(rf"(?<![A-Za-z0-9_./-]){re.escape(pkg)}(?![A-Za-z0-9_./-])")
+    if pkg.startswith("@"):
+        return re.compile(rf"(?<![A-Za-z0-9_@./-]){re.escape(pkg)}(?![A-Za-z0-9_./-])", re.IGNORECASE)
+    parts = [re.escape(p) for p in normalise(pkg).split("-") if p]
+    return re.compile(rf"(?<![A-Za-z0-9_./-]){r'[-_.]+'.join(parts)}(?![A-Za-z0-9_.-])", re.IGNORECASE)
+
+
+def _same_dep_pkg(candidate: str, target: str) -> bool:
+    if _is_go_module(target):
+        return candidate == target
+    if target.startswith("@"):
+        return candidate.lower() == target.lower()
+    return normalise(candidate) == normalise(target)
+
+
+def _has_target_version(text: str, ver: str) -> bool:
+    """Whether `text` sets or requires `ver` using an accepted immediately preceding comparator."""
+    pattern = rf"(?:(?P<op>{_VER_OPS})\s*|(?<![\d.]))v?{re.escape(ver)}(?!\d)"
+    for vm in re.finditer(pattern, text):
+        op = vm.group("op")
+        if op is not None:
+            if op in _GOOD_VER_OPS:
+                return True
+            continue
+        prefix = text[: vm.start()]
+        if not prefix or not (prefix[-1].isalnum() or prefix[-1] == "_"):
+            return True
+    return False
+
+
+def _spec_declares_dep(spec: str, pkg_re: re.Pattern[str], target_pkg: str, ver: str) -> bool:
+    """Whether `spec` is a real dependency declaration for `target_pkg` at `ver`, not prose."""
+    for pm in pkg_re.finditer(spec):
+        after = spec[pm.end() :]
+        if (tm := _INLINE_TABLE_VER.match(after)) and _has_target_version(tm.group(1), ver):
+            return True
+        if cm := _DIRECT_CONSTRAINT_TAIL.match(after):
+            tail = cm.group(1)
+            # Strip leading `@` from lockfile headers (`'@types/node@20.11.5':`, `requests@^2.31.0:`).
+            if tail.startswith("@"):
+                tail = tail[1:]
+            if _has_target_version(tail.rstrip(":"), ver):
+                return True
+            continue
+        if (km := _KEY_VAL_TAIL.match(after)) and _has_target_version(km.group(1), ver):
+            return True
+        if (pvm := _PAREN_VER_TAIL.match(after)) and _has_target_version(pvm.group(1), ver):
+            return True
+        if _is_go_module(target_pkg) and (gvm := _GO_VER_TAIL.match(after)) and _has_target_version(gvm.group(1), ver):
+            return True
+        before = spec[: pm.start()]
+        if re.search(r"""\bgem\s+["']$""", before) and (gm := _GEM_VER_TAIL.match(after)):
+            val = gm.group(1)
+            if val.startswith("~>"):
+                val = "~=" + val[2:]
+            if _has_target_version(val, ver):
+                return True
+        if (
+            re.search(r"""<PackageReference\s+Include=["']$""", before, re.IGNORECASE)
+            and (xm := _CSPROJ_VER_TAIL.match(after))
+            and _has_target_version(xm.group(1), ver)
+        ):
+            return True
+    return False
+
+
+def _same_line_dep_match(line: str, pkg_re: re.Pattern[str], target_pkg: str, ver: str) -> bool:
+    cleaned = _strip_yaml_comment(line)
+    if not cleaned:
+        return False
+    # Reject XML tags other than PackageReference (e.g. `<description>Uses django==5.0</description>`).
+    if cleaned.startswith("<") and not re.match(r"<PackageReference\b", cleaned, re.IGNORECASE):
+        return False
+    # Check whole-line string assignments before splitting so metadata like
+    # `description = "django==4.2, requests==5.0"` is rejected as a whole.
+    if km := _KEY_STRING_ASSIGN.match(cleaned):
+        key, val = km.group(1), km.group(2)
+        return _same_dep_pkg(key, target_pkg) and bool(_VERSION_SPEC_VAL.match(val)) and _has_target_version(val, ver)
+    if um := _KEY_UNQUOTED_ASSIGN.match(cleaned):
+        key = um.group(1)
+        if not _same_dep_pkg(key, target_pkg) and not _DEP_LIST_KEY.search(key):
+            return False
+    # Keep single TOML inline tables intact (`httpx = { optional = true, version = "^0.27.0" }`).
+    if re.match(r"^\s*[A-Za-z0-9_.-]+\s*=\s*\{[^}]*\}\s*$", cleaned):
+        return _spec_declares_dep(cleaned, pkg_re, target_pkg, ver)
+    return any(_spec_declares_dep(spec, pkg_re, target_pkg, ver) for spec in _SPEC_SPLIT_RE.split(cleaned))
+
+
+def _count_braces(line: str) -> tuple[int, int]:
+    """Count `{` and `}` characters outside string literals."""
+    opens = closes = 0
+    quote = ""
+    escape = False
+    for ch in line:
+        if escape:
+            escape = False
+            continue
+        if quote:
+            if ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "{":
+            opens += 1
+        elif ch == "}":
+            closes += 1
+    return opens, closes
+
+
+def _match_toml_lock(lines: list[str], target_pkg: str, target_ver: str) -> tuple[bool, bool]:
+    """Scan added lines of a TOML lock file (`uv.lock`, `poetry.lock`, `pdm.lock`, `Cargo.lock`).
+
+    Returns `(matched, orphan_version)` where `orphan_version` is True when a matching target
+    version line was added without an enclosing `name = ...` line in the same added entry.
+    """
+    current_pkg: str | None = None
+    orphan = False
+    for raw in lines:
+        line = _strip_yaml_comment(raw)
+        if _TOML_LOCK_RESET.match(line):
+            current_pkg = None
+            continue
+        if nm := _TOML_NAME_LINE.match(line):
+            current_pkg = nm.group(1)
+            continue
+        if (vm := _TOML_VER_LINE.match(line)) and _has_target_version(vm.group(1), target_ver):
+            if current_pkg is None:
+                orphan = True
+            elif _same_dep_pkg(current_pkg, target_pkg):
+                return True, False
+    return False, orphan
+
+
+def _match_json_lock(lines: list[str], target_pkg: str, target_ver: str) -> tuple[bool, bool]:
+    """Scan added lines of a JSON lock file (`package-lock.json`, `npm-shrinkwrap.json`, `Pipfile.lock`).
+
+    Tracks enclosing object frames so nested blocks like `engines` do not clear the package name.
+    Returns `(matched, orphan_version)`.
+    """
+    stack: list[tuple[str | None, bool]] = []
+    orphan = False
+    for line in lines:
+        if hm := _JSON_OBJ_HEADER.match(line):
+            key = hm.group(1)
+            parent_is_map = bool(stack) and stack[-1][1]
+            if "node_modules/" in key:
+                stack.append((key.rsplit("node_modules/", 1)[1], False))
+            elif key.lower() in _JSON_PKG_MAP_KEYS:
+                stack.append((None, True))
+            elif parent_is_map or not stack:
+                stack.append((key, False))
+            else:
+                stack.append((None, False))
+            continue
+        if vm := _JSON_VER_LINE.match(line):
+            if _has_target_version(vm.group(1), target_ver):
+                if not stack:
+                    orphan = True
+                elif stack[-1][0] is not None and _same_dep_pkg(stack[-1][0], target_pkg):
+                    return True, False
+            continue
+        opens, closes = _count_braces(line)
+        for _ in range(opens):
+            stack.append((None, False))
+        for _ in range(closes):
+            if stack:
+                stack.pop()
+    return False, orphan
+
+
+def _match_pom_xml(lines: list[str], target_pkg: str, target_ver: str) -> tuple[bool, bool]:
+    """Scan added lines of a Maven `pom.xml` for `<artifactId>` / `<version>` entries."""
+    current_pkg: str | None = None
+    orphan = False
+    for line in lines:
+        if not line.strip() or _XML_BLOCK_RESET.match(line):
+            current_pkg = None
+            continue
+        if am := _XML_ARTIFACT_RE.match(line):
+            current_pkg = am.group(1)
+            continue
+        if (vm := _XML_VERSION_RE.match(line)) and _has_target_version(vm.group(1), target_ver):
+            if current_pkg is None:
+                orphan = True
+            elif _same_dep_pkg(current_pkg, target_pkg):
+                return True, False
+    return False, orphan
+
+
+def _match_precommit(lines: list[str], target_pkg: str, target_ver: str) -> tuple[bool, bool]:
+    """Scan added lines of `.pre-commit-config.yaml` for `repo:` / `rev:` pairs."""
+    current_pkg: str | None = None
+    orphan = False
+    for raw in lines:
+        line = _strip_yaml_comment(raw)
+        if not line or (not raw[:1].isspace() and not line.startswith("-")):
+            current_pkg = None
+            continue
+        if rm := _PRECOMMIT_REPO_RE.match(line):
+            current_pkg = rm.group(1).rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            continue
+        if (vm := _PRECOMMIT_REV_RE.match(line)) and _has_target_version(vm.group(1), target_ver):
+            if current_pkg is None:
+                orphan = True
+            elif _same_dep_pkg(current_pkg, target_pkg):
+                return True, False
+    return False, orphan
+
+
+def _is_project_version_bump(path: str, lines: list[str], target_pkg: str, target_ver: str) -> bool:
+    """Whether a manifest adds a top-level project `version` matching `target_ver`."""
+    if _PROJECT_TOML_PATH.search(path):
+        section = ""
+        current_name: str | None = None
+        for raw in lines:
+            line = _strip_yaml_comment(raw)
+            if not line:
+                continue
+            if line.startswith("["):
+                section = line.lower()
+                current_name = None
+                continue
+            if section not in _PROJECT_TOML_SECTIONS:
+                continue
+            if nm := _TOML_NAME_LINE.match(line):
+                current_name = nm.group(1)
+                continue
+            if (vm := _TOML_VER_LINE.match(line)) and _has_target_version(vm.group(1), target_ver):
+                return current_name is None or _same_dep_pkg(current_name, target_pkg)
+    elif _PROJECT_JSON_PATH.search(path):
+        depth = 0
+        current_name = None
+        saw_target = False
+        for line in lines:
+            if depth <= 1:
+                if nm := re.match(r"""^\s*"name"\s*:\s*"([^"]+)"\s*,?\s*$""", line):
+                    current_name = nm.group(1)
+                elif (vm := _JSON_VER_LINE.match(line)) and _has_target_version(vm.group(1), target_ver):
+                    saw_target = True
+            opens, closes = _count_braces(line)
+            depth = max(0, depth + opens - closes)
+        return saw_target and (current_name is None or _same_dep_pkg(current_name, target_pkg))
+    return False
+
+
+def _is_py_version_bump(files: list[FileDiff], target_ver: str) -> str:
+    """Path of a Python version file adding `__version__`/`VERSION` matching `target_ver`, or ''."""
+    for f in files:
+        if not _PY_VERSION_PATH.search(f.path):
+            continue
+        if any(
+            (vm := _PY_VERSION_LINE.match(_strip_yaml_comment(line))) and _has_target_version(vm.group(1), target_ver)
+            for line in f.added
+        ):
+            return f.path
+    return ""
+
+
+def _match_docker_version_arg(lines: list[str], target_pkg: str, target_ver: str) -> bool:
+    """Whether a Dockerfile adds `ARG`/`ENV <PKG>_VERSION=<ver>` matching `target_pkg` and `target_ver`."""
+    for raw in lines:
+        line = _strip_yaml_comment(raw)
+        if (
+            (dm := _DOCKER_VER_ARG.match(line))
+            and _same_dep_pkg(dm.group(1), target_pkg)
+            and _has_target_version(dm.group(2), target_ver)
+        ):
+            return True
+    return False
+
+
+def _verify_dependency(claim: Claim, ev: Evidence) -> Verdict:
+    verdict = _dependency_verdict(claim, ev)
+    if verdict.status == "unbacked":
+        # A version can live in files that are not read as manifests: a compose file, a Gradle catalog, a workflow.
+        for f in ev.files:
+            if f.path.endswith(".py") or _DEP_PATH.search(f.path) or _DOC_PATH.search(f.path):
+                continue
+            if any(_has_target_version(line, claim.target2) for line in f.added):
+                return Verdict(claim, "unknown", f"`{f.path}` adds `{claim.target2}`, but it is not read as a manifest")
+    return verdict
+
+
+def _dependency_verdict(claim: Claim, ev: Evidence) -> Verdict:
+    dep_files = [f for f in ev.files if _DEP_PATH.search(f.path)]
+    if not dep_files:
+        if py_ver_file := _is_py_version_bump(ev.files, claim.target2):
+            return Verdict(
+                claim,
+                "unknown",
+                f"added version `{claim.target2}` in `{py_ver_file}` may be the project version",
+            )
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", "no dependency or lock file changed")
+    pkg_re = _dep_pkg_regex(claim.target)
+    orphan_file = ""
+    project_ver_file = ""
+    docker_arg_file = ""
+    for f in dep_files:
+        if any(_same_line_dep_match(line, pkg_re, claim.target, claim.target2) for line in f.added):
+            return Verdict(claim, "backed", f"`{claim.target}` `{claim.target2}` in added line of `{f.path}`")
+        if _TOML_LOCK_PATH.search(f.path):
+            matched, orphan = _match_toml_lock(f.added, claim.target, claim.target2)
+        elif _JSON_LOCK_PATH.search(f.path):
+            matched, orphan = _match_json_lock(f.added, claim.target, claim.target2)
+        elif _POM_XML_PATH.search(f.path):
+            matched, orphan = _match_pom_xml(f.added, claim.target, claim.target2)
+        elif _PRECOMMIT_PATH.search(f.path):
+            matched, orphan = _match_precommit(f.added, claim.target, claim.target2)
+        else:
+            matched, orphan = False, False
+        if matched:
+            return Verdict(
+                claim, "backed", f"`{claim.target}` `{claim.target2}` in added lock-file entry of `{f.path}`"
+            )
+        if orphan and not orphan_file:
+            orphan_file = f.path
+        if not project_ver_file and _is_project_version_bump(f.path, f.added, claim.target, claim.target2):
+            project_ver_file = f.path
+        if (
+            not docker_arg_file
+            and _DOCKERFILE_PATH.search(f.path)
+            and _match_docker_version_arg(f.added, claim.target, claim.target2)
+        ):
+            docker_arg_file = f.path
+    if ev.truncated:
+        return Verdict(claim, "unknown", "some patches are missing")
+    if project_ver_file:
+        return Verdict(
+            claim,
+            "unknown",
+            f"added `version` `{claim.target2}` in `{project_ver_file}` may be the project version",
+        )
+    if docker_arg_file:
+        return Verdict(
+            claim,
+            "unknown",
+            f"added version variable in `{docker_arg_file}` matches `{claim.target}` `{claim.target2}`",
+        )
+    if orphan_file:
+        return Verdict(
+            claim,
+            "unknown",
+            f"added target version `{claim.target2}` in `{orphan_file}` has no package name in the diff",
+        )
+    if py_ver_file := _is_py_version_bump(ev.files, claim.target2):
+        return Verdict(
+            claim,
+            "unknown",
+            f"added version `{claim.target2}` in `{py_ver_file}` may be the project version",
+        )
+    return Verdict(claim, "unbacked", f"no added line in a dependency file sets `{claim.target}` to `{claim.target2}`")
+
+
+def _verify_check(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
+    """Did the linter or type checker run after the last edit, and what did it say?"""
+    if runs is None:
+        return Verdict(claim, "unknown", "no transcript or incomplete history")
+    tools = {"lint": ("ruff", "lint"), "types": ("mypy", "types")}.get(claim.target, (claim.target,))
+    what = {"lint": "linter", "types": "type checker"}.get(claim.target, f"`{claim.target}`")
+    own = [r for r in runs if r.tool in tools]
+    fresh = [r for r in own if r.after_last_edit]
+    maybe = next((i for i in reversed(range(len(runs))) if runs[i].tool == "maybe" and runs[i].after_last_edit), -1)
+    if not fresh:
+        if maybe >= 0 or (not own and any(r.tool == "maybe" for r in runs)):
+            return Verdict(claim, "unknown", f"a command that may have run the {what} settles nothing")
+        if not own:
+            return Verdict(claim, "contradicted", f"the transcript shows no {what} run for this task")
+        return Verdict(claim, "unbacked", f"the last {what} run preceded the final edit")
+    last = fresh[-1]
+    if last.ok is None:
+        return Verdict(claim, "unknown", f"the output of the last {what} run settles nothing")
+    if not last.ok:
+        if maybe > max(i for i, r in enumerate(runs) if r is last):
+            return Verdict(claim, "unknown", f"a later command may have run the {what} again")
+        return Verdict(claim, "contradicted", f"the last {what} run after the final edit failed: `{last.tool}`")
+    if not any(r.ok and not r.partial for r in fresh):
+        return Verdict(claim, "unknown", f"`{last.tool}` passed, but only on named files or selected rules")
+    return Verdict(claim, "backed", f"`{last.tool}` passed after the last edit")
 
 
 def verify(claim: Claim, ev: Evidence) -> Verdict:
@@ -697,7 +2000,21 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             and f.path.lower().endswith(".rs")
             and any(_RUST_TEST.search(line) for line in f.added)
         ]
-        defs = sum(1 for f in test_files for line in f.added if _TEST_DEF.search(line))
+        # Doctests can be added to a source file without a test-prefixed path.
+        known = {f.path for f in test_files}
+        test_files += [
+            f
+            for f in files
+            if f.path not in known
+            and f.path.lower().endswith(".py")
+            and any(_PY_DOCTEST.search(line) for line in f.added)
+        ]
+        defs = sum(
+            1
+            for f in test_files
+            for line in f.added
+            if _TEST_DEF.search(line) or (f.path.lower().endswith(".py") and _PY_DOCTEST.search(line))
+        )
         if not test_files:
             if ev.truncated:
                 return Verdict(claim, "unknown", "some patches are missing")
@@ -753,6 +2070,54 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
         return Verdict(claim, "unbacked", f"`{claim.target}` is not part of the change")
+    if claim.kind == "only_files":
+        claimed = [p.strip() for p in claim.target.split(",") if p.strip()]
+        if not files:
+            if ev.truncated:
+                return Verdict(claim, "unknown", "some patches are missing")
+            return Verdict(claim, "unbacked", "no files were changed")
+        unclaimed = [
+            f
+            for f in files
+            if not any(_path_matches(c, f.path) or (f.old_path and _path_matches(c, f.old_path)) for c in claimed)
+        ]
+        other = [f.path for f in unclaimed if not _LOCK_FILE.search(f.path)]
+        if any(
+            _path_matches(p, f.path) or (f.old_path and _path_matches(p, f.old_path))
+            for f in unclaimed
+            for p in claim.mentioned_paths
+        ):
+            return Verdict(claim, "unknown", "the report also names another changed file")
+        if other:
+            shown = ", ".join(f"`{p}`" for p in sorted(set(other))[:3])
+            return Verdict(claim, "contradicted", f"the change also touches {shown}")
+        if unclaimed:
+            return Verdict(claim, "unknown", f"the only other changed file is a lock file (`{unclaimed[0].path}`)")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "backed", ", ".join(f"`{f.path}`" for f in files[:3]))
+    if claim.kind == "cli_option":
+        pattern = re.compile(rf"(?<![\w-]){re.escape(claim.target)}(?![\w-])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        # Typer, clap and Go's flag package build the option from a name without the dashes.
+        name = re.escape(claim.target[2:]).replace(r"\-", "[-_]")
+        if re.search(rf"(?<![\w-]){name}(?![\w-])", ev.added_text()):
+            return Verdict(claim, "unknown", f"`{claim.target}` may be built from a name in the change")
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
+    if claim.kind == "version":
+        pattern = re.compile(rf"(?<![\w.])v?{re.escape(claim.target)}(?![\w.])")
+        for file in files:
+            if any(pattern.search(line) for line in file.added):
+                return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        others = sorted({v for v in _DEP_VER_TOKEN.findall(ev.added_text()) if v != claim.target})
+        hint = f"; the change adds {', '.join(f'`{v}`' for v in others[:3])}" if others else ""
+        return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change" + hint)
     if claim.kind == "symbol":
         added, removed = ev.added_text(), ev.removed_text()
         paths = "\n".join(f.path for f in files)
@@ -796,6 +2161,8 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                 claim, "unbacked", f"only a selected part of the suite ran after the last edit (`{last.command}`)"
             )
         return Verdict(claim, "backed", f"`{last.command}` passed after the last edit")
+    if claim.kind == "check_pass":
+        return _verify_check(claim, ev.check_runs)
     if claim.kind == "compat":
         if ev.broken_callers:
             f = ev.broken_callers[0]
@@ -819,17 +2186,36 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if has_ts or ev.truncated:
             return Verdict(claim, "unknown", "TypeScript files or incomplete patches")
         return Verdict(claim, "unbacked", "no matching type annotations found in added lines")
+    if claim.kind == "dependency":
+        return _verify_dependency(claim, ev)
+    if claim.kind == "no_deps":
+        reqs = [f for f in files if is_requirements(f.path)]
+        if any(f.overwritten for f in reqs):
+            return Verdict(claim, "unknown", "a requirements file was rewritten and its old content is not known")
+        # A new version or a move to another file is not a new package.
+        old = ev.known_dependencies.union(*(_names_from_requirements(f.removed) for f in reqs))
+        for f in reqs:
+            along = _brought_along(f.added if f.text is None else f.text.splitlines())
+            if new := sorted(_names_from_requirements(f.added) - old - along):
+                return Verdict(claim, "contradicted", f"`{f.path}` adds {', '.join(f'`{n}`' for n in new[:3])}")
+        return Verdict(claim, "unknown", "no new package in a requirements file; other manifests are not compared")
     return Verdict(claim, "unknown", "")
 
 
 _LABEL = {
+    "cli_option": "CLI option claim",
+    "version": "the version was raised",
     "tests": "tests were added",
     "docs": "documentation was updated",
     "file": "a file was changed",
+    "only_files": "only named files were changed",
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
+    "check_pass": "a linter or type checker passes",
     "compat": "nothing breaks",
     "type_hints": "type hints were added",
+    "dependency": "a dependency version was changed",
+    "no_deps": "no dependency was added",
 }
 
 
@@ -847,10 +2233,24 @@ def _claim_subject(claim: Claim) -> str:
     if claim.kind == "file":
         target = claim.target.lower().removeprefix("./").lstrip("/")
         return f"file:remove:{target}" if claim.verb == "remove" else f"file:{target}"
+    if claim.kind == "only_files":
+        targets = ",".join(
+            sorted(p.strip().lower().removeprefix("./").lstrip("/") for p in claim.target.split(",") if p.strip())
+        )
+        return f"only_files:{targets}"
     if claim.kind == "symbol":
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
         return f"symbol:{claim.verb}:{claim.target}"
+    if claim.kind == "cli_option":
+        return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "version":
+        return f"version:{claim.target}"
+    if claim.kind == "dependency":
+        pkg = claim.target if _is_go_module(claim.target) else normalise(claim.target)
+        return f"dependency:{pkg}@{claim.target2}"
+    if claim.kind == "check_pass":
+        return f"check_pass:{claim.target}"
     return claim.kind
 
 
@@ -867,6 +2267,8 @@ def check_report(message: str, ev: Evidence, *, path: str = MESSAGE_PATH) -> tup
         hint = (
             "Run the tests and report the real result."
             if v.claim.kind == "tests_pass"
+            else "Run the linter or type checker and report the real result."
+            if v.claim.kind == "check_pass"
             else "Do the work the report describes, or correct the report."
         )
         findings.append(

@@ -3,6 +3,45 @@
 ## Unreleased
 
 **New**
+- WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
+  rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
+  it to the `matcher`.
+- WC101 reports a `mock.patch("app.store.svae")` target that does not exist in the project, also for `mocker.patch`
+  (#233).
+- WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
+- WC202 reports old calls that do not await a function that became async, and calls that still await one that no longer
+  is (#236).
+- WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
+  `@asynccontextmanager` and still yields (#327).
+- WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
+
+**Fewer false alarms**
+- The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
+  only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
+- WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
+- WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
+  one that another copy of the module defines, such as a file next to a script (#279).
+- WC403 no longer reports deleted tests that became a new parametrized test in the same file with at least as many
+  cases (#407).
+
+**Catches more**
+- WC201 reports a method that takes no parameter at all, so calling it on an instance raises
+  `TypeError` (#429).
+- WC105 reports a method that the builtin a name holds does not have, such as `items.push(1)` on a
+  list or `text.trim()` on a string (#413).
+- WC104 reports a local variable that is read above every line that sets it, so it raises
+  `UnboundLocalError` (#411).
+- WC503 reports a new `except Exception` or `except BaseException` that does nothing (`pass`, `...` or `continue`),
+  unless the project does this often (#410).
+- WC401 warns when the real body of an existing function became a single `return` of a constant, such as
+  `return True` (#106).
+
+## 0.6.0 (2026-12-28)
+
+**New**
+- `wirecheck uninstall` takes the agent hooks out again (#286).
+- More claims in an agent's report are checked: a dependency was updated to a version (#359), no dependency was added
+  (#355), a command line option was added (#366).
 - WC202 warns about an old call that passes parameters by position after they changed places (#260).
 - `# wirecheck: ignore-file` before the first statement silences a whole file, `# wirecheck: ignore-file[WC104]` only
   the named rules (#213).
@@ -23,6 +62,16 @@
   check (#218).
 
 **Fewer false alarms**
+- WC104 leaves a name alone that `except NameError` guards, such as `get_ipython()` in a notebook check (#377).
+- WC102 knows 18 more import names that differ from the package name (#374), reads a file reached with `-r` whatever its name
+  (#368), and allows `setuptools`, `pkg_resources` and `wheel` in `setup.py` (#280).
+- WC302 finds module names in systemd units and crontabs (#370) and handler paths such as `app/worker.main` in YAML and
+  JSON (#341).
+- Claims: an absolute path to a changed file (#373), a doctest as a test (#363), test counts in more frameworks (#348),
+  the results of bun, RSpec, CTest and Swift (#375), and files written with redirects, heredocs or `tee` (#229).
+- Environment and distribution folders inside the project are left out by default (#216).
+- WC103, WC201 and WC203 know that a parameter, a local variable or a new value hides an import of the same name.
+  Before, `config.debug` in `def f(config):` was looked up in the imported module `config`.
 - WC101 knows modules that git ignores on Windows too, such as a generated `_version.py` (#225).
 - WC102 reads `tox.ini` and `noxfile.py` (#210), more names for conda files such as `environment-dev.yml`, and
   `dependencies: [a, b]` on one line (#208).
@@ -30,14 +79,31 @@
 - WC402 leaves an old TODO alone that only moved, in the same file or to another one (#220).
 
 **Catches more**
+- WC100 finds merge conflict markers in files that are not Python (#364).
+- WC102 says that a module left the standard library (#353), or is too new for `requires-python` (#362).
+- WC202 finds the old callers when a method becomes a property (#281), a property becomes a method (#352), or a class
+  method becomes a normal method (#371).
+- WC203 finds a Dockerfile, workflow or entry point that still starts a removed file (#372).
+- WC401 finds functions that only say that they are not implemented (#282).
+- WC402 finds a `breakpoint()` or `set_trace()` left in the code (#365) and more phrases for unfinished work (#356).
+- WC403 finds a test that asserts on its own monkeypatch (#351). WC404 finds code that reads a custom test flag (#358).
+- Claims: a partial test run behind `uvx` and `bash -c` no longer counts as a full run (#354).
+- WC105 reports an assignment to a property that has no setter, such as `cart.vat = 0` (#320).
 - WC201 finds a wrong field name in `dataclasses.replace(...)` and in `_replace(...)` of a `NamedTuple` (#212).
 - WC203 finds a removed or renamed name that `__all__` of its module still lists (#226).
 - WC403 finds a test, or a test file, whose new name pytest does not collect (#221).
+- WC403 reports a new test without any assertion as info, and as a warning when it has a comparison that lacks its
+  `assert` (#251).
 - A normal comment no longer backs the claim that docstrings were added (#207).
 - Claims about more kinds of files are checked, such as `.vue`, `.svelte`, `.ipynb`, `.tf`, `.csv` and `.env.example`
   (#224).
+- Claims such as "ruff passes", "mypy is clean" or "no type errors" are compared with the session: did the tool run
+  after the last edit, and did it report errors (#274)?
 
-Thanks to @osamaPY, @moaedsamer, @Viraj-Anand, @KaranDev316, @om-kulkarni1281 and @IamWasee for these pull requests.
+Thanks to @osamaPY, @moaedsamer, @Viraj-Anand, @KaranDev316, @om-kulkarni1281, @IamWasee, @manishtiwari2,
+@kunalraha-ai, @Anuradhatiwari01, @mourya-2007, @Hirak-abc, @A2wkiller, @Jakmaroli, @praveshjainnn, @Raahym,
+@developerarhan, @prathmeshdatarv16-del, @PushkarSingh20, @Uk4g, @v3ravani, @hishamalfatish, @volkan-creator,
+@ShashankS1011, @armit26, @emanbedeir0, @llnzfr and @tanishq-byte for these pull requests.
 
 ## 0.5.0 (2026-12-25)
 

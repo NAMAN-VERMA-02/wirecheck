@@ -121,6 +121,100 @@ def test_bare_except_that_may_hide_the_error_is_reported(repo, handler):
     assert (f.path, f.line) == ("app/store.py", 4)
 
 
+SWALLOW = """
+def store(order):
+    for _ in range(3):
+        try:
+            order.save()
+        {handler}
+"""
+
+
+def _swallow(repo, handler: str) -> list:
+    """The WC503 findings for a new module with this handler; its `except` stands on line 5."""
+    repo.write({"app/store.py": SWALLOW.format(handler=handler), "app/mod0.py": "import app.store\n" + _module(0)})
+    return findings_for(repo.check(), "WC503")
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        "except Exception:\n            pass",
+        "except Exception:\n            ...",
+        "except Exception:\n            continue",
+        "except BaseException:\n            pass",
+        "except builtins.Exception:\n            pass",
+        "except Exception as e:\n            pass",
+        "except (Exception, ValueError):\n            pass",
+        "except (KeyError, BaseException):\n            continue",
+        "except Exception:\n            pass  # best effort",
+        "except Exception: pass",
+    ],
+)
+def test_broad_except_that_does_nothing_is_reported(repo, handler):
+    (f,) = _swallow(repo, handler)
+    assert (f.path, f.line) == ("app/store.py", 5)
+    assert "does nothing" in f.message and "specific exception" in f.hint
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        "except Exception:\n            print(order)",
+        "except Exception:\n            return None",
+        "except Exception:\n            raise",
+        "except Exception as e:\n            raise ValueError(order) from e",
+        "except Exception:\n            order.rollback()\n            continue",
+        "except Exception:\n            break",
+        "except ValueError:\n            pass",
+        "except (KeyError, ValueError):\n            pass",
+        "except order.Exception:\n            pass",
+        "except Exception:  # wirecheck: ignore[WC503]\n            pass",
+    ],
+)
+def test_except_that_handles_or_names_the_error_is_not_reported(repo, handler):
+    assert not _swallow(repo, handler)
+
+
+def test_broad_except_that_was_there_before_is_not_reported(repo):
+    old = SWALLOW.format(handler="except Exception:\n            pass")
+    repo.write({"app/store.py": old}).commit()
+    repo.write({"app/store.py": old + "\n\ndef load(order):\n    return order\n"})
+    assert not findings_for(repo.check(), "WC503")
+
+
+NAMED = "def load(x):\n    try:\n        return int(x)\n    except ValueError:\n        return 0\n"
+SWALLOWS = "def load(x):\n    try:\n        x.close()\n    except Exception:\n        pass\n"
+BARE = "def load(x):\n    try:\n        x.close()\n    except:\n        x.kill()\n"
+NO_EXCEPT = "def load(x):\n    return x\n"
+
+
+@pytest.mark.parametrize(
+    "modules, reported",
+    [
+        ([NAMED] * 4 + [SWALLOWS], True),  # 80% do not swallow
+        ([NAMED] * 3 + [SWALLOWS], False),  # 75%
+        ([NAMED] * 3 + [BARE], False),
+        ([NAMED] * 3 + [SWALLOWS] + [NO_EXCEPT] * 10, False),  # a module without `except` shows no habit
+        ([NAMED] * 2 + [NO_EXCEPT] * 10, False),  # below min_support
+        ([NO_EXCEPT] * 10, False),
+    ],
+)
+def test_broad_except_is_compared_with_the_habit_of_the_project(tmp_path, modules, reported):
+    files = {f"app/m{i}.py": source for i, source in enumerate(modules)}
+    repo = Repo(tmp_path).write({"pyproject.toml": PYPROJECT.format(extra=""), "app/__init__.py": "", **files}).commit()
+    repo.write({"app/store.py": SWALLOWS})
+    assert bool(findings_for(repo.check(), "WC503")) == reported
+
+
+def test_bare_except_is_reported_whatever_the_habit_with_broad_ones(tmp_path):
+    files = {f"app/m{i}.py": SWALLOWS for i in range(5)}
+    repo = Repo(tmp_path).write({"pyproject.toml": PYPROJECT.format(extra=""), "app/__init__.py": "", **files}).commit()
+    repo.write({"app/store.py": BARE})
+    (f,) = findings_for(repo.check(), "WC503")
+    assert "bare `except:`" in f.message
+
+
 def test_docstring_and_type_rules_can_be_enabled(tmp_path):
     repo = _repo(tmp_path, 'enable = ["WC506", "type-hint-drift"]')
     repo.write({"app/newmod.py": NEW_MODULE, "app/mod0.py": "import app.newmod\n" + _module(0)})

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import builtins
 import os
+import re
 import sys
 from collections.abc import Iterator
+from functools import cache
 from pathlib import PurePosixPath
 
-from ..model import Finding, HiddenUse, Module, NameUse, Severity
+from ..deps import _NEWER_STDLIB
+from ..gitdiff import ChangeSet, decode_source, decode_text
+from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -32,6 +36,18 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "reveal_type",
     "reveal_locals",
 }
+
+_DATABRICKS_NAMES = frozenset(
+    {
+        "spark",
+        "sc",
+        "dbutils",
+        "display",
+        "displayHTML",
+        "sqlContext",
+        "table",
+    }
+)
 
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
@@ -66,6 +82,10 @@ _REMOVED_STDLIB = {
     "xdrlib": ("3.13", ""),
 }
 
+# These names are intentional in practice: CPython's test package and the
+# standard-library module that prints the Zen of Python.
+_STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
+
 
 def _public_names(m: Module) -> set[str]:
     return {n for n in (set(m.symbols) | m.top_bound) if "." not in n}
@@ -95,6 +115,60 @@ def _missing_module_hint(ctx: CheckContext, module: str, name: str | None) -> st
         listed = ", ".join(f"`{c}`" for c in sorted(siblings)[:8])
         hint = f"Modules in {where}: {listed}." if listed else "Run `wirecheck map` to see the modules."
     return hint
+
+
+def merge_conflicts(changes: ChangeSet) -> Iterator[Finding]:
+    """Detect complete merge conflict sequences in added text lines."""
+    for path in changes.changed_files:
+        if path.endswith(".py"):
+            continue
+
+        if changes.staged:
+            source = changes.current_sources.get(path)
+            if source is None:
+                continue
+        else:
+            file = changes.root / path
+            try:
+                if file.is_symlink():
+                    continue
+                raw = file.read_bytes()
+            except OSError:
+                continue
+
+            if b"\0" in raw[:8000]:
+                continue
+
+            source = decode_text(raw)
+
+        start = None
+        separator = False
+        added = changes.added_lines.get(path, set())
+
+        for number, line in enumerate(source.splitlines(), 1):
+            if number not in added:
+                continue
+
+            if re.fullmatch(r"<{7}(?:\s+.*)?", line):
+                start = number
+                separator = False
+
+            elif start is not None and line.rstrip() == "=======":
+                separator = True
+
+            elif re.fullmatch(r">{7}(?:\s+.*)?", line):
+                if start is not None and separator:
+                    yield finding(
+                        "WC100",
+                        Severity.ERROR,
+                        path,
+                        start,
+                        "Unresolved merge conflict markers",
+                        "Resolve the merge conflict and remove the markers.",
+                    )
+
+                start = None
+                separator = False
 
 
 def syntax_errors(ctx: CheckContext) -> Iterator[Finding]:
@@ -155,17 +229,18 @@ def files_for_module(ctx: CheckContext, dotted: str) -> list[str]:
     """
     rel = dotted.replace(".", "/")
     tails = (f"{rel}.py", f"{rel}/__init__.py", f"{rel}.pyi")
-    return [p for p in ctx.index.by_path if p in tails or p.endswith(tuple("/" + t for t in tails))]
+    paths = (*ctx.index.by_path, *ctx.index.scripts)  # `my-notebooks/helper.py` is no module name, but importable there
+    return [p for p in paths if p in tails or p.endswith(tuple("/" + t for t in tails))]
 
 
 def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
     """True when some file that may be `dotted` defines `name`, or has `name` as a submodule."""
     idx = ctx.index
     submodule = f"{dotted}.{name}"
-    if files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
+    if submodule in ctx.deps.maturin_modules or files_for_module(ctx, submodule) or _on_disk(ctx, submodule):
         return True
     for path in files_for_module(ctx, dotted):
-        mod = idx.by_path.get(path)
+        mod = idx.module_at(path)
         if mod is not None and idx.module_defines(mod, name) is not False:
             return True
     return False
@@ -173,6 +248,8 @@ def defined_in_any_copy(ctx: CheckContext, dotted: str, name: str) -> bool:
 
 def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     """A module we cannot judge: it may be a third-party library of the same name, or generated."""
+    if dotted in ctx.deps.maturin_modules:
+        return True  # compiled by Maturin, with unknown exports
     top = dotted.split(".")[0]
     if ctx.deps.is_external(top):
         return True  # e.g. a Home Assistant integration named after the library it wraps
@@ -188,7 +265,7 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
-    for m in ctx.changed_modules():
+    for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         for imp in m.imports:
             if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue
@@ -283,6 +360,119 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 module,
             )
 
+        for patch in m.patch_targets:
+            if patch.receiver or patch.in_try or not ctx.is_new_line(m, patch.line):
+                continue
+            problem = _missing_patch_target(ctx, patch.target)
+            if problem is not None:
+                message, hint, missing = problem
+                yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
+
+
+def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: a new source-root module must not shadow a standard-library module."""
+    for m in ctx.changed_modules(importable_only=True):
+        # Only a genuinely new file can introduce a new import-name collision.
+        if m.path not in ctx.base_modules or ctx.base_modules[m.path] is not None:
+            continue
+
+        path = PurePosixPath(m.path)
+        if path.name == "__init__.py":
+            # A top-level package such as json/__init__.py is also a module.
+            name = path.parent.name
+            source_root = path.parent.parent.as_posix()
+        else:
+            name = path.stem
+            source_root = path.parent.as_posix()
+
+        if source_root not in ctx.index.source_roots or m.name != name:
+            continue
+        if name not in sys.stdlib_module_names or name in _STDLIB_SHADOW_SKIP:
+            continue
+
+        yield finding(
+            "WC101",
+            Severity.WARNING,
+            m,
+            1,
+            f"new project module `{name}` shadows a Python standard-library module of the same name",
+            f"Rename this module (for example, `{name}_helpers.py`). A package-local module such as "
+            f"`app/{name}.py` is imported as `app.{name}` and does not cause this top-level collision.",
+            name,
+        )
+
+
+def wc101(ctx: CheckContext) -> Iterator[Finding]:
+    # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
+    yield from unresolved_imports(ctx)
+    yield from stdlib_module_shadowing(ctx)
+
+
+def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
+    """(message, hint, missing name) for a `mock.patch` target that does not exist; None if it does or may.
+
+    Follows the name one part at a time, through packages, modules, re-exports and classes, and
+    gives up at the first part whose attributes we cannot know, such as a variable or a library.
+    """
+    idx = ctx.index
+    if not idx.is_project_module(target):
+        return None
+    where, *parts = target.split(".")  # `where` is the module reached so far
+    for i, part in enumerate(parts):
+        full = f"{where}.{part}"
+        last = i == len(parts) - 1
+        mod = idx.resolve(where)
+        is_module = idx.resolve(full) is not None or any(n.startswith(full + ".") for n in idx.modules)
+        if mod is None:
+            if is_module:
+                where = full
+                continue
+            if not any(n.startswith(where + ".") for n in idx.modules) or unknowable_module(ctx, full):
+                return None
+            hint = did_you_mean(part, _children(ctx, where)) or "Run `wirecheck map` to see the modules."
+            message = f"`{part}` does not exist in `{where}`" if last else f"`{full}` is not a module in this project"
+            return message, hint, full
+        if last and allow_builtin and hasattr(builtins, part):
+            return None  # `patch("app.store.open")` works: mock creates the names of builtins
+        ref = idx.resolve_local(mod, part)
+        if is_module:
+            bound = part in mod.symbols or part in mod.top_bound
+            if bound and (ref is None or ref.kind != "module" or idx.resolve(ref.fq) is not idx.resolve(full)):
+                return None  # `from .Net import Net`: the class or the module, depending on the Python version
+            where = full
+            continue
+        if idx.module_defines(mod, part) is False:
+            if part in idx.foreign_attr_stores or defined_in_any_copy(ctx, where, part):
+                return None
+            if mod.is_package and unknowable_module(ctx, full):
+                return None  # a file we do not read, or a namespace shared with an installed library
+            names = _public_names(mod) | _children(ctx, mod.name)
+            hint = did_you_mean(part, names)
+            if mod.is_package and not last:
+                hint = hint or "Run `wirecheck map` to see the modules."
+                return f"`{full}` is not a module in this project", hint, full
+            hint = hint or f"Check `{mod.path}` for the real name."
+            return f"`{part}` is not defined in `{where}` ({mod.path})", hint, full
+        if last or ref is None:
+            return None
+        if ref.kind == "module":
+            where = ref.fq
+            continue
+        return _missing_class_member(ctx, ref.fq, parts[i + 1]) if ref.kind == "class" else None
+    return None
+
+
+def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, str, str] | None:
+    """Like `_missing_patch_target`, for `attr` of a project class."""
+    idx = ctx.index
+    if attr in idx.foreign_attr_stores or idx.class_has_member(cls, attr) is not False:
+        return None
+    mod, info = idx.class_info(cls)  # type: ignore[misc]
+    if len(files_for_module(ctx, mod.name)) > 1:
+        return None  # another package of the same name may have it (monorepos)
+    hint = did_you_mean(attr, idx.class_members(cls)) or f"Check `{mod.path}` for the real name."
+    return f"`{info.name}` ({mod.path}:{info.line}) has no member `{attr}`", hint, f"{cls}.{attr}"
+
 
 _SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
 
@@ -311,6 +501,57 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
     return tops
 
 
+def _older_than(ctx: CheckContext, path: str, needed: tuple[int, int]) -> bool:
+    lowest = ctx.deps.min_python(path)
+    return lowest is not None and lowest < needed
+
+
+def _needed_before(ctx: CheckContext, top: str, needed: tuple[int, int]) -> bool:
+    """Code outside this change already fails without `top` on the old versions."""
+    for m in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
+        changed = m.path in ctx.changes.changed_files
+        for imp in m.imports:
+            if imp.level or imp.module.split(".")[0] != top or (changed and ctx.is_new_line(m, imp.line)):
+                continue
+            guarded = imp.in_try or imp.type_checking or imp.version_checked or imp.in_function
+            if not (guarded or m.is_test) and _older_than(ctx, m.path, needed):
+                return True
+    return False
+
+
+def _imported_under_a_guard(ctx: CheckContext, m: Module) -> bool:
+    """`m` is itself only imported after a version check or inside `try`, such as a `_py311` module."""
+    return any(
+        (imp.version_checked or imp.in_try) and m.name in (imp.module, f"{imp.module}.{imp.name}")
+        for other in ctx.index.by_path.values()
+        for imp in other.imports
+    )
+
+
+def _too_new_for_project(ctx: CheckContext, m: Module, imp: ImportRef, top: str) -> Finding | None:
+    """A standard library module that the oldest Python in `requires-python` does not have."""
+    needed, backport = _NEWER_STDLIB[top]
+    if imp.version_checked or imp.type_checking or (m.is_test and imp.in_function):
+        return None
+    if not _older_than(ctx, m.path, needed) or ctx.deps.is_declared(top):
+        return None
+    if _imported_under_a_guard(ctx, m) or _needed_before(ctx, top, needed):
+        return None
+    version = "{}.{}".format(*needed)
+    lowest = "{}.{}".format(*ctx.deps.min_python(m.path))
+    fallback = f", with `{backport}` from PyPI as the fallback" if backport else ""
+    return finding(
+        "WC102",
+        Severity.WARNING if imp.in_function or not ctx.is_library(m) else Severity.ERROR,
+        m,
+        imp.line,
+        f"`{top}` is new in Python {version}, but `requires-python` allows Python {lowest}",
+        f"Raise `requires-python` to `>={version}`, or import it under `if sys.version_info >= "
+        f"({needed[0]}, {needed[1]})` or `try` / `except ImportError`{fallback}.",
+        top,
+    )
+
+
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     """WC102: third-party imports that are not installed or not declared."""
     deps = ctx.deps
@@ -319,6 +560,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     for m in ctx.changed_modules():
         is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
+        too_new: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
@@ -330,6 +572,11 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
                 continue  # a module next to (or above) this file, imported by bare name
+            if top in _NEWER_STDLIB:
+                if top not in too_new and (problem := _too_new_for_project(ctx, m, imp, top)):
+                    too_new.add(top)
+                    yield problem
+                continue
             seen.add(top)
             if top in existing_tops:
                 continue  # the project already imports it elsewhere: not new to this change
@@ -361,6 +608,30 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+def _package_rebinds(ctx: CheckContext, package: str, name: str) -> bool:
+    """Whether `from package import name` may give something else than the submodule of that name.
+
+    A package with `from .Net import Net` in its `__init__.py` hands out the class, not the file `Net.py`.
+    """
+    idx = ctx.index
+    pkg = idx.resolve(package)
+    if pkg is None:
+        return False
+    imported = False
+    for imp in pkg.imports:
+        if imp.in_function:
+            continue
+        if imp.is_star:
+            source = idx.resolve(imp.module)
+            if source is not None and source is not pkg and idx.module_binds(source, name) is not False:
+                return True
+        elif imp.alias == name:
+            imported = True
+            if (f"{imp.module}.{imp.name}" if imp.name else imp.module) != f"{package}.{name}":
+                return True
+    return name in pkg.symbols or (name in pkg.top_bound and not imported)
+
+
 def _module_aliases(ctx: CheckContext, m: Module) -> dict[str, Module]:
     idx = ctx.index
     out: dict[str, Module] = {}
@@ -378,7 +649,7 @@ def _module_aliases(ctx: CheckContext, m: Module) -> dict[str, Module]:
                     out[imp.alias] = target
         else:
             target = idx.resolve(f"{imp.module}.{imp.name}")
-            if target is not None:
+            if target is not None and not _package_rebinds(ctx, imp.module, imp.name):
                 out[imp.alias] = target
     return out
 
@@ -386,8 +657,13 @@ def _module_aliases(ctx: CheckContext, m: Module) -> dict[str, Module]:
 def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
     """WC103: `mod.X` where `mod` is a project module without `X`."""
     idx = ctx.index
-    for m in ctx.changed_modules():
+    for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         aliases = _module_aliases(ctx, m)
+        stored = idx.foreign_attr_stores
+        if (nb := ctx.notebooks.get(m.path)) is not None:
+            aliases = {name: target for name, target in aliases.items() if nb.is_sure(name)}
+            # A notebook is not part of the index. Strings count for `setattr(users, "extra", 1)` in any cell.
+            stored = stored | m.foreign_attr_stores | m.string_refs
         if not aliases:
             continue
         reported: set[tuple[str, str]] = set()
@@ -395,10 +671,10 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
             target = aliases.get(ref.base)
             if target is None or (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
                 continue
-            if idx.module_defines(target, ref.attr) is not False or ref.attr in idx.foreign_attr_stores:
+            if idx.module_defines(target, ref.attr) is not False or ref.attr in stored:
                 continue  # defined, unknowable, or assigned onto some object at runtime
-            if _on_disk(ctx, f"{target.name}.{ref.attr}"):
-                continue  # a submodule we cannot read, e.g. `app/fast.pyx`
+            if defined_in_any_copy(ctx, target.name, ref.attr):
+                continue  # in a file next to this one, in another package, or in one we cannot read (`app/fast.pyx`)
             if ctx.deps.is_external(target.name.split(".")[0]):
                 continue  # the name may refer to a third-party library rather than this module
             reported.add((ref.base, ref.attr))
@@ -417,19 +693,38 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
 _NAME_INJECTORS = {"builtins", "modules", "f_globals", "global_enum", "_convert_"}
 
 
+def _is_databricks_notebook(ctx: CheckContext, m: Module) -> bool:
+    """Whether the module starts with `# Databricks notebook source`."""
+    source = ctx.changes.current_sources.get(m.path) if ctx.changes.staged else None
+    if source is None:
+        if ctx.changes.root is None:
+            return False
+        try:
+            source = decode_source((ctx.changes.root / m.path).read_bytes())
+        except OSError:
+            return False
+    first_line = source.partition("\n")[0].rstrip("\r ")
+    return first_line == "# Databricks notebook source"
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
-        known = m.bound_names | _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        builtins_ = _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        if _is_databricks_notebook(ctx, m):
+            builtins_ = builtins_ | _DATABRICKS_NAMES
+        known = m.bound_names | builtins_
         loads: list[NameUse | HiddenUse] = [u for u in m.name_loads if u.name not in known]
         if not _NAME_INJECTORS & m.referenced_names:
-            loads += [u for u in m.hidden_loads if u.name not in _BUILTIN_NAMES and u.name != "_"]
+            loads += [u for u in m.hidden_loads if u.name not in builtins_]
         reported: set[str] = set()
         for use in loads:
             if use.name in reported or not ctx.is_new_line(m, use.line):
+                continue
+            if (use.name, use.line) in m.nameerror_guarded:
                 continue
             reported.add(use.name)
             if isinstance(use, HiddenUse):
@@ -455,26 +750,211 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                 did_you_mean(use.name, all_names | m.bound_names) or "Import it, define it, or fix the name.",
                 use.name,
             )
+        for early in m.early_loads:
+            if early.name in reported or not ctx.is_new_line(m, early.line):
+                continue
+            if (early.name, early.line) in m.nameerror_guarded:
+                continue
+            reported.add(early.name)
+            yield finding(
+                "WC104",
+                Severity.ERROR,
+                m,
+                early.line,
+                f"`{early.name}` is read here, before the line that gives it a value",
+                f"`{early.name}` is a local of this function and the first line that sets it is "
+                f"line {early.bound_line}, so this line always raises `UnboundLocalError`. Move that assignment "
+                f"above this line, or give `{early.name}` a value before reading it.",
+                early.name,
+            )
+
+
+# A method from another language, or from an old Python, and the real one for the same job.
+_BUILTIN_ALIASES: dict[str, dict[str, str]] = {
+    "list": {
+        "push": "`append`",
+        "push_back": "`append`",
+        "add": "`append`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "count_of": "`count`",
+        "removeAt": "`pop`",
+        "remove_at": "`pop`",
+        "contains": "`in`",
+        "includes": "`in`",
+        "isEmpty": "`not items`",
+        "forEach": "a `for` loop",
+    },
+    "dict": {
+        "has_key": "`key in d`",
+        "hasKey": "`key in d`",
+        "containsKey": "`key in d`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "remove": "`pop`",
+        "push": "`d[key] = value`",
+    },
+    "str": {
+        "trim": "`strip`",
+        "trimStart": "`lstrip`",
+        "trimEnd": "`rstrip`",
+        "toUpperCase": "`upper`",
+        "toLowerCase": "`lower`",
+        "startsWith": "`startswith`",
+        "endsWith": "`endswith`",
+        "includes": "`sub in s`",
+        "contains": "`sub in s`",
+        "length": "`len()`",
+        "size": "`len()`",
+        "substr": "a slice",
+        "substring": "a slice",
+    },
+    "tuple": {"size": "`len()`", "length": "`len()`", "push": "`+`", "append": "`+`"},
+    "set": {"size": "`len()`", "length": "`len()`", "push": "`add`", "contains": "`in`"},
+    "int": {"toString": "`str()`", "to_s": "`str()`", "abs": "`abs()`"},
+    "float": {"toString": "`str()`", "to_s": "`str()`"},
+}
+
+
+def builtin_members(ctx: CheckContext) -> Iterator[Finding]:
+    """WC105: a method or attribute that the builtin a name holds does not have.
+
+    The parse keeps every attribute access on a name of a known builtin type; whether the type
+    has that attribute is decided here, so the answer comes from the interpreter that runs the
+    check and not from the one that wrote the parse cache.
+    """
+    for m in ctx.changed_modules():
+        reported: set[tuple[str, str]] = set()
+        for ref in m.typed_attrs:
+            if (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
+                continue
+            known = _builtin_attrs(ref.type_name)
+            if ref.attr in known:
+                continue
+            reported.add((ref.base, ref.attr))
+            alias = _BUILTIN_ALIASES.get(ref.type_name, {}).get(ref.attr, "")
+            hint = f"`{ref.type_name}` has no `{ref.attr}`. Use {alias} instead."
+            if not alias:
+                near = did_you_mean(ref.attr, known)
+                hint = (
+                    near
+                    or f"`{ref.type_name}` objects have no `{ref.attr}`. Check the real name in `dir({ref.type_name})`."
+                )
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                ref.line,
+                f"`{ref.base}.{ref.attr}`: `{ref.type_name}` has no `{ref.attr}`",
+                hint,
+                f"{ref.type_name}.{ref.attr}",
+            )
+
+
+@cache
+def _builtin_attrs(type_name: str) -> frozenset[str]:
+    cls = getattr(builtins, type_name, None)
+    return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
-    """WC105: `self.x` / `obj.x` / `self.dep.x` where the project class has no such member."""
+    """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
+
+    Also setterless properties, missing names in `patch.object` or `monkeypatch.setattr`, and a
+    method that the builtin a name holds does not have.
+    """
+    yield from builtin_members(ctx)
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():
+        for patch in m.patch_targets:
+            if not patch.receiver or patch.in_try or not ctx.is_new_line(m, patch.line):
+                continue
+            ref = idx.resolve_dotted(m, patch.receiver)
+            if ref is None or not patch.target.isidentifier() or ctx.deps.is_external(ref.fq.split(".")[0]):
+                continue
+            if ref.kind == "class":
+                problem = _missing_class_member(ctx, ref.fq, patch.target)
+            elif ref.kind == "module":
+                package, _, name = ref.fq.rpartition(".")
+                if package and _package_rebinds(ctx, package, name):
+                    continue
+                problem = _missing_patch_target(ctx, f"{ref.fq}.{patch.target}", allow_builtin=not patch.is_setattr)
+            else:
+                continue
+            if problem is not None:
+                message, hint, missing = problem
+                yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
+
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
                 continue
-            cls = idx.resolve_type(m, acc.type_expr)
+            after_super = acc.type_expr.startswith("@super:")
+            cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
             if idx.class_has_member(cls, acc.attr) is not False:
                 continue
-            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+            # `super()` never looks in a subclass, so there the name of an override proves nothing.
+            if not after_super and (
+                idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls))
+            ):
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        for acc in m.member_stores:
+            if not ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or (cls, acc.attr) in reported:
+                continue
+            owner = _setterless_property_owner(ctx, cls, acc.attr)
+            if owner is None:
+                continue
+            reported.add((cls, acc.attr))
+            o_mod, info = idx.class_info(owner)  # type: ignore[misc]
+            sym = o_mod.symbols.get(f"{info.name}.{acc.attr}")
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}.{acc.attr}` cannot be assigned: `{info.name}.{acc.attr}` "
+                f"({o_mod.path}:{sym.line if sym else info.line}) is a property with no setter",
+                f"Add `@{acc.attr}.setter` to `{info.name}`, or remove this assignment.",
+                f"{cls}.{acc.attr}",
+            )
+
+
+def _setterless_property_owner(ctx: CheckContext, cls: str, attr: str) -> str | None:
+    """The class whose property makes `obj.attr = ...` fail for a `cls` instance, or None if it may work."""
+    idx = ctx.index
+    # "" is nobody's member, so only a fully known class and ancestry answers False.
+    if idx.class_has_member(cls, "") is not False:
+        return None
+    if idx.lookup_member_owner(cls, "__setattr__") or idx.is_mixin(cls):
+        return None
+    owner = None
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        info = idx.class_info(fq)[1]  # type: ignore[index]
+        if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+            return None  # an implementation may use a plain attribute
+        if attr in info.methods or attr in info.class_attrs:
+            if attr not in info.read_only or attr in info.class_attrs:
+                return None
+            owner = owner or fq
+        todo += [base.fq for base in idx.class_bases(fq) if base is not None and base.kind == "class"]
+    for child in idx.descendants(cls):
+        info = idx.class_info(child)[1]  # type: ignore[index]
+        if attr in info.methods or attr in info.class_attrs or "__setattr__" in info.methods:
+            return None  # a subclass may add a setter
+    return owner
 
 
 def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: str, line: int, cls: str) -> Finding:
@@ -513,7 +993,7 @@ def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: s
 
 RULES = {
     "WC100": syntax_errors,
-    "WC101": unresolved_imports,
+    "WC101": wc101,
     "WC102": unknown_packages,
     "WC103": unresolved_module_attributes,
     "WC104": undefined_names,

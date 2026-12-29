@@ -249,6 +249,29 @@ def test_style_facts():
     assert m.is_entry
 
 
+def test_swallowed_excepts():
+    m = parse(
+        """
+        def go(items):
+            for item in items:
+                try:
+                    item.save()
+                except ValueError:
+                    pass
+                except (KeyError, Exception):
+                    continue
+                try:
+                    item.close()
+                except:
+                    pass
+        """
+    )
+    assert m.has_except
+    assert m.swallowed_excepts == [8]  # the bare one is in `bare_excepts`
+    assert m.bare_excepts == [12]
+    assert not parse("def f():\n    try:\n        pass\n    finally:\n        pass\n").has_except
+
+
 def test_main_guard_inside_function_is_not_entry():
     m = parse("def f():\n    if __name__ == '__main__':\n        pass\n")
     assert not m.is_entry

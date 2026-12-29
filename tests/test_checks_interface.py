@@ -404,6 +404,38 @@ def test_wc202_method_signature_change(repo):
     assert f.path == "app/api.py" and "strict" in f.message
 
 
+def test_wc202_classmethod_becomes_instance_method(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(self, n):\n        return n\n"
+    caller = "from models import Cart\n\nCart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert (f.path, f.line, f.symbol) == ("use.py", 3, "models.Cart.create")
+    assert "no longer fits" in f.message
+    assert "Cart.create(self, n)" in f.hint and "models.py:2" in f.hint
+
+
+def test_wc202_classmethod_to_instance_keeps_instance_calls(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(self, n):\n        return n\n"
+    caller = "from models import Cart\n\ndef build(cart: Cart):\n    return cart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_path):
+    before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
+    after = "class Cart:\n    def create(cls, n):\n        return n\n"
+    caller = "from models import Cart\n\nCart.create(2)\n"
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": caller}).commit()
+    repo.write({"models.py": after})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "use.py" and "no longer fits" in f.message
+    assert "Cart.create(cls, n)" in f.hint
+
+
 # A property can be accessed as a value, but a converted method must not still be called.
 @pytest.mark.parametrize("new_call", [False, True])
 def test_wc202_method_converted_to_property(tmp_path, new_call):
@@ -723,6 +755,145 @@ def test_wc202_swapped_parameters_multiline_call(tmp_path, fixed):
     assert len(findings_for(repo.check(), "WC202")) == (0 if '"b",\n    "a"' in fixed else 1)
 
 
+# A function becomes async: old calls get a coroutine instead of the result.
+SYNC = "def load(n=0):\n    return [1]\n"
+ASYNC = f"async {SYNC}"
+
+
+def _async_change(tmp_path, before, after, body, head="import asyncio\nfrom models import load\n"):
+    repo = Repo(tmp_path).write({"models.py": before, "use.py": f"{head}\n{body}\n"}).commit()
+    repo.write({"models.py": after})
+    return findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "load()",
+        "load(*[1])",
+        "len(load())",
+        "load()[0]",
+        "load().append(2)",
+        "load() + [2]",
+        "[1] == load()",
+        "print(*load())",
+        "print(f'{load()}')",
+        "a, b = load()",
+        "for x in load(): ...",
+        "[x for x in load()]",
+        "if load() and a: ...",
+        "while not load(): ...",
+        "assert load()",
+        "with load(): ...",
+        "def f(): x = load(); return x[0]",
+        "def f(): x: list = load(); return len(x)",
+        "def f(): x = load()",
+        "async def f(): load()",
+    ],
+)
+def test_wc202_call_of_a_function_that_became_async(tmp_path, body):
+    (f,) = _async_change(tmp_path, SYNC, ASYNC, body)
+    assert (f.path, f.line, f.severity) == ("use.py", 4, "error")
+    assert "`load` is now async (models.py:1)" in f.message and "await load(...)" in f.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "asyncio.run(load())",
+        "tasks = [load(), load()]",
+        "x = load()",  # another file may await it
+        "def f(): return load()",
+        "def f(): return lambda: load()",
+        "def f(): yield load()",
+        "def f(box): box.x = load()",
+        "async def f(): await load()",
+        "async def f(): await asyncio.gather(load(), load())",
+        "async def f(): x = load(); await x",
+        "async def f(): x = load(); await asyncio.wait([x])",
+        "async def f(): x = load(); x = await x if asyncio.iscoroutine(x) else x; return x[0]",
+        "def f():\n    x = load()\n    async def g(): await x\n    return g",
+        "def f(): load().close()",
+        "def f(load): load()[0]",
+        "def len(x): ...\nlen(load())",
+        "import pytest\nwith pytest.raises(TypeError):\n    load()[0]",
+        "load()  # wirecheck: ignore[WC202]",
+    ],
+)
+def test_wc202_silent_when_the_coroutine_may_be_awaited(tmp_path, body):
+    assert not _async_change(tmp_path, SYNC, ASYNC, body)
+
+
+@pytest.mark.parametrize("head", ["from models import load as fetch\n", "import models\nfetch = 1\n"])
+def test_wc202_became_async_through_other_names(tmp_path, head):
+    call = "fetch()[0]" if " as " in head else "models.load()[0]"
+    assert len(_async_change(tmp_path, SYNC, ASYNC, call, head)) == 1
+
+
+def test_wc202_became_async_reports_only_old_calls(repo):
+    old = {"app/store.py": SYNC, "app/a.py": "from app.store import load\n\nload()[0]\n"}
+    repo.write(old).commit("store")
+    repo.write({"app/store.py": ASYNC, "app/b.py": "from app.store import load\n\nload()[0]\n"})
+    for _ in range(2):  # the second run reads the parse cache
+        assert [f.path for f in findings_for(repo.check(use_cache=True), "WC202")] == ["app/a.py"]
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        (ASYNC, ASYNC.replace("[1]", "[2]")),
+        (SYNC, f"@wrapped\n{ASYNC}"),  # the decorator may run it
+        ("def load():\n    yield 1\n", "async def load():\n    yield 1\n"),
+    ],
+)
+def test_wc202_silent_when_the_call_does_not_become_a_coroutine(tmp_path, before, after):
+    assert not _async_change(tmp_path, before, after, "load()")
+
+
+@pytest.mark.parametrize(
+    "body, count",
+    [
+        ("cart = Cart()\ncart.total() + 1", 1),
+        ("def f(cart: Cart): return cart.total() + 1", 1),
+        ("class Own(Cart):\n    def show(self): return self.total() + 1", 1),
+        # An object of a subclass may have a `total` that is not async, and so may an object that is given one.
+        ("class Own(Cart):\n    def total(self): return 1\ndef f(cart: Cart): return cart.total() + 1", 0),
+        ("class Own(Cart):\n    async def total(self): return 1\ndef f(cart: Cart): return cart.total() + 1", 1),
+        ("def f(cart: Cart): return cart.total() + 1\ndef g(cart): cart.total = int", 0),
+        ("def f(cart): return cart.total() + 1", 0),
+    ],
+)
+def test_wc202_method_became_async(tmp_path, body, count):
+    before = "class Cart:\n    def total(self):\n        return 1\n"
+    after = before.replace("def total", "async def total")
+    found = _async_change(tmp_path, before, after, body, "from models import Cart\n")
+    assert len(found) == count and all("`Cart.total` is now async" in f.message for f in found)
+
+
+@pytest.mark.parametrize(
+    "after, count",
+    [
+        (SYNC, 1),
+        ("def load():\n    print()\n", 1),
+        ("def load():\n    yield 1\n", 1),
+        ("def load() -> dict[str, int]:\n    return build()\n", 1),
+        ("def load():\n    rows = []\n    rows.append(1)\n    return rows\n", 1),
+        # These may still return something to await.
+        ("def load():\n    return build()\n", 0),
+        ("def load() -> 'Awaitable[int]':\n    return build()\n", 0),
+        ("def load():\n    rows = []\n    rows = build()\n    return rows\n", 0),
+        ("def load(rows=None):\n    rows = [] if rows else None\n    return rows\n", 0),
+        ("def load():\n    ...\n", 0),
+        ("def load():\n    print()\n    raise NotImplementedError\n", 0),
+        (f"@wrapped\n{SYNC}", 0),
+    ],
+)
+def test_wc202_await_of_a_function_that_is_no_longer_async(tmp_path, after, count):
+    found = _async_change(tmp_path, ASYNC, after, "async def f(): await load()")
+    assert len(found) == count
+    assert all("`load` is no longer async (models.py:1)" in f.message and "Remove the `await`" in f.hint for f in found)
+
+
 # WC203 ------------------------------------------------------------------------------
 def test_wc203_renamed_function_still_imported(repo):
     changed = dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")
@@ -906,4 +1077,469 @@ def test_wc201_correct_replace_calls_are_silent(repo, body):
         "@dataclass\nclass Own:\n    a: int\n\n    def _replace(self, **kw):\n        return self\n\n\n"
     )
     repo.write(_append("app/api.py", classes + body))
+    assert not findings_for(repo.check(), "WC201")
+
+
+def _started_project(repo, config: str, text: str) -> None:
+    files = {"app/worker.py": "def main():\n    pass\n", "scripts/release.py": "print(1)\n", config: text}
+    repo.write(files).commit("programs")
+    repo.delete("app/worker.py", "scripts/release.py")
+
+
+@pytest.mark.parametrize(
+    "config, text, started",
+    [
+        ("Dockerfile", 'CMD ["python", "-m", "app.worker"]\n', "app.worker"),
+        ("Dockerfile", "RUN python3.12 -u ./scripts/release.py --now\n", "scripts/release.py"),
+        ("Dockerfile", 'ENTRYPOINT ["./scripts/release.py"]\n', "scripts/release.py"),
+        (".github/workflows/release.yml", "      - run: python scripts/release.py\n", "scripts/release.py"),
+        (".github/workflows/release.yml", "      - run: uv run scripts/release.py\n", "scripts/release.py"),
+        ("Procfile", "worker: celery -A app.worker worker\n", "app.worker"),
+        ("docker-compose.yml", "    command: gunicorn app.worker:main\n", "app.worker"),
+        ("pyproject.toml", '[project.scripts]\nrun = "app.worker:main"\n', "app.worker"),
+    ],
+)
+def test_wc203_config_still_starts_a_deleted_file(repo, config, text, started):
+    _started_project(repo, config, text)
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.symbol) == (config, started) and f.severity == "error"
+    assert f.line == len(text.splitlines())
+
+
+@pytest.mark.parametrize(
+    "config, text",
+    [
+        ("Dockerfile", "# CMD python -m app.worker\nRUN echo ok  # python scripts/release.py\n"),
+        ("Dockerfile", "CMD python -m app.worker  # wirecheck: ignore[WC203]\n"),
+        (".github/workflows/ci.yml", "on:\n  push:\n    paths:\n      - scripts/release.py\n"),
+        (".github/workflows/ci.yml", "      - run: python -m pytest scripts/release.py\n"),
+        (".github/workflows/ci.yml", "      - run: python tools/scripts/release.py\n"),
+        ("Makefile", "worker:\n\techo app.workers app.worker.log release.py\n"),
+        ("pyproject.toml", '[tool.coverage.run]\nomit = ["app.worker", "scripts/release.py"]\n'),
+        ("data.json", '{"run": "python -m app.worker"}\n'),
+    ],
+)
+def test_wc203_config_that_starts_nothing_removed_is_silent(repo, config, text):
+    _started_project(repo, config, text)
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_config_updated_with_the_change(repo):
+    _started_project(repo, "Dockerfile", "CMD python -m app.worker\n")
+    repo.write({"Dockerfile": "CMD python -m app.api\n"})
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_config_names_the_new_place_of_a_renamed_file(repo):
+    repo.write({"scripts/release.py": "print(1)\n", "Dockerfile": "RUN python scripts/release.py\n"}).commit("p")
+    repo.git("mv", "scripts/release.py", "scripts/publish.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert "renames" in f.message and "scripts/publish.py" in f.hint
+    (f,) = findings_for(repo.check(staged=True), "WC203")
+    assert f.path == "Dockerfile"
+
+
+def test_wc203_module_that_became_a_package_still_runs_by_name(repo):
+    docker = "CMD python -m app.worker\nRUN python app/worker.py\n"
+    repo.write({"app/worker.py": "X = 1\n", "Dockerfile": docker}).commit("p")
+    repo.delete("app/worker.py")
+    repo.write({"app/worker/__init__.py": "X = 1\n"})
+    assert [(f.line, f.symbol) for f in findings_for(repo.check(), "WC203")] == [(2, "app/worker.py")]
+
+
+def test_wc203_a_deleted_package_is_reported_once_for_each_line(repo):
+    files = {"tool/__init__.py": "", "tool/jobs/__init__.py": "", "tool/jobs/nightly.py": "X = 1\n"}
+    repo.write({**files, "Dockerfile": "CMD python -m tool.jobs.nightly\n"}).commit("p")
+    repo.delete(*files)
+    assert [f.symbol for f in findings_for(repo.check(), "WC203")] == ["tool.jobs.nightly"]
+
+
+def test_wc203_deleted_main_of_a_package(repo):
+    files = {"tool/__init__.py": "", "tool/__main__.py": "print(1)\n", "Dockerfile": "CMD python -m tool\n"}
+    repo.write(files).commit("p")
+    repo.delete("tool/__main__.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.symbol == "tool"
+
+
+def test_wc203_script_that_also_exists_next_to_the_dockerfile(repo):
+    files = {"run.py": "print(1)\n", "service/run.py": "print(2)\n", "service/Dockerfile": "CMD python run.py\n"}
+    repo.write(files).commit("p")
+    repo.delete("run.py")
+    assert not findings_for(repo.check(), "WC203")
+
+
+@pytest.mark.parametrize(
+    ("header", "deco"),
+    [
+        ("from contextlib import contextmanager\n", "@contextmanager\n"),
+        ("from contextlib import asynccontextmanager\n", "@asynccontextmanager\n"),
+        ("import contextlib\n", "@contextlib.contextmanager\n"),
+        ("import contextlib as cl\n", "@cl.asynccontextmanager\n"),
+    ],
+)
+def test_wc201_contextlib_decorators_preserve_signature(repo, header, deco):
+    src = f'{header}{deco}def session(name):\n    yield name\n\ndef run():\n    with session("a", "b"):\n        pass\n'
+    repo.write({"app/__init__.py": "", "app/main.py": src})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f.symbol == "app.main.session"
+
+
+@pytest.mark.parametrize(
+    ("header", "deco"),
+    [
+        ("def contextmanager(fn):\n    return fn\n", "@contextmanager\n"),
+        ("from custom_lib import contextmanager\n", "@contextmanager\n"),
+        ("import custom_lib as contextlib\n", "@contextlib.asynccontextmanager\n"),
+    ],
+)
+def test_wc201_non_contextlib_decorators_stay_untrusted(repo, header, deco):
+    src = f'{header}{deco}def session(name):\n    yield name\n\ndef run():\n    with session("a", "b"):\n        pass\n'
+    repo.write({"app/__init__.py": "", "app/main.py": src})
+    assert not findings_for(repo.check(), "WC201")
+
+
+# WC202: a lost context manager --------------------------------------------------------
+_MANAGER = "from contextlib import contextmanager\n\n\n@contextmanager\ndef session(name=None):\n    yield 1\n"
+_BARE = "def session(name=None):\n    yield 1\n"
+
+
+def _lose_manager(tmp_path, caller, old=_MANAGER, new=_BARE):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    return repo
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "from app.db import session\n\nwith session() as s:\n    pass\n",
+        "from app.db import session as open_session\n\nwith open_session():\n    pass\n",
+        "from app import db\n\ndef f():\n    with db.session() as s:\n        return s\n",
+        "from app.db import session\n\ndef f(args):\n    with open('x'), session(*args) as s:\n        return s\n",
+    ],
+)
+def test_wc202_with_on_a_function_that_lost_contextmanager(tmp_path, caller):
+    (f,) = findings_for(_lose_manager(tmp_path, caller).check(), "WC202")
+    assert f.path == "app/api.py" and "lost `@contextmanager`" in f.message and "TypeError" in f.message
+    assert "app/db.py" in f.hint
+
+
+@pytest.mark.parametrize("written", ["asynccontextmanager", "contextlib.asynccontextmanager"])
+def test_wc202_async_with_on_a_function_that_lost_asynccontextmanager(tmp_path, written):
+    top = "import contextlib" if "." in written else f"from contextlib import {written}"
+    old = f"{top}\n\n\n@{written}\nasync def session():\n    yield 1\n"
+    caller = "from app.db import session\n\nasync def f():\n    async with session() as s:\n        return s\n"
+    repo = _lose_manager(tmp_path, caller, old, "async def session():\n    yield 1\n")
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f"lost `@{written}`" in f.message and "`async with`" in f.message
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "from app.db import Repo\n\ndef f(repo: Repo):\n    with repo.session():\n        pass\n",
+        "from app.db import Repo\n\ndef f():\n    repo = Repo()\n    with repo.session():\n        pass\n",
+        "from app.db import Repo\n\nclass Sub(Repo):\n    def f(self):\n        with self.session():\n            pass\n",
+    ],
+)
+def test_wc202_with_on_a_method_that_lost_contextmanager(tmp_path, caller):
+    old = (
+        "from contextlib import contextmanager\n\n\nclass Repo:\n"
+        "    @contextmanager\n    def session(self):\n        yield 1\n"
+    )
+    repo = _lose_manager(tmp_path, caller, old, "class Repo:\n    def session(self):\n        yield 1\n")
+    (f,) = findings_for(repo.check(), "WC202")
+    assert "`Repo.session` lost" in f.message
+
+
+def test_wc202_with_on_a_static_method_that_lost_contextmanager(tmp_path):
+    new = "class Repo:\n    @staticmethod\n    def session():\n        yield 1\n"
+    old = "from contextlib import contextmanager\n\n\n" + new.replace(
+        "    def session", "    @contextmanager\n    def session"
+    )
+    caller = "from app.db import Repo\n\nwith Repo.session():\n    pass\n"
+    assert len(findings_for(_lose_manager(tmp_path, caller, old, new).check(), "WC202")) == 1
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        # still a context manager
+        "class session:\n    def __enter__(self):\n        return 1\n\n    def __exit__(self, *exc):\n        pass\n",
+        "from app.tools import managed\n\n\n@managed\ndef session(name=None):\n    yield 1\n",
+        "from app.tools import Lock\n\n\ndef session(name=None):\n    return Lock()\n",
+        "from contextlib import contextmanager\n\n\ndef session(name=None):\n"
+        "    @contextmanager\n    def inner():\n        yield 1\n\n    return inner()\n",
+        "from contextlib import contextmanager\n\n\n" + _BARE + "\n\nsession = contextmanager(session)\n",
+        "from contextlib import contextmanager\n\n\n"
+        + _BARE
+        + "\n\nfor _name in ('session',):\n    globals()[_name] = contextmanager(globals()[_name])\n",
+    ],
+)
+def test_wc202_silent_when_the_name_may_still_be_a_context_manager(tmp_path, new):
+    caller = "from app.db import session\n\nwith session() as s:\n    pass\n"
+    assert not findings_for(_lose_manager(tmp_path, caller, new=new).check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "from app.db import session\n\nfor s in session():\n    pass\nrows = list(session())\n",
+        "from contextlib import contextmanager\n\nfrom app.db import session\n\nwith contextmanager(session)():\n    pass\n",
+        "from contextlib import closing\n\nfrom app.db import session\n\nwith closing(session()):\n    pass\n",
+        "from contextlib import contextmanager\n\nfrom app.db import session\n\n"
+        "session = contextmanager(session)\nwith session():\n    pass\n",
+        "from app.db import session\n\ndef f(session):\n    with session():\n        pass\n",
+        # already broken before the change
+        "from app.db import session\n\nasync def f():\n    async with session():\n        pass\n",
+        "import pytest\n\nfrom app.db import session\n\ndef test_f():\n"
+        "    with pytest.raises(TypeError):\n        with session():\n            pass\n",
+    ],
+)
+def test_wc202_silent_for_uses_that_do_not_enter_the_lost_context_manager(tmp_path, caller):
+    assert not findings_for(_lose_manager(tmp_path, caller).check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        # a subclass may still give a context manager
+        (
+            "class Repo:\n    @contextmanager\n    def session(self):\n        yield 1\n\n"
+            "    def use(self):\n        with self.session():\n            pass\n\n\n"
+            "class Sub(Repo):\n    @contextmanager\n    def session(self):\n        yield 2\n",
+            "    @contextmanager\n    def session(self):\n        yield 1\n",
+        ),
+        # wrapped again in the class body
+        (
+            "class Repo:\n    @contextmanager\n    def session(self):\n        yield 1\n\n"
+            "    def use(self):\n        with self.session():\n            pass\n",
+            None,
+        ),
+    ],
+)
+def test_wc202_silent_for_methods_that_may_still_be_context_managers(tmp_path, old, new):
+    old = "from contextlib import contextmanager\n\n\n" + old
+    if new:
+        changed = old.replace(new, new.replace("    @contextmanager\n", ""), 1)
+    else:
+        changed = old.replace("    @contextmanager\n", "").replace(
+            "        yield 1\n", "        yield 1\n\n    session = contextmanager(session)\n"
+        )
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old}).commit()
+    repo.write({"app/db.py": changed})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_silent_for_a_with_line_the_change_wrote(tmp_path):
+    repo = _lose_manager(tmp_path, "X = 1\n")
+    repo.write({"app/api.py": "from app.db import session\n\nwith session():\n    pass\n"})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def test_wc202_lost_contextmanager_is_found_from_a_warm_cache(tmp_path):
+    caller = "from app.db import session\n\nwith session():\n    pass\n"
+    repo = _lose_manager(tmp_path, caller)
+    for _ in range(2):  # the second run reads the parsed modules back from the cache
+        assert len(findings_for(repo.check(use_cache=True), "WC202")) == 1
+
+
+# WC203: deleted or renamed methods ----------------------------------------------------
+def test_wc203_deleted_method_still_called_in_other_file(tmp_path):
+    old = "class Repo:\n    def all_rows(self):\n        return [1]\n"
+    new = "class Repo:\n    pass\n"
+    caller = "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "app/api.py" and f.symbol == "app.db.Repo.all_rows"
+    assert "removes" in f.message
+
+
+def test_wc203_renamed_method_still_called_names_new_method_in_hint(tmp_path):
+    old = "class Repo:\n    def all_rows(self):\n        return [1, 2]\n"
+    new = "class Repo:\n    def every_row(self):\n        return [1, 2]\n"
+    caller = "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "app/api.py" and f.symbol == "app.db.Repo.all_rows"
+    assert "every_row" in f.message and "every_row" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "caller"),
+    [
+        # base class still defines the method
+        (
+            "class Base:\n    def all_rows(self):\n        return [1]\n\n\n"
+            "class Repo(Base):\n    def all_rows(self):\n        return [2]\n",
+            "class Base:\n    def all_rows(self):\n        return [1]\n\n\nclass Repo(Base):\n    pass\n",
+            "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n",
+        ),
+        # subclass still defines the method
+        (
+            "class Repo:\n    def all_rows(self):\n        return [1]\n\n\n"
+            "class Sub(Repo):\n    def all_rows(self):\n        return [2]\n",
+            "class Repo:\n    pass\n\n\nclass Sub(Repo):\n    def all_rows(self):\n        return [2]\n",
+            "from app.db import Repo\n\n\ndef run(repo: Repo):\n    return repo.all_rows()\n",
+        ),
+        # unknown receiver type
+        (
+            "class Repo:\n    def all_rows(self):\n        return [1]\n",
+            "class Repo:\n    pass\n",
+            "def run(repo):\n    return repo.all_rows()\n",
+        ),
+    ],
+    ids=["base-has-method", "subclass-has-method", "unknown-type"],
+)
+def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, old, new, caller):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
+    repo.write({"app/db.py": new})
+    assert not findings_for(repo.check(), "WC203")
+
+
+@pytest.mark.parametrize(
+    "call, problem",
+    [
+        ("len(items, 1)", "takes at most 1"),
+        ("len()", "missing required argument"),
+        ("isinstance(order)", "missing required argument"),
+        ("getattr(obj)", "missing required argument"),
+        ("getattr(obj, 'x', None, 1)", "takes at most 3"),
+        ("sorted(items, None)", "takes at most 1"),
+    ],
+)
+def test_wc201_bad_builtin_calls(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+    assert "Signature:" in f.hint
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "len(items)",
+        "isinstance(order, dict)",
+        "getattr(obj, 'x')",
+        "getattr(obj, 'x', None)",
+        "sorted(items, reverse=True)",
+        "sorted(items, key=str)",
+        "len(*args)",
+        "sorted(items, **opts)",
+    ],
+)
+def test_wc201_valid_builtin_calls(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def len(a, b): return a\nlen(1, 2)",
+        "def new(len): return len(1, 2)",
+        "len = lambda a, b: a\nlen(1, 2)",
+        "from external import len\nlen(1, 2)",
+        "from external import *\nlen(1, 2)",
+        "def new():\n    def len(a, b): return a\n    return len(1, 2)",
+        "def new():\n    from math import hypot as len\n    return len(3, 4)",
+    ],
+)
+def test_wc201_shadowed_builtin_calls(repo, body):
+    repo.write(_append("app/api.py", body + "\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+# WC201: a method that takes no `self`
+def test_wc201_method_without_self(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`Cart.total` takes no `self`" in f.message
+    assert "@staticmethod" in f.hint
+
+
+def test_wc201_reports_the_example_from_the_issue(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart().total()\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`Cart.total` takes no `self`" in f.message
+
+
+def test_wc201_silent_when_the_class_is_used_as_a_namespace(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart.total()\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "from app.cart import Cart\n\n\nCart.total()\n",
+        "from app.cart import Cart as C\n\n\nC.total()\n",
+        "from app import cart\n\n\ncart.Cart.total()\n",
+        "import app.cart\n\n\napp.cart.Cart.total()\n",
+    ],
+)
+def test_wc201_silent_when_another_module_uses_the_class_as_a_namespace(repo, use):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n", "app/use.py": use})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_a_base_has_a_metaclass(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Meta(type):
+                    pass
+
+
+                class Base(metaclass=Meta):
+                    pass
+
+
+                class Cart(Base):
+                    def total():
+                        return 1
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_a_grandparent_has_a_metaclass(repo):
+    repo.write(
+        {
+            "app/base.py": "class Base(metaclass=type):\n    pass\n",
+            "app/cart.py": "from app.base import Base\n\n\nclass Cart(Base):\n    def total():\n        return 1\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class Cart:\n    def total(self):\n        return 1\n",
+        "class Cart:\n    @staticmethod\n    def total():\n        return 1\n",
+        "class Cart:\n    @classmethod\n    def make(cls):\n        return cls()\n",
+        "class Cart:\n    @property\n    def total(self):\n        return 1\n",
+        "class Cart:\n    def total(*args):\n        return args\n",
+        "class Cart:\n    def __len__():\n        return 0\n",
+        "class Cart:\n    def total():\n        return 1\n\n    value = total()\n",
+        "from unknown_pkg import Base\n\n\nclass Cart(Base):\n    def total():\n        return 1\n",
+    ],
+    ids=[
+        "takes self",
+        "staticmethod",
+        "classmethod",
+        "property",
+        "only varargs",
+        "dunder",
+        "called in the class body",
+        "unknown base",
+    ],
+)
+def test_wc201_silent_when_the_method_may_be_fine(repo, source):
+    repo.write({"app/cart.py": source})
     assert not findings_for(repo.check(), "WC201")

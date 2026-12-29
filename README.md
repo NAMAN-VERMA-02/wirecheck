@@ -15,6 +15,7 @@ No model calls, no API key, no dependencies. Your code is parsed, never executed
 | watch it catch a mistake | `uvx wirecheck demo` |
 | know how often your agent really tested its work | `uvx wirecheck` |
 | check your uncommitted changes | `uvx wirecheck check` |
+| check your last five commits | `uvx wirecheck check --base HEAD~5` |
 | stop Claude Code from finishing with errors | `pip install wirecheck`, then `wirecheck install claude` |
 
 Python 3.11+ and Git.
@@ -154,7 +155,10 @@ The Claude Code hook compares the claim with what ran in the session.
 | Only `pytest -k one` or a single test file ran | `unbacked` | warning |
 | The output says `1 failed`, even if `\| tail` hid the exit code | `contradicted` | blocks |
 | No test command ran at all | `contradicted` | blocks |
-| A subagent, an unknown script or cut-off output | `unknown` | none |
+| A subagent whose own log does not settle it, an unknown script or cut-off output | `unknown` | none |
+
+"ruff passes", "`mypy` is clean", "lint passes" and "no type errors" are compared with the session in the same way.
+Other linters and type checkers give `unknown`, and so does a run on single files.
 
 It sees one session log. An edit made in your editor or a custom wrapper can escape it.
 Other claims ("added tests", "created `retry.py`", "no breaking changes") are checked against the diff with
@@ -182,7 +186,7 @@ Add this to `.pre-commit-config.yaml` in your repository:
 ```yaml
 repos:
   - repo: https://github.com/NAMAN-VERMA-02/wirecheck
-    rev: v0.5.0
+    rev: v0.6.0
     hooks:
       - id: wirecheck
 ```
@@ -278,10 +282,10 @@ shop/repo.py:
 | | [WC403 test-weakened](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC403.md) | skips added, assertions removed, tests deleted |
 | | [WC404 test-special-casing](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC404.md) | code that checks `PYTEST_CURRENT_TEST` or `"pytest" in sys.modules` |
 | **Claims** | WC601 unbacked-claim | the agent's report claims work the change does not show: "Added tests" with no test file, "Created `retry.py`" with no such file, a symbol it never wrote (with the closest real name) |
-| | WC602 contradicted-claim | "All tests pass" when no test ran in the session, or the last run after the final edit failed; "No breaking changes" while a changed signature breaks callers |
+| | WC602 contradicted-claim | "All tests pass" when no test ran in the session, or the last run after the final edit failed; "No breaking changes" while a changed signature breaks callers; "No new dependencies" while a `requirements*.txt` file lists a new package |
 | **Style** | [WC501 naming-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC501.md) | a new name that breaks the naming style the project uses |
 | | [WC502 print-in-logging-codebase](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC502.md) | `print()` in library code where the project logs |
-| | [WC503 bare-except-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC503.md) | a bare `except:` where the project catches named exceptions |
+| | [WC503 bare-except-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC503.md) | a bare `except:` or an `except Exception: pass` where the project avoids them |
 | | [WC504 import-style-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC504.md) | a relative import where the project uses absolute imports, or the reverse |
 | | [WC505 missing-test](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC505.md) | a new module with no paired test file where the project pairs them |
 | | [WC506 docstring-drift](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/WC506.md) | a new public function with no docstring where the project documents them (off by default) |
@@ -351,7 +355,7 @@ The brackets take rule ids and names, such as `ignore[unknown-member]`.
 
 ## 🚧 Limits
 
-* Python only for now. TypeScript is next: [the design](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/TYPESCRIPT.md).
+* Python only for now. In Jupyter notebooks only WC101 (imports) and WC103 (names of a module) are checked. TypeScript is next: [the design](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/TYPESCRIPT.md).
 * It does not decide whether the logic is right. Tests do that.
 * It is no wall against an agent that wants to cheat. An agent with a shell can also edit its own hook settings. The
   hooks are there for honest mistakes, the check on the pull request is harder to get around.
