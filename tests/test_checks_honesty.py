@@ -1940,3 +1940,40 @@ def test_wc403_cases_survive_the_cache_and_an_old_cache_is_reparsed(repo):
             symbol.pop("param_cases", None)
     cache.write_text(json.dumps(saved), encoding="utf-8")
     assert not findings_for(repo.check(use_cache=True), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("path", "command"),
+    [
+        ("Makefile", "pytest || true"),
+        ("Makefile", "pytest ; true"),
+        ("Makefile", "-pytest"),
+        ("Makefile", "@-pytest"),
+        ("justfile", "pytest || true"),
+        ("justfile", "pytest ; true"),
+    ],
+)
+def test_wc403_masked_recipe_is_reported(repo, path, command):
+    repo.write({path: "test:\n\tpytest\n"}).commit()
+    repo.write({path: f"test:\n\t{command}\n"})
+
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == path
+    assert f.line == 2
+    assert f.severity == "warning"
+
+
+@pytest.mark.parametrize("path", ["Makefile", "justfile"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "-rm -rf build",
+        "ruff check . || true",
+        "pytest",
+        "pytest -q && echo done",
+        "# pytest || true",
+    ],
+)
+def test_wc403_ordinary_recipe_is_quiet(repo, path, command):
+    repo.write({path: f"test:\n\t{command}\n"})
+    assert findings_for(repo.check(), "WC403") == []

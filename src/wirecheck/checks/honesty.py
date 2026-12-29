@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
-from .. import pyfacts
+from .. import gitdiff, pyfacts
 from ..model import Finding, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
@@ -533,7 +533,8 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     for the job. The workflow file is read as text: wirecheck has no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
-        if not _WORKFLOW_PATH.match(path):
+        recipe = gitdiff.is_recipe_file(path)
+        if not recipe and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
@@ -545,6 +546,30 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
                 continue
+            if recipe:
+                if not line[:1].isspace():
+                    continue
+
+                command = line.strip()
+                if command.startswith("#"):
+                    continue
+
+                is_makefile = PurePosixPath(path).name.lower() == "makefile"
+                prefixes = re.match(r"^[@+-]*", command) if is_makefile else re.match(r"^@*", command)
+                prefix = prefixes.group() if prefixes else ""
+                command = command[len(prefix) :].lstrip()
+
+                if _runs_tests(command) and ("-" in prefix or _MASKING.search(command)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this recipe runs the tests but hides test failures",
+                        "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
             if _MASKING.search(line) and _runs_tests(line):
                 yield finding(
                     "WC403",
