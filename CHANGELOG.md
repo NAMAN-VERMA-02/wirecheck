@@ -23,6 +23,8 @@
   cases (#407).
 
 **Catches more**
+- WC105 reports a method that the builtin a name holds does not have, such as `items.push(1)` on a
+  list or `text.trim()` on a string (#413).
 - WC104 reports a local variable that is read above every line that sets it, so it raises
   `UnboundLocalError` (#411).
 - WC503 reports a new `except Exception` or `except BaseException` that does nothing (`pass`, `...` or `continue`),
