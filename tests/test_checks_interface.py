@@ -1398,3 +1398,39 @@ def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, ol
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
     repo.write({"app/db.py": new})
     assert not findings_for(repo.check(), "WC203")
+
+
+# WC201: a method that takes no `self`
+def test_wc201_method_without_self(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`Cart.total` takes no `self`" in f.message
+    assert "@staticmethod" in f.hint
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class Cart:\n    def total(self):\n        return 1\n",
+        "class Cart:\n    @staticmethod\n    def total():\n        return 1\n",
+        "class Cart:\n    @classmethod\n    def make(cls):\n        return cls()\n",
+        "class Cart:\n    @property\n    def total(self):\n        return 1\n",
+        "class Cart:\n    def total(*args):\n        return args\n",
+        "class Cart:\n    def __len__():\n        return 0\n",
+        "class Cart:\n    def total():\n        return 1\n\n    value = total()\n",
+        "from unknown_pkg import Base\n\n\nclass Cart(Base):\n    def total():\n        return 1\n",
+    ],
+    ids=[
+        "takes self",
+        "staticmethod",
+        "classmethod",
+        "property",
+        "only varargs",
+        "dunder",
+        "called in the class body",
+        "unknown base",
+    ],
+)
+def test_wc201_silent_when_the_method_may_be_fine(repo, source):
+    repo.write({"app/cart.py": source})
+    assert not findings_for(repo.check(), "WC201")
