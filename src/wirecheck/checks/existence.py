@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Iterator
+from functools import cache
 from pathlib import PurePosixPath
 
 from ..deps import _NEWER_STDLIB
@@ -816,17 +817,25 @@ _BUILTIN_ALIASES: dict[str, dict[str, str]] = {
 
 
 def builtin_members(ctx: CheckContext) -> Iterator[Finding]:
-    """WC105: a method or attribute that the builtin a name holds does not have."""
+    """WC105: a method or attribute that the builtin a name holds does not have.
+
+    The parse keeps every attribute access on a name of a known builtin type; whether the type
+    has that attribute is decided here, so the answer comes from the interpreter that runs the
+    check and not from the one that wrote the parse cache.
+    """
     for m in ctx.changed_modules():
         reported: set[tuple[str, str]] = set()
-        for ref in m.builtin_attrs:
+        for ref in m.typed_attrs:
             if (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
+                continue
+            known = _builtin_attrs(ref.type_name)
+            if ref.attr in known:
                 continue
             reported.add((ref.base, ref.attr))
             alias = _BUILTIN_ALIASES.get(ref.type_name, {}).get(ref.attr, "")
             hint = f"`{ref.type_name}` has no `{ref.attr}`. Use {alias} instead."
             if not alias:
-                near = did_you_mean(ref.attr, _builtin_attrs(ref.type_name))
+                near = did_you_mean(ref.attr, known)
                 hint = (
                     near
                     or f"`{ref.type_name}` objects have no `{ref.attr}`. Check the real name in `dir({ref.type_name})`."
@@ -842,9 +851,10 @@ def builtin_members(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
-def _builtin_attrs(type_name: str) -> set[str]:
+@cache
+def _builtin_attrs(type_name: str) -> frozenset[str]:
     cls = getattr(builtins, type_name, None)
-    return {name for name in dir(cls) if not name.startswith("__")} if cls is not None else set()
+    return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
