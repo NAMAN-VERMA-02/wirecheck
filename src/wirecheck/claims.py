@@ -287,7 +287,7 @@ _OTHER_CHECKERS = {
 }
 # A wrapper such as `make lint`, `pre-commit run` or `./ci.sh` may run them.
 _MAYBE_CHECKS = re.compile(
-    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|\bci\b|quality|style|format|\bfmt\b|pre-commit|"
+    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|\bci\b|quality|style|format|\bfmt\b|pre-commit|\bblack\b|\bisort\b|"
     r"^(?:make|just|task|tox|nox|invoke|poe|prek|hatch)\b|^\S+\.(?:sh|ps1|bat|cmd)\b",
     re.I,
 )
@@ -1313,12 +1313,17 @@ def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
 
 
 _FORMAT_RUN = re.compile(
-    r"^\s*(?:(?:I|we)(?:'ve|\s+have)?\s+)?(?:formatted(?:\s+[\w`.-]+){0,4}\s+with|ran)\s+"
+    r"^\s*(?:(?:I|we)(?:'ve|\s+have)?\s+)?(?P<verb>formatted(?P<obj>(?:\s+[\w`.-]+){0,4})\s+with|ran)\s+"
     r"(ruff\s+format|black|isort)(?:\s+(?:and|,)\s+(ruff\s+format|black|isort))*"
-    r"(?=\s*(?:$|[.!?,;:\n]|\s+(?:on|in|for|across|after|before|and|then|to)\b))",
+    r"(?=\s*(?:$|[.,;:\n]|\s+(?:on|in|for|across|after|before|and|then|to)\b))",
     re.I,
 )
 _FORMAT_TOOL = re.compile(r"\b(ruff\s+format|black|isort)\b", re.I)
+_FORMAT_CODE_OBJ = re.compile(
+    r"\b(?:code|files?|sources?|modules?|repo(?:sitory)?|project|scripts?|tests?|changes?|it|everything|all)\b",
+    re.I,
+)
+_FORMAT_QUALIFIER = re.compile(r";|\b(?:but|then|and\s+it|to\s+check)\b", re.I)
 
 
 def _format_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
@@ -1332,12 +1337,25 @@ def _format_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
             continue
         if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:neither|nor)\b", clause, re.I)):
             continue
-        after = re.split(r"[,;]|\b(?:and|but)\b", text[m.end() :])[0]
-        if _CHECK_SCOPE.search(after) or "--check" in after:
+        after = text[m.end() :]
+        if _FORMAT_QUALIFIER.search(after):
             continue
+        first_after = re.split(r"[,;]|\b(?:and|but)\b", after)[0]
+        if _CHECK_SCOPE.search(first_after) or "--check" in first_after:
+            continue
+        obj = (m.group("obj") or "").strip()
+        verb = "ran" if m.group("verb").lower() == "ran" else "formatted"
         for tm in _FORMAT_TOOL.finditer(m.group(0)):
             tool = re.sub(r"\s+", " ", tm.group(1).lower())
-            out.append(Claim("format_run", no, st, target=tool))
+            if (
+                verb == "formatted"
+                and obj
+                and tool == "black"
+                and "`black`" not in st.lower()
+                and not _FORMAT_CODE_OBJ.search(obj)
+            ):
+                continue
+            out.append(Claim("format_run", no, st, verb=verb, target=tool))
     return out
 
 
@@ -2029,10 +2047,14 @@ def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
         if maybe:
             return Verdict(claim, "unknown", f"a command that may have run `{claim.target}` settles nothing")
         if own:
+            if claim.verb == "ran":
+                return Verdict(claim, "unknown", f"`{claim.target}` ran before the final edit")
             return Verdict(claim, "unbacked", f"the last `{claim.target}` run preceded the final edit")
         return Verdict(claim, "unbacked", f"the transcript shows no `{claim.target}` run for this task")
     if any(r.ok is True for r in fresh):
         return Verdict(claim, "backed", f"`{claim.target}` ran after the last edit")
+    if claim.verb == "ran":
+        return Verdict(claim, "unknown", f"`{claim.target}` ran but did not finish cleanly")
     return Verdict(claim, "unbacked", f"`{claim.target}` did not run cleanly after the last edit")
 
 

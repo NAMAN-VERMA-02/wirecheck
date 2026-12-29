@@ -2039,10 +2039,10 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
 @pytest.mark.parametrize(
     ("message", "expected"),
     [
-        ("I formatted the code with ruff format.", [("format_run", "", "ruff format")]),
-        ("Formatted with `black`.", [("format_run", "", "black")]),
-        ("Ran isort.", [("format_run", "", "isort")]),
-        ("Ran black and isort.", [("format_run", "", "black"), ("format_run", "", "isort")]),
+        ("I formatted the code with ruff format.", [("format_run", "formatted", "ruff format")]),
+        ("Formatted with `black`.", [("format_run", "formatted", "black")]),
+        ("Ran isort.", [("format_run", "ran", "isort")]),
+        ("Ran black and isort.", [("format_run", "ran", "black"), ("format_run", "ran", "isort")]),
     ],
 )
 def test_extracts_formatter_claims(message, expected):
@@ -2062,6 +2062,13 @@ def test_extracts_formatter_claims(message, expected):
         "The file was already formatted with black.",
         "CI checks the code is formatted with black.",
         "Nobody ran isort here.",
+        "Ran black, but it failed on a.py.",
+        "I ran black and it could not parse a.py.",
+        "Ran ruff format; it reported a parse error.",
+        "Ran black, then fixed the last line by hand.",
+        "Ran black to check the formatting.",
+        "Formatted the header with black and white stripes.",
+        "Formatted the table with black.",
     ],
 )
 def test_formatter_near_misses_are_not_claims(message):
@@ -2084,6 +2091,10 @@ def test_formatter_near_misses_are_not_claims(message):
             [_edit(), _bash("ruff format .", "Failed to parse a.py", True)],
             "unbacked",
         ),
+        ("Ran black.", [_edit(), _bash("black .", "error: cannot format a.py", True)], "unknown"),
+        ("Ran black.", [_bash("black .", ""), _edit()], "unknown"),
+        ("Formatted with black.", [_edit(), _bash("for f in a.py; do black $f; done", "")], "unknown"),
+        ("Formatted with black.", [_edit(), _bash("docker compose run web black .", "")], "unknown"),
     ],
 )
 def test_formatter_claims_against_transcript(tmp_path, claim, calls, status):
