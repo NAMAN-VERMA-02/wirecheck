@@ -155,7 +155,7 @@ The Claude Code hook compares the claim with what ran in the session.
 | Only `pytest -k one` or a single test file ran | `unbacked` | warning |
 | The output says `1 failed`, even if `\| tail` hid the exit code | `contradicted` | blocks |
 | No test command ran at all | `contradicted` | blocks |
-| A subagent, an unknown script or cut-off output | `unknown` | none |
+| A subagent whose own log does not settle it, an unknown script or cut-off output | `unknown` | none |
 
 "ruff passes", "`mypy` is clean", "lint passes" and "no type errors" are compared with the session in the same way.
 Other linters and type checkers give `unknown`, and so does a run on single files.

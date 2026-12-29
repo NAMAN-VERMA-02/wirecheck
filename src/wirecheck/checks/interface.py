@@ -28,6 +28,31 @@ class Target:
     is_method: bool = False
 
 
+_BUILTIN_SPECS = {
+    "len": ParamSpec(
+        positional=["obj"],
+        n_required=1,
+        posonly=1,
+    ),
+    "isinstance": ParamSpec(
+        positional=["obj", "classinfo"],
+        n_required=2,
+        posonly=2,
+    ),
+    "getattr": ParamSpec(
+        positional=["obj", "name", "default"],
+        n_required=2,
+        posonly=3,
+    ),
+    "sorted": ParamSpec(
+        positional=["iterable"],
+        n_required=1,
+        posonly=1,
+        kwonly=["key", "reverse"],
+    ),
+}
+
+
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
@@ -107,9 +132,28 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for nc in m.name_calls:
         if not nc.call.checkable:
             continue
+
         target = resolve_name_call(idx, m, nc.callee)
+
+        if (
+            target is None
+            and m.language == "python"
+            and nc.callee in _BUILTIN_SPECS
+            and nc.callee not in m.bound_names
+            and not m.has_star_import
+        ):
+            target = Target(
+                label=nc.callee,
+                spec=_BUILTIN_SPECS[nc.callee],
+                skip_first=False,
+                mode="call",
+                sym=None,
+                fq=f"builtins.{nc.callee}",
+            )
+
         if target is not None:
             yield nc.call, target
+
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
@@ -144,7 +188,6 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
 def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: a method that takes no parameter at all, so `instance.method()` raises TypeError."""
     idx = ctx.index
-    reads: set[tuple[str, str]] | None = None  # (class name, attribute) read anywhere, filled when needed
     for m in ctx.changed_modules():
         if {"getattr", "setattr", "vars", "globals", "locals"} & m.referenced_names:
             continue  # a name looked up at run time may be a method this class never calls directly
@@ -157,10 +200,6 @@ def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
             for name, spec in cls.methods.items():
                 if spec is None or name.startswith("__") or name in bare:
                     continue
-                if reads is None:
-                    reads = {(ref.base, ref.attr) for mod in idx.modules.values() for ref in mod.attr_refs}
-                if (cls.name, name) in reads:
-                    continue  # `Cart.total()` from this or another module: the class is used as a namespace
                 if cls.method_kinds.get(name, "instance") != "instance":
                     continue
                 if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
@@ -168,6 +207,8 @@ def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
                 sym = m.symbols.get(f"{cls.name}.{name}")
                 if sym is None or sym.decorators or sym.stub or not ctx.is_new_line(m, sym.line):
                     continue  # a stub is a placeholder that a subclass or a later change fills in
+                if _read_on_the_class(idx, cls.name, name):
+                    continue  # `Cart.total()` from this or another module: the class is used as a namespace
                 yield finding(
                     "WC201",
                     Severity.ERROR,
@@ -181,7 +222,20 @@ def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
-def _plain_mro(idx, fq: str) -> bool:
+def _read_on_the_class(idx: ProjectIndex, cls: str, name: str) -> bool:
+    """Some module may read `Cart.total` on the class itself, also as `C.total` or `cart.Cart.total`."""
+    for mod in idx.modules.values():
+        if name not in mod.referenced_names:
+            continue
+        local = {cls, *(imp.alias for imp in mod.imports if imp.name == cls)}
+        if any(ref.attr == name and ref.base in local for ref in mod.attr_refs):
+            return True
+        if cls in mod.referenced_names and cls not in {use.name for use in mod.name_loads}:
+            return True  # reached through its module
+    return False
+
+
+def _plain_mro(idx: ProjectIndex, fq: str) -> bool:
     """Every class up the bases is a plain project class: no metaclass, no base we cannot resolve.
 
     A metaclass on any ancestor can make an attribute mean something else, so the whole chain has

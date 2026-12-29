@@ -242,6 +242,20 @@ class HiddenUse:
 
 
 @dataclass
+class TypedAttr:
+    """`name.attr` where `name` holds a builtin of a known type.
+
+    The parse keeps every such access, whether or not the type has the attribute: the
+    comparison is the check's, because `dir()` answers for the interpreter that runs it.
+    """
+
+    base: str
+    attr: str
+    line: int
+    type_name: str
+
+
+@dataclass
 class EarlyUse:
     """A read of a name that the same function binds, but only below the read."""
 
@@ -274,6 +288,7 @@ class Module:
     bound_names: set[str] = field(default_factory=set)  # every name bound anywhere in the module
     hidden_loads: list[HiddenUse] = field(default_factory=list)
     early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
+    typed_attrs: list[TypedAttr] = field(default_factory=list)  # `name.attr` where name holds a known builtin
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
