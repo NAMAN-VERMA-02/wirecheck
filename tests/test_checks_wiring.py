@@ -300,6 +300,92 @@ def test_wc303_silent_once_registered(repo):
     assert not findings_for(repo.check(), "WC303")
 
 
+def test_wc303_silent_for_route_different_methods_and_kwargs(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.route("/c", methods=["GET"])
+                def get_c():
+                    return "get"
+
+                @app.route("/c", methods=["POST"])
+                def post_c():
+                    return "post"
+
+                @app.get("/h", host="a.example.com")
+                def h_a():
+                    return "a"
+
+                @app.get("/h", host="b.example.com")
+                def h_b():
+                    return "b"
+
+                @app.get("/v")
+                @version(1)
+                def v1():
+                    return "1"
+
+                @app.get("/v")
+                @version(2)
+                def v2():
+                    return "2"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_silent_for_branches_factories_reassignment_and_non_router(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                if True:
+                    @app.get("/branch")
+                    def branch_a():
+                        return "a"
+                else:
+                    @app.get("/branch")
+                    def branch_b():
+                        return "b"
+
+                def factory_one():
+                    app = FastAPI()
+                    @app.get("/f")
+                    def f1():
+                        return 1
+
+                def factory_two():
+                    app = FastAPI()
+                    @app.get("/f")
+                    def f2():
+                        return 2
+
+                app = FastAPI()
+                @app.get("/reassigned")
+                def r1():
+                    return 1
+
+                app = FastAPI()
+                @app.get("/reassigned")
+                def r2():
+                    return 2
+
+                cli = CustomCli()
+                @cli.get("/cmd")
+                def c1():
+                    return 1
+
+                @cli.get("/cmd")
+                def c2():
+                    return 2
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
 # WC304 ------------------------------------------------------------------------------
 def test_wc304_co_change_partner_missed(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": "A = 0\n", "app/schema.py": "S = 0\n"})
@@ -619,4 +705,3 @@ def test_wc303_silent_for_different_methods_or_non_string_path(repo):
         }
     )
     assert not findings_for(repo.check(), "WC303")
-
