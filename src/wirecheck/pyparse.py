@@ -29,6 +29,7 @@ from .model import (
     NameUse,
     PatchTarget,
     Symbol,
+    TypedAttr,
 )
 
 # Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
@@ -50,6 +51,19 @@ def _names_name_error(node: ast.expr | None) -> bool:
     """
     elts = node.elts if isinstance(node, ast.Tuple) else [node]
     return any(pyfacts.dotted(e) in ("NameError", "builtins.NameError") for e in elts if e is not None)
+
+
+def _names_every_error(node: ast.expr | None) -> bool:
+    """`Exception` or `BaseException`, alone or in a tuple: the other names in the tuple add nothing."""
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(pyfacts.dotted(e).removeprefix("builtins.") in ("Exception", "BaseException") for e in elts)
+
+
+def _does_nothing(stmt: ast.stmt) -> bool:
+    """`pass`, `continue` or `...`."""
+    return isinstance(stmt, (ast.Pass, ast.Continue)) or (
+        isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis
+    )
 
 
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
@@ -288,8 +302,12 @@ class _Scope:
 
 
 class _Collector(ast.NodeVisitor):
-    def __init__(self, mod: Module) -> None:
+    def __init__(self, mod: Module, shadowed: set[str] | None = None, rebound: set[str] | None = None) -> None:
         self.mod = mod
+        # A module that defines its own `list` / `str` / ... and a name some scope declares
+        # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
+        self.shadowed = shadowed or set()
+        self.rebound = rebound or set()
         self.class_stack: list[str] = []
         self.func_depth = 0
         self.try_depth = 0
@@ -487,6 +505,12 @@ class _Collector(ast.NodeVisitor):
         self.guards.pop()
         self.envs.pop()
         self.scope = outer_scope
+        self.mod.typed_attrs.extend(
+            TypedAttr(name, attr, line, typ)
+            for name, attr, line, typ in pyfacts.typed_attr_refs(
+                node, node.body, self_type, self.shadowed, self.rebound
+            )
+        )
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._add_function(node)
@@ -907,6 +931,9 @@ class _Collector(ast.NodeVisitor):
         reraises = isinstance(last, ast.Raise) and last.exc is None
         if node.type is None and not reraises:
             self.mod.bare_excepts.append(node.lineno)
+        self.mod.has_except = True
+        if _names_every_error(node.type) and all(_does_nothing(stmt) for stmt in node.body):
+            self.mod.swallowed_excepts.append(node.lineno)
         if node.type is not None:
             self.visit(node.type)
         outer_scope = self.scope
@@ -1195,6 +1222,17 @@ def _apply_hidden_tests(mod: Module, tree: ast.Module) -> None:
                 sym.hidden_tests = hidden.get(name, [])
 
 
+def _apply_param_cases(mod: Module, tree: ast.Module) -> None:
+    """Count the `parametrize` cases of each test; those of its class multiply them."""
+    for owner in [tree, *(s for s in tree.body if isinstance(s, ast.ClassDef))]:
+        prefix, shared = (f"{owner.name}.", owner.decorator_list) if isinstance(owner, ast.ClassDef) else ("", [])
+        for stmt in owner.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                sym = mod.symbols.get(prefix + stmt.name)
+                if sym is not None and sym.test_asserts >= 0 and sym.line == stmt.lineno:
+                    sym.param_cases = pyfacts.param_cases(stmt.decorator_list + shared)
+
+
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
     """Parse one Python file into a :class:`Module`."""
     mod = Module(
@@ -1216,7 +1254,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error = f"{type(exc).__name__}: {exc.msg}"
             mod.parse_error_line = exc.lineno or 0
         return mod
-    collector = _Collector(mod)
+    collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
@@ -1228,6 +1266,13 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         for use, scope in collector.scoped_loads
         if use.name in mod.bound_names and scope.binder(use.name) is None
     ]
+    module_level = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    mod.typed_attrs.extend(
+        TypedAttr(name, attr, line, typ)
+        for name, attr, line, typ in pyfacts.typed_attr_refs(
+            None, module_level, "", collector.shadowed, collector.rebound
+        )
+    )
     # A read whose every local binding in the same function comes below it: the name is a local of
     # that function, so the read cannot fall back to the module, and it raises UnboundLocalError.
     # A binding inside a loop or a `try` may already have run, so those names are left alone.
@@ -1265,6 +1310,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         _apply_shared_skips(mod, tree)
         _apply_test_patches(mod, tree)
         _apply_hidden_tests(mod, tree)
+        _apply_param_cases(mod, tree)
     first_line = None
     if tree.body:
         first = tree.body[0]

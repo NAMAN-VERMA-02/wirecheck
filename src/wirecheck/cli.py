@@ -137,6 +137,22 @@ def cmd_check(args: argparse.Namespace) -> int:
     from . import engine, report
 
     root = _root(args.root)
+    paths = [Path(p).as_posix() for p in args.paths] or None
+    if paths is not None and args.root is None:
+        root_path = root.resolve()
+        cwd = Path.cwd().resolve()
+
+        for i, arg in enumerate(args.paths):
+            requested = Path(arg)
+            if requested.is_absolute():
+                continue
+
+            current_path = Path(os.path.normpath(cwd / requested))
+            root_fallback = Path(os.path.normpath(root_path / requested))
+            selected_path = current_path if current_path.exists() else root_fallback
+
+            if selected_path.is_relative_to(root_path):
+                paths[i] = selected_path.relative_to(root_path).as_posix()
     if args.staged and args.base:
         raise UsageError("--staged and --base cannot be used together")
     if args.files and (args.staged or args.paths or args.base):
@@ -162,7 +178,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             root,
             args.base,
             staged=args.staged,
-            paths=[Path(p).as_posix() for p in args.paths] or None,
+            paths=paths,
             files=args.files or None,
             rules=selected,
             config=cfg,
@@ -472,7 +488,11 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(func=cmd_demo, color=None)
 
     c = sub.add_parser("check", help="check a change against the project's contracts")
-    c.add_argument("paths", nargs="*", help="only check these repo-relative paths")
+    c.add_argument(
+        "paths",
+        nargs="*",
+        help="paths to check (without --root: current directory first, then repository root; current directory wins; with --root: relative to that root)",
+    )
     c.add_argument("--base", help="git revision to compare against (default: HEAD; merge base is used)")
     c.add_argument(
         "--settings-from-base",

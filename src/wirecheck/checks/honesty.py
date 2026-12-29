@@ -7,10 +7,10 @@ import re
 import shlex
 import tomllib
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
-from .. import pyfacts
+from .. import gitdiff, pyfacts
 from ..model import Finding, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
@@ -321,17 +321,30 @@ def _test_symbols(m: Module | None) -> dict[str, Symbol]:
     return {q: s for q, s in m.symbols.items() if s.test_asserts >= 0}
 
 
-def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
+def _renamed_test(ctx: CheckContext, m: Module, old: Symbol, ignore: Collection[str] = ()) -> bool:
     """A deleted test that reappears under an extended or shortened name in the same file."""
     kept = []  # one test may be split into several
     for new in ctx.new_symbols(m):
-        if new.test_asserts < 0:
+        if new.test_asserts < 0 or new.qualname in ignore:
             continue
         if old.body_hash and old.body_hash == new.body_hash:
             return True
         if old.name.startswith(new.name) or new.name.startswith(old.name):
             kept.append(new.test_asserts)
     return bool(kept) and sum(kept) >= old.test_asserts
+
+
+def _became_cases(ctx: CheckContext, m: Module, gone: list[Symbol]) -> bool:
+    """The new parametrized tests in the file write out at least one case for each deleted test."""
+    old_skips = set.intersection(*(set(s.test_skips) for s in gone))
+    cases = {
+        s.qualname: s.param_cases
+        for s in ctx.new_symbols(m)
+        if s.param_cases and s.test_asserts > 0 and old_skips.issuperset(s.test_skips) and _may_be_collected(m, s)
+    }
+    # A test that was only renamed to another test needs no case; a parametrized one needs all of its own.
+    needed = sum(max(1, old.param_cases) for old in gone if not _renamed_test(ctx, m, old, ignore=cases))
+    return sum(cases.values()) >= needed
 
 
 def _renamed_to_non_test(ctx: CheckContext, m: Module, old: Symbol) -> Symbol | None:
@@ -468,6 +481,10 @@ _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
 # A command that ends by reporting success whatever happened before it.
 _MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
 _CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_IF_FALSE = re.compile(
+    r"^\s*(?:-\s*)?if:\s*(?:false|(['\"]?)\$\{\{\s*false\s*\}\}\1)\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
 _RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
 
 
@@ -512,6 +529,27 @@ def _step_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
+def _strip_recipe_comment(command: str) -> str:
+    """Remove an unquoted shell comment while preserving quoted hashes."""
+    quote = None
+    escaped = False
+    for i, char in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#" and (i == 0 or command[i - 1].isspace()):
+            return command[:i].rstrip()
+    return command
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a CI step that runs the tests and can no longer fail.
 
@@ -520,11 +558,19 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     for the job. The workflow file is read as text: wirecheck has no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
-        if not _WORKFLOW_PATH.match(path):
+        recipe = gitdiff.is_recipe_file(path)
+        if recipe and ctx.config.is_excluded(path):
+            continue
+        if not recipe and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        old_recipe_lines = (
+            {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
+            if recipe
+            else set()
+        )
         for no in sorted(ctx.changes.added_lines[path]):
             if not 1 <= no <= len(lines):
                 continue
@@ -532,6 +578,31 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
                 continue
+            if recipe:
+                if not line[:1].isspace():
+                    continue
+
+                command = line.strip()
+                if command.startswith("#") or command in old_recipe_lines:
+                    continue
+                command = _strip_recipe_comment(command)
+
+                is_makefile = PurePosixPath(path).name.lower() == "makefile"
+                prefixes = re.match(r"^[@+-]*", command) if is_makefile else re.match(r"^@*", command)
+                prefix = prefixes.group() if prefixes else ""
+                command = command[len(prefix) :].lstrip()
+
+                if _runs_tests(command) and ("-" in prefix or _MASKING.search(command)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this recipe runs the tests but hides test failures",
+                        "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
             if _MASKING.search(line) and _runs_tests(line):
                 yield finding(
                     "WC403",
@@ -549,6 +620,15 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                     no,
                     "this step runs the tests but `continue-on-error: true` keeps a failure from failing the job",
                     "Remove it, or make it conditional such as `${{ matrix.experimental }}`.",
+                )
+            elif _IF_FALSE.match(line) and any(_runs_tests(lines[i]) for i in _step_block(lines, no - 1)):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "this step runs the tests but `if: false` keeps it from running",
+                    "Remove `if: false`, or use a real condition such as `if: github.event_name == 'push'`.",
                 )
 
 
@@ -873,6 +953,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        gone = []
         for qual, old in before.items():
             new = after.get(qual)
             if new is None:
@@ -891,16 +972,8 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                             qual,
                         )
                     continue
-                if qual not in m.symbols and old.name not in moved and not _renamed_test(ctx, m, old):
-                    yield finding(
-                        "WC403",
-                        deletion,
-                        m,
-                        1,
-                        f"test `{qual}` was deleted",
-                        "Restore the test, or justify its removal.",
-                        qual,
-                    )
+                if qual not in m.symbols and old.name not in moved:
+                    gone.append(old)
                 continue
             # A skip that is now inside an `if` runs less often than before, so it is not new.
             added_skips = [
@@ -940,6 +1013,18 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
                     qual,
+                )
+        lost = [old for old in gone if not _renamed_test(ctx, m, old)]
+        if lost and not _became_cases(ctx, m, gone):
+            for old in lost:
+                yield finding(
+                    "WC403",
+                    deletion,
+                    m,
+                    1,
+                    f"test `{old.qualname}` was deleted",
+                    "Restore the test, or justify its removal.",
+                    old.qualname,
                 )
 
 
