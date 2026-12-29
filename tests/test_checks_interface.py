@@ -1445,6 +1445,7 @@ def test_wc201_valid_builtin_calls(repo, call):
         "from external import len\nlen(1, 2)",
         "from external import *\nlen(1, 2)",
         "def new():\n    def len(a, b): return a\n    return len(1, 2)",
+        "def new():\n    from math import hypot as len\n    return len(3, 4)",
     ],
 )
 def test_wc201_shadowed_builtin_calls(repo, body):

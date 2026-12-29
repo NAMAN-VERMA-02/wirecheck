@@ -139,7 +139,7 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
             target is None
             and m.language == "python"
             and nc.callee in _BUILTIN_SPECS
-            and nc.callee not in m.top_bound
+            and nc.callee not in m.bound_names
             and not m.has_star_import
         ):
             target = Target(
