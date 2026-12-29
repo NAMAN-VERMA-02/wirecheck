@@ -525,6 +525,27 @@ def _step_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
+def _strip_recipe_comment(command: str) -> str:
+    """Remove an unquoted shell comment while preserving quoted hashes."""
+    quote = None
+    escaped = False
+    for i, char in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#" and (i == 0 or command[i - 1].isspace()):
+            return command[:i].rstrip()
+    return command
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a CI step that runs the tests and can no longer fail.
 
@@ -534,11 +555,18 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
+        if recipe and ctx.config.is_excluded(path):
+            continue
         if not recipe and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        old_recipe_lines = (
+            {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
+            if recipe
+            else set()
+        )
         for no in sorted(ctx.changes.added_lines[path]):
             if not 1 <= no <= len(lines):
                 continue
@@ -551,8 +579,9 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                     continue
 
                 command = line.strip()
-                if command.startswith("#"):
+                if command.startswith("#") or command in old_recipe_lines:
                     continue
+                command = _strip_recipe_comment(command)
 
                 is_makefile = PurePosixPath(path).name.lower() == "makefile"
                 prefixes = re.match(r"^[@+-]*", command) if is_makefile else re.match(r"^@*", command)

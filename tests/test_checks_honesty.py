@@ -1977,3 +1977,35 @@ def test_wc403_masked_recipe_is_reported(repo, path, command):
 def test_wc403_ordinary_recipe_is_quiet(repo, path, command):
     repo.write({path: f"test:\n\t{command}\n"})
     assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize("path", ["vendor/Makefile", "node_modules/x/Makefile"])
+def test_wc403_excluded_recipe_is_quiet(repo, path):
+    repo.write(
+        {
+            ".wirecheck.toml": 'exclude = ["vendor/*", "node_modules/*"]\n',
+            path: "test:\n\tpytest || true\n",
+            "Makefile": "test:\n\tpytest || true\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert {f.path for f in found} == {"Makefile"}
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        "test:\n\t  pytest || true\n",
+        "other:\n\techo done\n\ntest:\n\tpytest || true\n",
+    ],
+)
+def test_wc403_existing_masked_recipe_is_quiet(repo, new):
+    repo.write({"Makefile": "test:\n\tpytest || true\n\nother:\n\techo done\n"}).commit()
+    repo.write({"Makefile": new})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("path", ["Makefile", "justfile"])
+def test_wc403_recipe_inline_comment_is_quiet(repo, path):
+    repo.write({path: "test:\n\tpytest  # was pytest || true\n"})
+    assert not findings_for(repo.check(), "WC403")
