@@ -754,6 +754,121 @@ def test_wc102_allows_dev_dependency_imported_by_test_code(tmp_path):
     assert not findings_for(repo.check(), "WC102")
 
 
+def test_wc102_allows_dependency_also_in_nested_runtime_requirements(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "requirements/prod.txt": "flask>=3.0\n",
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_pipfile_packages(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "Pipfile": """
+                    [packages]
+                    flask = "*"
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_non_dev_dependency_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                    web = ["flask"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "pyproject",
+    [
+        """
+        [project]
+        name = "app"
+        optional-dependencies = 3
+
+        [dependency-groups]
+        dev = ["pytest"]
+        """,
+        """
+        [project]
+        name = "app"
+
+        [dependency-groups]
+        dev = ["pytest"]
+
+        [tool.poetry]
+        extras = ["a"]
+        """,
+    ],
+)
+def test_wc102_ignores_invalid_optional_dependency_types(tmp_path, pyproject):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": pyproject,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    assert findings_for(repo.check(), "WC102")
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -1318,3 +1433,59 @@ def test_wc102_staged_check_reads_the_staged_requires_python(tmp_path):
     repo.git("add", "-A")
     (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.12"\n')
     assert findings_for(repo.check(staged=True), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_setup_cfg_install_requires(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "setup.cfg": """
+                    [options]
+                    install_requires =
+                        flask>=3.0
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_dynamic_setuptools_dependencies(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dynamic = ["dependencies"]
+
+                    [dependency-groups]
+                    dev = ["flask"]
+
+                    [tool.setuptools.dynamic]
+                    dependencies = {file = ["requirements/base.txt"]}
+                """,
+                "requirements/base.txt": "flask>=3.0\n",
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")

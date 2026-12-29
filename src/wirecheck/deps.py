@@ -633,7 +633,10 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
 _SETUP_PY_KEYS = ("install_requires", "setup_requires", "tests_require", "extras_require")
 
 
-def _setup_py_requirements(text: str) -> list[str]:
+def _setup_py_requirements(
+    text: str,
+    keys: tuple[str, ...] = _SETUP_PY_KEYS,
+) -> list[str]:
     """Requirement strings passed to `setup()`, following names assigned in the same file."""
     try:
         tree = ast.parse(text)
@@ -649,7 +652,7 @@ def _setup_py_requirements(text: str) -> list[str]:
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
             assigned.setdefault(node.target.id, []).append(node.value)
         elif isinstance(node, ast.Call):
-            pending += [k.value for k in node.keywords if k.arg in _SETUP_PY_KEYS]
+            pending += [k.value for k in node.keywords if k.arg in keys]
     found: list[str] = []
     while pending:
         node = pending.pop()
@@ -690,6 +693,127 @@ _NOT_REQUIREMENTS = frozenset(
 )
 
 
+def _runtime_distributions(files: dict[str, str]) -> set[str]:
+    """Collect dependencies declared for runtime use across supported manifests."""
+    names: set[str] = set()
+
+    # Requirements files commonly used for runtime dependencies.
+    runtime_files = {
+        path
+        for path in files
+        if PurePosixPath(path).name in {"requirements.txt", "requirements.in"}
+        or PurePosixPath(path).as_posix() in {"requirements/base.txt", "requirements/prod.txt"}
+    }
+
+    # Runtime dependencies declared through setup.py.
+    if "setup.py" in files:
+        names |= _names_from_requirements(_setup_py_requirements(files["setup.py"], keys=("install_requires",)))
+
+    # Runtime dependencies declared through setup.cfg.
+    if "setup.cfg" in files:
+        with contextlib.suppress(configparser.Error):
+            config = configparser.ConfigParser()
+            config.read_string(files["setup.cfg"])
+
+            if config.has_option("options", "install_requires"):
+                names |= _names_from_requirements(config.get("options", "install_requires").splitlines())
+
+            if config.has_section("options.extras_require"):
+                for _, value in config.items("options.extras_require"):
+                    names |= _names_from_requirements(value.splitlines())
+
+    # Runtime dependencies declared in Pipfile [packages].
+    if "Pipfile" in files:
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            pipfile = tomllib.loads(files["Pipfile"])
+            packages = pipfile.get("packages", {})
+            if isinstance(packages, dict):
+                names |= {normalise(name) for name in packages}
+
+    # Runtime dependencies declared in pyproject.toml.
+    if "pyproject.toml" in files:
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            data = tomllib.loads(files["pyproject.toml"])
+
+            project = data.get("project", {})
+            if isinstance(project, dict):
+                names |= _walk_dep_tables(project.get("dependencies", []))
+
+                optional = project.get("optional-dependencies", {})
+                if isinstance(optional, dict):
+                    for group in optional.values():
+                        names |= _walk_dep_tables(group)
+
+            groups = data.get("dependency-groups", {})
+            if isinstance(groups, dict):
+                # Groups included by dev are also development-only.
+                dev_groups: set[str] = set()
+                pending = ["dev"]
+
+                while pending:
+                    group_name = pending.pop()
+                    if group_name in dev_groups:
+                        continue
+
+                    dev_groups.add(group_name)
+                    group = groups.get(group_name, [])
+
+                    if isinstance(group, list):
+                        for item in group:
+                            if isinstance(item, dict):
+                                included = item.get("include-group")
+                                if isinstance(included, str):
+                                    pending.append(included)
+
+                for group_name in groups:
+                    if group_name not in dev_groups:
+                        names |= _walk_dependency_group(group_name, groups)
+
+            tool = data.get("tool", {})
+            if isinstance(tool, dict):
+                poetry = tool.get("poetry", {})
+                if isinstance(poetry, dict):
+                    dependencies = poetry.get("dependencies", {})
+                    if isinstance(dependencies, dict):
+                        names |= {normalise(name) for name in dependencies}
+
+                    extras = poetry.get("extras", {})
+                    if isinstance(extras, dict):
+                        for group in extras.values():
+                            names |= _walk_dep_tables(group)
+
+                    poetry_groups = poetry.get("group", {})
+                    if isinstance(poetry_groups, dict):
+                        for group_name, group in poetry_groups.items():
+                            if group_name != "dev" and isinstance(group, dict):
+                                dependencies = group.get("dependencies", {})
+                                if isinstance(dependencies, dict):
+                                    names |= {normalise(name) for name in dependencies}
+
+            # Dynamic setuptools dependencies, including referenced files.
+            for path in _setuptools_requirement_files(files["pyproject.toml"]):
+                runtime_files.add(path)
+
+    # Follow -r includes from runtime requirement files.
+    pending = list(runtime_files)
+    visited: set[str] = set()
+
+    while pending:
+        path = pending.pop()
+        if path in visited or path not in files:
+            continue
+        visited.add(path)
+        names |= _names_from_requirements(files[path].splitlines())
+
+        base = PurePosixPath(path).parent
+        for include in _requirement_includes(files[path]):
+            included = PurePosixPath(posixpath.normpath((base / include).as_posix()))
+            if not included.is_absolute() and ".." not in included.parts:
+                pending.append(included.as_posix())
+
+    return names
+
+
 def _requirement_includes_in(files: dict[str, str]) -> set[str]:
     """Paths a manifest in *files* points to with `-r`, whatever their name."""
     reached: set[str] = set()
@@ -714,16 +838,37 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
             data = {}
         dynamic_files.extend(_setuptools_requirement_files(files["pyproject.toml"]))
         project = data.get("project", {})
-        names |= _walk_dep_tables(project.get("dependencies", []))
-        for group in project.get("optional-dependencies", {}).values():
-            names |= _walk_dep_tables(group)
-        for group in data.get("dependency-groups", {}).values():
-            names |= _walk_dep_tables(group)
-        poetry = data.get("tool", {}).get("poetry", {})
-        for key in ("dependencies", "dev-dependencies"):
-            names |= {normalise(k) for k in poetry.get(key, {})}
-        for group in poetry.get("group", {}).values():
-            names |= {normalise(k) for k in group.get("dependencies", {})}
+        if isinstance(project, dict):
+            names |= _walk_dep_tables(project.get("dependencies", []))
+
+            optional_dependencies = project.get("optional-dependencies", {})
+            if isinstance(optional_dependencies, dict):
+                for group in optional_dependencies.values():
+                    names |= _walk_dep_tables(group)
+
+        dependency_groups = data.get("dependency-groups", {})
+        if isinstance(dependency_groups, dict):
+            for group in dependency_groups.values():
+                names |= _walk_dep_tables(group)
+
+        tool = data.get("tool", {})
+        if not isinstance(tool, dict):
+            tool = {}
+
+        poetry = tool.get("poetry", {})
+        if isinstance(poetry, dict):
+            for key in ("dependencies", "dev-dependencies"):
+                dependencies = poetry.get(key, {})
+                if isinstance(dependencies, dict):
+                    names |= {normalise(k) for k in dependencies}
+
+            poetry_groups = poetry.get("group", {})
+            if isinstance(poetry_groups, dict):
+                for group in poetry_groups.values():
+                    if isinstance(group, dict):
+                        dependencies = group.get("dependencies", {})
+                        if isinstance(dependencies, dict):
+                            names |= {normalise(k) for k in dependencies}
         pdm = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
         for group in pdm.values():
             names |= _walk_dep_tables(group)
@@ -910,32 +1055,10 @@ class DependencyOracle:
         non_dev_names: set[str] = set()
 
         for files in self._manifests:
-            for path, content in files.items():
-                if PurePosixPath(path).name == "requirements.txt":
-                    non_dev_names |= _names_from_requirements(content.splitlines())
-
             with contextlib.suppress(ValueError):
                 dev_names |= _pyproject_dev_distributions(files)
 
-            if "pyproject.toml" not in files:
-                continue
-
-            try:
-                data = tomllib.loads(files["pyproject.toml"])
-            except (tomllib.TOMLDecodeError, OSError):
-                continue
-
-            project = data.get("project", {})
-            if isinstance(project, dict):
-                non_dev_names |= _walk_dep_tables(project.get("dependencies", []))
-                for group in project.get("optional-dependencies", {}).values():
-                    non_dev_names |= _walk_dep_tables(group)
-
-            poetry = data.get("tool", {}).get("poetry", {})
-            if isinstance(poetry, dict):
-                non_dev_names |= {normalise(name) for name in poetry.get("dependencies", {})}
-                for group in poetry.get("extras", {}).values():
-                    non_dev_names |= _walk_dep_tables(group)
+            non_dev_names |= _runtime_distributions(files)
 
         return dev_names - non_dev_names
 
