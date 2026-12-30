@@ -103,6 +103,7 @@ class Symbol:
     is_generator: bool = False  # the body yields and the name is not assigned again
     parameter_lines: dict[str, int] = field(default_factory=dict)
     unread_parameters: list[str] = field(default_factory=list)
+    type_checking: bool = False  # inside `if TYPE_CHECKING:`
 
     @property
     def is_dunder(self) -> bool:

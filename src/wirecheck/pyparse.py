@@ -519,6 +519,7 @@ class _Collector(ast.NodeVisitor):
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
                 stub=pyfacts.stub_kind(node),
+                type_checking=self.type_checking_depth > 0,
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=pyfacts.call_result(node),

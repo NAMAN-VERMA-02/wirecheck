@@ -68,6 +68,50 @@ def test_wc401_placeholder_bodies(repo, body, severity):
         assert "`raise NotImplementedError`" in f.message
 
 
+@pytest.mark.parametrize(
+    "import_line, guard",
+    [
+        ("from typing import TYPE_CHECKING", "TYPE_CHECKING"),
+        ("import typing", "typing.TYPE_CHECKING"),
+    ],
+)
+def test_wc401_silent_for_type_checking_stub(repo, import_line, guard):
+    repo.write(
+        _pay(
+            f"""
+            {import_line}
+
+            def make_helper():
+                return charge
+
+            if {guard}:
+                def helper(a: int) -> int: ...
+            else:
+                helper = make_helper()
+            """
+        )
+    )
+    for _ in range(2):  # the second run reads the cache
+        assert not findings_for(repo.check(use_cache=True), "WC401")
+
+
+def test_wc401_reports_pass_in_type_checking_else(repo):
+    repo.write(
+        _pay(
+            """
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                def helper(a: int) -> int: ...
+            else:
+                def helper(a: int) -> int: pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "helper" in f.message and "`pass`" in f.message
+
+
 def test_wc401_silent_for_normal_messages_and_http_501(repo):
     repo.write(
         _pay(

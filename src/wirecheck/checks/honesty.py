@@ -101,6 +101,8 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
     if sym.kind not in ("function", "method") or sym.is_dunder:
         return True
+    if sym.type_checking and sym.stub == "ellipsis":
+        return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
     # e.g. a hook specification whose body is meant to be empty
