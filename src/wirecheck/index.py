@@ -1020,6 +1020,7 @@ def _member_access(row: list) -> MemberAccess:
 
 def _module_from_dict(d: dict) -> Module:
     d = dict(d)
+    d.setdefault("top_bound_lines", {})
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))

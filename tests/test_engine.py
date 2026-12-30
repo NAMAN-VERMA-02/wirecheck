@@ -232,3 +232,22 @@ def test_no_home_folder_means_no_cache(repo, monkeypatch, value):
     repo.write({"app/api.py": "from app.core import fake\n"})
     assert findings_for(run_check(repo.root, use_cache=True), "WC101")
     assert not (repo.root / "somewhere").exists() and not (repo.root / "~").exists()
+
+
+def test_wc101_cached_and_uncached_results_match(repo):
+    repo.write(
+        {
+            "app/core.py": "from app.api import go\n",
+        }
+    )
+
+    cached = run_check(repo.root, use_cache=True)
+    warm_cached = run_check(repo.root, use_cache=True)
+    uncached = run_check(repo.root, use_cache=False)
+
+    def wc101(result):
+        return [finding.to_dict() for finding in result.findings if finding.rule == "WC101"]
+
+    assert wc101(cached)
+    assert wc101(cached) == wc101(warm_cached)
+    assert wc101(cached) == wc101(uncached)

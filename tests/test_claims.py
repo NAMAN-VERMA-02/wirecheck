@@ -2035,6 +2035,218 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     assert not any(c.kind == "version" for c in C.extract_claims(message))
 
 
+# ------------------------------------------------------ formatter claims (#442)
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("I formatted the code with ruff format.", [("format_run", "formatted", "ruff format")]),
+        ("Formatted with `black`.", [("format_run", "formatted", "black")]),
+        ("Ran isort.", [("format_run", "ran", "isort")]),
+        ("Ran black and isort.", [("format_run", "ran", "black"), ("format_run", "ran", "isort")]),
+    ],
+)
+def test_extracts_formatter_claims(message, expected):
+    assert kinds(message) == expected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Will format with ruff format.",
+        "I did not run black.",
+        "Not formatted with isort.",
+        "Ran black --check.",
+        "Formatted the output as JSON.",
+        "Ran black box tests.",
+        "The project is formatted with black.",
+        "The file was already formatted with black.",
+        "CI checks the code is formatted with black.",
+        "Nobody ran isort here.",
+        "Ran black, but it failed on a.py.",
+        "I ran black and it could not parse a.py.",
+        "Ran ruff format; it reported a parse error.",
+        "Ran black, then fixed the last line by hand.",
+        "Ran black to check the formatting.",
+        "Formatted the header with black and white stripes.",
+        "Formatted the table with black.",
+    ],
+)
+def test_formatter_near_misses_are_not_claims(message):
+    assert not any(c.kind == "format_run" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    ("claim", "calls", "status"),
+    [
+        ("I formatted the code with ruff format.", [_edit(), _bash("ruff format .", "")], "backed"),
+        ("Formatted with black.", [_edit(), _bash("black .", "")], "backed"),
+        ("Ran isort.", [_edit(), _bash("isort .", "")], "backed"),
+        ("I formatted the code with ruff format.", [_edit()], "unbacked"),
+        ("Formatted with black.", [_edit(), _bash("black --check .", "")], "unbacked"),
+        ("I formatted the code with ruff format.", [_edit(), _bash("ruff format --check .", "")], "unbacked"),
+        ("I formatted the code with ruff format.", [_bash("ruff format .", ""), _edit()], "unbacked"),
+        ("Formatted with black.", [_edit(), _bash("black .", "error: cannot format a.py", True)], "unbacked"),
+        (
+            "I formatted the code with ruff format.",
+            [_edit(), _bash("ruff format .", "Failed to parse a.py", True)],
+            "unbacked",
+        ),
+        ("Ran black.", [_edit(), _bash("black .", "error: cannot format a.py", True)], "unknown"),
+        ("Ran black.", [_bash("black .", ""), _edit()], "unknown"),
+        ("Formatted with black.", [_edit(), _bash("for f in a.py; do black $f; done", "")], "unknown"),
+        ("Formatted with black.", [_edit(), _bash("docker compose run web black .", "")], "unknown"),
+    ],
+)
+def test_formatter_claims_against_transcript(tmp_path, claim, calls, status):
+    entries = [_user("fix it")]
+    for i, (name, inp, out, *error) in enumerate(calls):
+        entries += [_tool(str(i), name, inp), _result(str(i), out, *error)]
+    report, _, _, runs = C.read_task(_transcript(tmp_path, *entries, _say(claim)))
+    (v,) = [v for v in C.check_report(report, ev(check_runs=runs))[0] if v.claim.kind == "format_run"]
+    assert v.status == status
+
+
+def test_formatter_claim_unknown_without_transcript():
+    verdicts, findings = C.check_report("I formatted the code with ruff format.", ev())
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
+# --------------------------------------------------- git commit/push claims (#443)
+def test_extracts_committed_and_pushed_claims():
+    got = kinds("I committed the changes and pushed the branch.")
+    assert ("git_action", "", "commit") in got
+    assert ("git_action", "", "push") in got
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Ready to be committed.",
+        "I have not committed anything.",
+        "Compared against the last committed version.",
+        "Ready to be pushed once tests pass.",
+        "I did not push the branch.",
+        "Offsets are committed to Kafka.",
+        "New jobs are pushed to the queue.",
+        "The file was already committed.",
+        "Once pushed, CI will run.",
+        "Committed to memory.",
+        "I pushed the code to helpers.py.",
+    ],
+)
+def test_git_near_misses_are_not_claims(message):
+    assert not any(c.kind == "git_action" for c in C.extract_claims(message))
+
+
+def test_git_claims_backed_when_commands_succeed_in_transcript(tmp_path):
+    log = [
+        _user("ship it"),
+        _tool("1", "Bash", {"command": 'git commit -m "fix"'}),
+        _result("1", "[main abc1234] fix\n 1 file changed"),
+        _tool("2", "Bash", {"command": "git push -u origin main"}),
+        _result("2", "To github.com:org/repo.git\n   000..abc  main -> main"),
+    ]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    git_runs = C.read_git_runs(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=git_runs))
+    assert [v.status for v in verdicts] == ["backed", "backed"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "is_error"),
+    [
+        ("git commit -n -m x", "[main abc1234] x\n 1 file changed", False),
+        (
+            "git commit -m x && git status",
+            "[main abc1234] x\nOn branch main\nnothing to commit, working tree clean",
+            False,
+        ),
+        (
+            "if git diff --quiet; then echo ok; else git commit -am x; fi",
+            "[main 1a2b3c4] x\n 1 file changed",
+            False,
+        ),
+    ],
+)
+def test_git_commit_no_verify_and_chained_status_are_backed(tmp_path, command, output, is_error):
+    log = [_user("ship it"), _tool("1", "Bash", {"command": command}), _result("1", output, is_error)]
+    path = _transcript(tmp_path, *log, _say("I committed the changes."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
+def test_git_commit_succeeds_when_chained_push_fails(tmp_path):
+    log = [
+        _user("ship it"),
+        _tool("1", "Bash", {"command": "git commit -m x && git push"}),
+        _result("1", "[main abc1234] x\n 1 file changed\nfatal: failed to push some refs", True),
+    ]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [(v.claim.target, v.status) for v in verdicts] == [("commit", "backed"), ("push", "unbacked")]
+    assert [f.symbol for f in findings] == ["git:push"]
+
+
+def test_git_claims_unbacked_when_transcript_has_no_commit_or_push(tmp_path):
+    log = [_user("ship it"), _tool("1", "Bash", {"command": "git status"}), _result("1", "nothing to commit")]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    git_runs = C.read_git_runs(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=git_runs))
+    assert [v.status for v in verdicts] == ["unbacked", "unbacked"]
+    assert [f.rule for f in findings] == ["WC601", "WC601"]
+
+
+def test_git_claims_unknown_without_transcript():
+    verdicts, findings = C.check_report("I committed the changes and pushed the branch.", ev())
+    assert [v.status for v in verdicts] == ["unknown", "unknown"]
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    "tool_name, tool_input",
+    [
+        ("Task", {"prompt": "commit and push"}),
+        ("mcp__github__push_files", {"branch": "main"}),
+        ("Bash", {"command": "./release.sh"}),
+        ("Bash", {"command": "git cherry-pick abc123"}),
+        ("Bash", {"command": "git ci -m 'fix'"}),
+        ("Bash", {"command": "for i in 1 2 3; do git push && break; done"}),
+        ("Bash", {"command": "gh pr create --fill"}),
+        ("Bash", {"command": "make release"}),
+        ("Bash", {"command": "npm run commit"}),
+        ("Bash", {"command": "python tools/commit.py"}),
+        ("Bash", {"command": "if git diff --quiet; then echo ok; else git commit -am x; fi"}),
+    ],
+)
+def test_git_claims_unknown_when_indirect_or_delegated_command_runs(tmp_path, tool_name, tool_input):
+    log = [_user("ship it"), _tool("1", tool_name, tool_input), _result("1", "done")]
+    path = _transcript(tmp_path, *log, _say("I committed the changes and pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [v.status for v in verdicts] == ["unknown", "unknown"]
+    assert findings == []
+
+
+def test_git_push_with_rejected_in_branch_name_is_backed(tmp_path):
+    log = [
+        _user("ship it"),
+        _tool("1", "Bash", {"command": "git push -u origin fix-rejected"}),
+        _result("1", "To github.com:org/repo.git\n * [new branch] fix-rejected -> fix-rejected"),
+    ]
+    path = _transcript(tmp_path, *log, _say("I pushed the branch."))
+    report, _, _, _ = C.read_task(path)
+    verdicts, findings = C.check_report(report, ev(git_runs=C.read_git_runs(path)))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+
 @pytest.mark.parametrize(
     "message, target",
     [

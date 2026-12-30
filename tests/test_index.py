@@ -349,3 +349,29 @@ def test_path_refs_cache_parity_and_schema_invalidation(tmp_path):
     third = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
     assert third.stats["parsed"] == 1
     assert third.modules["a"].path_refs == first.modules["a"].path_refs
+
+
+def test_old_cache_schema_is_ignored(tmp_path):
+    (tmp_path / "a.py").write_text("VALUE = 42\n")
+
+    cache = index_mod._cache_path(tmp_path)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps(
+            {
+                "schema": 55,
+                "version": __version__,
+                "files": {},
+            }
+        )
+    )
+
+    result = build_index(
+        tmp_path,
+        Config(root=tmp_path),
+        use_cache=True,
+    )
+
+    assert result.stats["parsed"] == 1
+    assert result.stats["cache_hits"] == 0
+    assert result.modules["a"].symbols["VALUE"]
