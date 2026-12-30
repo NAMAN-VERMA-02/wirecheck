@@ -1543,3 +1543,59 @@ def test_wc201_silent_when_a_grandparent_has_a_metaclass(repo):
 def test_wc201_silent_when_the_method_may_be_fine(repo, source):
     repo.write({"app/cart.py": source})
     assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("option", "param", "passed"),
+    [
+        ('"--user-name"', "username", "user_name"),
+        ('"-u", "--user-name"', "u", "user_name"),
+        ('"--from", "--since"', "since", "from"),
+        ('"--shout/--no-shout"', "no_shout", "shout"),
+        ('"--name", "who"', "name", "who"),
+        ('"-v"', "verbose", "v"),
+    ],
+)
+def test_wc201_click_option_that_does_not_fit_the_function(repo, option, param, passed):
+    code = f"import click\n\n\n@click.command()\n@click.option({option})\ndef go({param}):\n    return {param}\n"
+    repo.write({"app/cli.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f"click passes `{passed}`" in f.message, f
+
+
+def test_wc201_click_group_command_and_imported_names(repo):
+    code = """
+        from click import group, option
+
+
+        @group()
+        def cli():
+            pass
+
+
+        @cli.command()
+        @option("--user-name")
+        def go(username):
+            return username
+    """
+    repo.write({"app/cli.py": dedent(code)})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`user_name`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorated",
+    [
+        '@click.command()\n@click.option("--user-name")\ndef go(user_name):\n',
+        '@click.command()\n@click.option("--user-name")\ndef go(**kwargs):\n',
+        '@click.command()\n@click.option("--yes", expose_value=False)\ndef go():\n',
+        '@click.command()\n@click.option("--user-name", cls=Custom)\ndef go(username):\n',
+        '@click.command()\n@inject\n@click.option("--user-name")\ndef go(username):\n',
+        '@click.command(cls=Custom)\n@click.option("--user-name")\ndef go(username):\n',
+        '@click.option("--user-name")\ndef go(username):\n',
+        '@other.command()\n@click.option("--user-name")\ndef go(username):\n',
+    ],
+)
+def test_wc201_click_near_misses_stay_silent(repo, decorated):
+    repo.write({"app/cli.py": f"import click\n\n\n{decorated}    return 1\n"})
+    assert not findings_for(repo.check(), "WC201")
