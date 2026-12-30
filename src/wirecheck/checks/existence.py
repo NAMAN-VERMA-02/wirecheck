@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import os
 import re
 import sys
+import tomllib
 from collections.abc import Iterator
 from functools import cache
 from pathlib import PurePosixPath
@@ -13,6 +15,7 @@ from pathlib import PurePosixPath
 from ..deps import _NEWER_STDLIB
 from ..gitdiff import ChangeSet, decode_source, decode_text
 from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -387,6 +390,106 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
 
 
+def _script_entries(text: str) -> dict[tuple[str, str], str]:
+    """Read only the three supported script tables, including their dotted-key forms."""
+    data = tomllib.loads(text)
+    entries = {}
+    for table in ("project.scripts", "project.gui-scripts", "tool.poetry.scripts"):
+        values = data
+        for part in table.split("."):
+            values = values.get(part) if isinstance(values, dict) else None
+        if isinstance(values, dict):
+            entries.update({(table, key): value for key, value in values.items() if isinstance(value, str)})
+    return entries
+
+
+def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> int:
+    """Locate a simple entry in its table, not another entry with the same value."""
+    header = ""
+    for number, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if stripped.startswith("["):
+            header = raw
+        if "=" not in raw or stripped.startswith("#") or (value not in raw and "\\" not in raw):
+            continue
+        try:
+            if _script_entries(f"{header}\n{raw}").get(entry) == value:
+                return number
+        except tomllib.TOMLDecodeError:
+            continue
+    return next((n for n, raw in enumerate(lines, 1) if value in raw and not raw.lstrip().startswith("#")), 1)
+
+
+def unresolved_script_entries(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: newly declared simple script entry points must resolve in this project."""
+    idx = ctx.index
+    for path in ctx.changes.changed_files:
+        if PurePosixPath(path).name != "pyproject.toml" or ctx.config.is_excluded(path) or ctx.is_test_data(path):
+            continue
+        if ctx.changes.staged:
+            text = ctx.changes.current_sources.get(path, "")
+        else:
+            try:
+                file = idx.root / path
+                if file.stat().st_size > ctx.config.max_file_bytes:
+                    continue
+                text = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+        try:
+            old = _script_entries(ctx.changes.base_sources.get(path) or "")
+            new = _script_entries(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        lines = text.splitlines()
+        for entry, value in new.items():
+            if old.get(entry) == value:
+                continue
+            module, _, name = (part.strip() for part in value.partition(":"))
+            if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+                continue  # extras, dotted attributes and non-object script entries
+            if not idx.is_project_module(module):
+                continue
+            line = _script_entry_line(lines, entry, value)
+            ignore = _SUPPRESS_RE.search(lines[line - 1]) if lines else None
+            if ignore and _ignored_rules(ignore[1]) & {"*", "WC101"}:
+                continue
+            target = idx.resolve(module)
+            if target is None:
+                parent_name, _, last = module.rpartition(".")
+                parent = idx.resolve(parent_name) if parent_name else None
+                if parent is not None and idx.module_defines(parent, last) is not False:
+                    continue
+                if any(n.startswith(module + ".") for n in idx.modules) or unknowable_module(ctx, module):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line,
+                    f"`{module}` is not a module in this project (script entry point `{entry[1]}`)",
+                    _missing_module_hint(ctx, module, name),
+                    module,
+                )
+            elif idx.module_defines(target, name) is False:
+                if (
+                    defined_in_any_copy(ctx, module, name)
+                    or name in idx.foreign_attr_stores
+                    or (target.is_package and ctx.deps.is_external(module.split(".")[0]))
+                    or module in ctx.deps.maturin_modules
+                ):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line,
+                    f"`{name}` is not defined in `{module}` ({target.path})",
+                    did_you_mean(name, _public_names(target)) or f"Check `{target.path}` for the real name.",
+                    f"{module}.{name}",
+                )
+
+
 def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: a new source-root module must not shadow a standard-library module."""
     for m in ctx.changed_modules(importable_only=True):
@@ -420,10 +523,154 @@ def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+_FLASK_ROUTE_ATTRS = frozenset({"route", "get", "post", "put", "delete", "patch"})
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _flask_url_for_names(tree: ast.AST) -> set[str]:
+    """Return local names bound to `flask.url_for` in a module AST."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "flask":
+            for alias in node.names:
+                if alias.name == "url_for":
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _has_dynamic_flask_routing(tree: ast.AST) -> bool:
+    """Return True if the module uses Flask routing patterns we cannot statically enumerate."""
+    on_functions = {
+        id(dec)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for dec in node.decorator_list
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "view_functions":
+            return True
+        if isinstance(node, ast.Call):
+            # `app.route(p)(view)`, a helper around it, or a class as in Flask-RESTX
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "route" and id(node) not in on_functions:
+                return True
+            if (
+                isinstance(node.func, ast.Call)
+                and isinstance(node.func.func, ast.Attribute)
+                and node.func.func.attr in _FLASK_ROUTE_ATTRS
+            ):
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"add_resource", "endpoint"}:
+                return True
+            if isinstance(node.func, ast.Name) and node.func.id == "Rule":
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "Rule":
+                return True
+    return False
+
+
+def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
+    """Return known Flask endpoint names, or None if unreadable routing is present."""
+    views: set[str] = {"static"}
+    for mod in ctx.index.modules.values():
+        if mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            return None
+        if _has_dynamic_flask_routing(tree):
+            return None
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    if (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and dec.func.attr in _FLASK_ROUTE_ATTRS
+                    ):
+                        ep = next((kw.value for kw in dec.keywords if kw.arg == "endpoint"), None)
+                        ep_name = _const_str(ep) if ep is not None else node.name
+                        if ep_name is None:
+                            return None
+                        views.add(ep_name)
+            elif (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_url_rule"
+            ):
+                ep = next((kw.value for kw in node.keywords if kw.arg == "endpoint"), None)
+                if ep is not None:
+                    ep_name = _const_str(ep)
+                    if ep_name is None:
+                        return None
+                    views.add(ep_name)
+                elif len(node.args) >= 2:
+                    ep_name = _const_str(node.args[1])
+                    if ep_name is None:
+                        return None
+                    views.add(ep_name)
+                else:
+                    return None
+    # Without a single view the app lives somewhere else, e.g. in an installed package.
+    return views if len(views) > 1 else None
+
+
+def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: `flask.url_for("name")` referencing a Flask view that does not exist."""
+    calls: list[tuple[Module, int, str]] = []
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        url_for_names = _flask_url_for_names(tree)
+        if not url_for_names:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not (isinstance(node.func, ast.Name) and node.func.id in url_for_names):
+                continue
+            if not node.args or not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, node.lineno)):
+                continue
+            target = _const_str(node.args[0])
+            if target is not None and "." not in target:
+                calls.append((mod, node.lineno, target))
+    # Reading every module is slow, so only when there is a new call to look up.
+    views = _collect_flask_views(ctx) if calls else None
+    if views is None:
+        return
+    for mod, line, target in calls:
+        if target in views:
+            continue
+        best = close_matches(target, sorted(views))
+        hint = "Did you mean " + ", ".join(f"`{b}`" for b in best) + "?" if best else ""
+        yield finding(
+            "WC101",
+            Severity.ERROR,
+            mod,
+            line,
+            f"`url_for({target!r})` references view `{target}`, which does not exist",
+            hint,
+            target,
+        )
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
+    yield from missing_url_for_views(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:

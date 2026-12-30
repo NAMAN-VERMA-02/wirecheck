@@ -52,6 +52,91 @@ def repo(tmp_path):
 
 
 # WC101 ------------------------------------------------------------------------------
+@pytest.mark.parametrize("table", ["project.scripts", "project.gui-scripts", "tool.poetry.scripts"])
+@pytest.mark.parametrize("target, missing", [("app.user:get_user", "app.user"), ("app.users:get_uesr", "get_uesr")])
+def test_wc101_new_script_entry_point(repo, table, target, missing):
+    manifest = dedent(BASE["pyproject.toml"]).lstrip() + f'\n[{table}]\nshop = "{target}"\n'
+    repo.write({"pyproject.toml": manifest})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "pyproject.toml"
+    assert f.line == len(manifest.splitlines())
+    assert missing in f.message
+    assert "Did you mean" in f.hint
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "app.users:get_user",
+        "requests:unknown",
+        "app.dynamic:unknown",
+        "app.star:unknown",
+        "app.users:UserRepository.unknown",
+        "app.users:get_uesr [extra]",
+    ],
+)
+def test_wc101_script_entry_point_near_miss(repo, target):
+    repo.write(
+        {
+            "app/dynamic.py": "def __getattr__(name): return None\n",
+            "app/star.py": "from requests import *\n",
+        }
+    ).commit()
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + f'\n[project.scripts]\nshop = "{target}"\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_unchanged(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nshop = "app.users:get_uesr"\n'
+    repo.write({"pyproject.toml": manifest}).commit()
+    repo.write({"pyproject.toml": manifest + "# unrelated edit\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_change_with_duplicate_target(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nold = "app.users:get_uesr"\n'
+    repo.write({"pyproject.toml": manifest}).commit()
+    repo.write({"pyproject.toml": manifest + 'new = "app.users:get_uesr"\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.line == len((manifest + 'new = "app.users:get_uesr"\n').lstrip().splitlines())
+
+
+def test_wc101_script_entry_point_ignores_other_tables(repo):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + '\n[tool.other]\nshop = "app.users:get_uesr"\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_invalid_manifest(repo):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + "\n[project.scripts]\nshop = \n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_changed_target(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nshop = "app.users:get_user"\n'
+    repo.write({"pyproject.toml": manifest}).commit()
+    repo.write({"pyproject.toml": manifest.replace("get_user", "get_uesr")})
+    assert findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_suppressed(repo):
+    repo.write(
+        {
+            "pyproject.toml": dedent(BASE["pyproject.toml"])
+            + '\n[project.scripts]\nshop = "app.users:get_uesr" # wirecheck: ignore[WC101]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_script_entry_point_staged(repo):
+    manifest = dedent(BASE["pyproject.toml"]) + '\n[project.scripts]\nshop = "app.users:get_uesr"\n'
+    repo.write({"pyproject.toml": manifest})
+    repo.git("add", "pyproject.toml")
+    repo.write({"pyproject.toml": BASE["pyproject.toml"]})
+    assert findings_for(repo.check(staged=True), "WC101")
+    assert not findings_for(repo.check(), "WC101")
+
+
 @pytest.mark.parametrize("name", ["json", "logging", "random"])
 def test_wc101_new_stdlib_module_at_repository_root(repo, name):
     repo.write({f"{name}.py": "VALUE = 1\n"})
@@ -97,6 +182,103 @@ def test_wc101_silent_for_intentionally_harmless_stdlib_names(repo, name):
 def test_wc101_silent_when_stdlib_named_module_is_only_modified(repo):
     repo.write({"json.py": "VALUE = 1\n"}).commit("existing module")
     repo.write({"json.py": "VALUE = 2\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_url_for_unknown_flask_view(repo):
+    repo.write(
+        {
+            "app/routes.py": """
+                from flask import url_for
+
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                def link():
+                    return url_for("crat")
+            """
+        }
+    )
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/routes.py"
+    assert "crat" in f.message
+
+
+def test_wc101_url_for_silent_for_valid_views_static_blueprints_and_dynamic_add_url_rule(repo):
+    repo.write(
+        {
+            "app/routes.py": """
+                from flask import url_for
+
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                @app.route("/checkout", endpoint="custom_ep")
+                def checkout():
+                    return "checkout"
+
+                def links():
+                    return (
+                        url_for("cart"),
+                        url_for("custom_ep"),
+                        url_for("static"),
+                        url_for("auth.login"),
+                    )
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+    repo.write(
+        {
+            "app/dynamic.py": """
+                from flask import url_for
+
+                app.add_url_rule("/dyn", endpoint=dynamic_name)
+
+                def broken():
+                    return url_for("missing")
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_url_for_silent_for_non_flask_and_dynamic_patterns_and_old_lines(repo):
+    # Starlette/FastAPI request.url_for and local def url_for must stay silent
+    repo.write(
+        {
+            "app/starlette_app.py": """
+                def url_for(name):
+                    return name
+
+                def home(request):
+                    return request.url_for("home"), url_for("missing")
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+    # Flask-RESTful add_resource / Rule + @app.endpoint / helper returning app.route stay silent
+    for idx, snippet in enumerate(
+        [
+            "api.add_resource(Item, '/i')\n",
+            "Rule('/i', endpoint='index')\n@app.endpoint('index')\ndef idx(): ...\n",
+            "def route_helper(p):\n    return app.route(p)\n",
+        ]
+    ):
+        repo.write(
+            {f"app/ext_{idx}.py": f"from flask import url_for\n{snippet}def f():\n    return url_for('missing')\n"}
+        )
+        assert not findings_for(repo.check(), "WC101")
+
+    # Old wrong url_for on an unchanged line stays silent when another line changes
+    base = 'from flask import url_for\n\ndef old():\n    return url_for("crat")\n'
+    repo.write({"app/legacy.py": base}).commit("legacy")
+    repo.write({"app/legacy.py": base + "\ndef ok():\n    return 1\n"})
     assert not findings_for(repo.check(), "WC101")
 
 
@@ -1677,3 +1859,26 @@ def test_wc102_reports_near_miss_for_host_supplied_module(repo):
     repo.write({"app/api.py": "import bpy_helper\n"})
     (f,) = findings_for(repo.check(), "WC102")
     assert "bpy_helper" in f.message
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "def page():\n    return 1\n\n\napp.route('/z')(page)\n",
+        "def on(path):\n    made = app.route(path)\n    return made\n",
+        "@api.route('/i')\nclass Item(Resource): ...\n",
+        "@app.route('/q', endpoint=NAME)\ndef q(): ...\n",
+        "app.view_functions['z'] = print\n",
+    ],
+)
+def test_wc101_url_for_silent_when_an_endpoint_cannot_be_read(repo, extra):
+    view = "from flask import url_for\n\n\n@app.get('/cart')\ndef cart():\n    return url_for('missing')\n\n\n"
+    repo.write({"app/web.py": view})
+    assert findings_for(repo.check(), "WC101")
+    repo.write({"app/web.py": view + extra})
+    assert not [f for f in findings_for(repo.check(), "WC101") if "url_for" in f.message]
+
+
+def test_wc101_url_for_silent_when_the_project_has_no_view(repo):
+    repo.write({"app/links.py": "from flask import url_for\n\n\ndef home():\n    return url_for('index')\n"})
+    assert not findings_for(repo.check(), "WC101")
