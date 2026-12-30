@@ -283,13 +283,123 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
+def _top_level_import_graph(
+    ctx: CheckContext,
+) -> dict[str, list[tuple[str, str | None, int]]]:
+    """Build unconditional top-level from-import dependencies."""
+    graph: dict[str, list[tuple[str, str | None, int]]] = {}
+
+    for module in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
+        for imp in module.imports:
+            if (
+                imp.in_function
+                or imp.in_main
+                or imp.type_checking
+                or imp.in_try
+                or imp.is_star
+                or imp.name is None
+                or not imp.module
+            ):
+                continue
+
+            submodule = ctx.index.resolve(f"{imp.module}.{imp.name}")
+            target = submodule or ctx.index.resolve(imp.module)
+            if target is not None:
+                # A submodule import is not a binding request from its parent.
+                imported_name = None if submodule is not None else imp.name
+                graph.setdefault(module.name, []).append((target.name, imported_name, imp.line))
+
+    return graph
+
+
+def _top_level_import_path(
+    graph: dict[str, list[tuple[str, str | None, int]]],
+    start: str,
+    goal: str,
+) -> tuple[list[str], list[tuple[str, str | None, int]]] | None:
+    """Find a dependency path and retain each edge's imported name and line."""
+    from collections import deque
+
+    if start == goal:
+        return [start], []
+
+    queue = deque([start])
+    visited = {start}
+    parent: dict[str, tuple[str, str | None, int]] = {}
+
+    while queue:
+        current = queue.popleft()
+        for dependency, imported_name, line in graph.get(current, []):
+            if dependency in visited:
+                continue
+
+            visited.add(dependency)
+            parent[dependency] = (current, imported_name, line)
+
+            if dependency == goal:
+                path = [goal]
+                edges = []
+                node = goal
+                while node != start:
+                    previous, name, edge_line = parent[node]
+                    edges.append((node, name, edge_line))
+                    path.append(previous)
+                    node = previous
+                path.reverse()
+                edges.reverse()
+                return path, edges
+
+            queue.append(dependency)
+
+    return None
+
+
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
+    import_graph = _top_level_import_graph(ctx)
     for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         for imp in m.imports:
-            if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
+            if imp.in_try or imp.in_main or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue
+
+            if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
+                # Importing a project submodule through its package is not
+                # a dependency on the package itself.
+                submodule = idx.resolve(f"{imp.module}.{imp.name}")
+                target = idx.resolve(imp.module)
+
+                if submodule is None and target is not None:
+                    cycle = _top_level_import_path(import_graph, target.name, m.name)
+                    if cycle is not None:
+                        path, edges = cycle
+
+                        # The circle loads when it can start at some module that has bound the
+                        # requested name before its own import in the circle. Which module comes
+                        # first is not known, so report only when no start works.
+                        ring = [(target.name, imp.name, imp.line), *edges]
+                        safe = False
+                        for i, (destination, imported_name, _line) in enumerate(ring):
+                            loaded = idx.resolve(destination)
+                            bound_line = loaded.top_bound_lines.get(imported_name, 0) if loaded else 0
+                            if imported_name is None or 0 < bound_line < ring[(i + 1) % len(ring)][2]:
+                                safe = True
+                                break
+
+                        if safe:
+                            continue
+
+                        route = " -> ".join(path)
+                        yield finding(
+                            "WC101",
+                            Severity.WARNING,
+                            m,
+                            imp.line,
+                            f"This `from` import may create a circular import: `{m.name}` -> {route}",
+                            "The dependency cycle is statically visible, but whether it causes an ImportError depends on import order and whether the requested names are bound before the cycle returns.",
+                            f"{m.name}->{route}",
+                        )
+
             target = idx.resolve(imp.module)
             if imp.name is None or imp.is_star:
                 if target is not None:
@@ -1142,6 +1252,67 @@ def _builtin_attrs(type_name: str) -> frozenset[str]:
     return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
 
 
+def _missing_context_methods(ctx: CheckContext, cls: str, statement: str) -> list[str]:
+    """The methods `statement` needs that a `cls` instance certainly does not have."""
+    idx = ctx.index
+    # `class_has_member` answers True for every dunder. "" is nobody's member, so it answers
+    # False only when the class and its whole ancestry are known.
+    if idx.class_has_member(cls, "") is not False:
+        return []
+    prefix = "a" if statement == "async with" else ""
+    return [
+        name
+        for name in (f"__{prefix}enter__", f"__{prefix}exit__")
+        if name not in idx.foreign_attr_stores and not _defines_dunder(ctx, cls, name)
+    ]
+
+
+def _defines_dunder(ctx: CheckContext, cls: str, name: str) -> bool:
+    idx = ctx.index
+    if idx.lookup_member_owner(cls, name):
+        return True
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is None:
+                return True  # unknown base: assume it has the method
+            if base.kind != "builtin":
+                todo.append(base.fq)
+            elif idx._builtin_has(base.fq, name):
+                return True
+    return False
+
+
+def _not_context_managers(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    """WC105: `with Cart():` where `Cart` is a project class without the context manager methods."""
+    idx = ctx.index
+    for nc in m.name_calls:
+        statement = nc.call.with_statement
+        if not statement or nc.call.expects_error or not ctx.is_new_line(m, nc.call.line):
+            continue
+        ref = idx.resolve_dotted(m, nc.callee)
+        if ref is None or ref.kind != "class":
+            continue
+        missing = _missing_context_methods(ctx, ref.fq, statement)
+        if not missing:
+            continue
+        o_mod, info = idx.class_info(ref.fq)  # type: ignore[misc]
+        names = " and ".join(f"`{name}`" for name in missing)
+        yield finding(
+            "WC105",
+            Severity.ERROR,
+            m,
+            nc.call.line,
+            f"`{statement} {nc.callee}(...)` raises TypeError: `{info.name}` ({o_mod.path}:{info.line}) has no {names}",
+            f"Add {names} to `{info.name}`, or do not use it in `{statement}`.",
+            f"{ref.fq}.{missing[0]}",
+        )
+
+
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
@@ -1170,6 +1341,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if problem is not None:
                 message, hint, missing = problem
                 yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
+
+        yield from _not_context_managers(ctx, m)
 
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:

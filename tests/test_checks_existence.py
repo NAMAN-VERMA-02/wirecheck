@@ -1861,6 +1861,61 @@ def test_wc102_reports_near_miss_for_host_supplied_module(repo):
     assert "bpy_helper" in f.message
 
 
+_CARTS = """
+    class Cart:
+        def add(self, item):
+            return item
+
+
+    class HalfCart:
+        def __enter__(self):
+            return self
+
+
+    class Base:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+
+    class GoodCart(Base):
+        pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        ("def use():\n    with Cart() as cart:\n        return cart\n", "`__enter__` and `__exit__`"),
+        ("def use():\n    with HalfCart():\n        pass\n", "no `__exit__`"),
+        ("async def use():\n    async with GoodCart():\n        pass\n", "`__aenter__` and `__aexit__`"),
+    ],
+)
+def test_wc105_with_on_a_class_that_is_not_a_context_manager(repo, body, missing):
+    repo.write({"app/carts.py": dedent(_CARTS) + "\n\n" + body})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "raises TypeError" in f.message and missing in f.message, f
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def use():\n    with GoodCart():\n        pass\n",
+        "def use():\n    with Cart().add(1):\n        pass\n",
+        "from contextlib import closing\n\n\ndef use():\n    with closing(Cart()):\n        pass\n",
+        "import pytest\n\n\ndef use():\n    with pytest.raises(TypeError):\n        with Cart():\n            pass\n",
+        "Cart.__enter__ = lambda self: self\nCart.__exit__ = lambda *a: None\n\n\ndef use():\n    with Cart():\n        pass\n",
+        "from vendor import Thing\n\n\nclass Child(Thing):\n    pass\n\n\ndef use():\n    with Child():\n        pass\n",
+        "class Lock:\n    def __new__(cls):\n        return open('x')\n\n\ndef use():\n    with Lock():\n        pass\n",
+    ],
+)
+def test_wc105_with_near_misses_stay_silent(repo, body):
+    repo.write({"app/carts.py": dedent(_CARTS) + "\n\n" + body})
+    assert not findings_for(repo.check(), "WC105")
+
+
 @pytest.mark.parametrize(
     "extra",
     [
@@ -1882,3 +1937,217 @@ def test_wc101_url_for_silent_when_an_endpoint_cannot_be_read(repo, extra):
 def test_wc101_url_for_silent_when_the_project_has_no_view(repo):
     repo.write({"app/links.py": "from flask import url_for\n\n\ndef home():\n    return url_for('index')\n"})
     assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_reports_new_import_that_closes_direct_cycle(repo):
+    repo.write(
+        {
+            "app/a.py": "def h(): ...\n",
+            "app/b.py": "from app.a import h\n\ndef g(): ...\n",
+        }
+    ).commit("existing imports")
+
+    repo.write(
+        {
+            "app/a.py": "from app.b import g\n\ndef h(): ...\n",
+        }
+    )
+
+    findings = findings_for(repo.check(), "WC101")
+
+    cycle = [f for f in findings if "circular" in f.message.lower()]
+    assert cycle
+    assert cycle[0].line == 1
+
+
+def test_wc101_reports_new_import_that_closes_transitive_cycle(repo):
+    repo.write(
+        {
+            "app/a.py": "def h(): ...\n",
+            "app/b.py": "from app.a import h\n",
+            "app/c.py": "from app.b import h\n",
+        }
+    ).commit("existing imports")
+
+    repo.write(
+        {
+            "app/a.py": "from app.c import h\n",
+        }
+    )
+
+    findings = findings_for(repo.check(), "WC101")
+
+    assert any("circular" in f.message.lower() for f in findings)
+
+
+def test_wc101_silent_for_function_local_circular_import(repo):
+    repo.write(
+        {
+            "app/a.py": "def h(): ...\n",
+            "app/b.py": "from app.a import h\n",
+        }
+    ).commit("existing imports")
+
+    repo.write(
+        {
+            "app/a.py": "def load():\n    from app.b import g\n",
+            "app/b.py": "from app.a import h\n\ndef g(): ...\n",
+        }
+    )
+
+    assert not [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+
+
+def test_wc101_silent_for_type_checking_circular_import(repo):
+    repo.write(
+        {
+            "app/a.py": "def h(): ...\n",
+            "app/b.py": "from app.a import h\n",
+        }
+    ).commit("existing imports")
+
+    repo.write(
+        {
+            "app/a.py": "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from app.b import g\n",
+            "app/b.py": "from app.a import h\n\ndef g(): ...\n",
+        }
+    )
+
+    assert not [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+
+
+def test_wc101_silent_for_plain_module_import_cycle(repo):
+    repo.write(
+        {
+            "app/a.py": "def h(): ...\n",
+            "app/b.py": "from app.a import h\n",
+        }
+    ).commit("existing imports")
+
+    repo.write(
+        {
+            "app/a.py": "import app.b\n\ndef h(): ...\n",
+        }
+    )
+
+    assert not [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+
+
+def test_wc101_treats_from_imported_submodule_as_module_dependency(repo):
+    repo.write(
+        {
+            "app/__init__.py": "from app.a import h\\n",
+            "app/a.py": "def h(): ...\\n",
+        }
+    ).commit("existing package import")
+
+    repo.write(
+        {
+            "app/a.py": "from app import utils\\n\\ndef h(): ...\\n",
+            "app/utils.py": "VALUE = 1\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_when_requested_package_name_precedes_cycle(repo):
+    repo.write(
+        {
+            "app/__init__.py": '__version__ = "1"\\nfrom app.a import h\\n',
+            "app/a.py": "def h(): ...\\n",
+        }
+    ).commit("existing package initialization")
+
+    repo.write(
+        {
+            "app/a.py": "from app import __version__\\n\\ndef h(): ...\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_for_import_only_inside_main_guard(repo):
+    repo.write(
+        {
+            "app/a.py": "from app.b import y\\nx = 1\\n",
+            "app/b.py": ('y = 1\\nif __name__ == "__main__":\\n    from app.c import z\\n'),
+            "app/c.py": "from app.a import x\\nz = 1\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_when_name_is_bound_on_other_side_of_cycle(repo):
+    repo.write(
+        {
+            "app/__init__.py": '__version__ = "1"\\nfrom app.a import h\\n',
+            "app/a.py": "from app import __version__\\nh = 1\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_for_relative_import_of_package_submodule(repo):
+    repo.write(
+        {
+            "app/__init__.py": "VALUE = 1\n",
+            "app/u.py": "VALUE = 2\n",
+        }
+    ).commit("existing package")
+
+    repo.write({"app/__init__.py": "from . import u\n"})
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_for_absolute_submodule_import_in_package_init(repo):
+    repo.write(
+        {
+            "app/__init__.py": "from app.a import h\n",
+            "app/a.py": "def h(): ...\n",
+            "app/u.py": "VALUE = 1\n",
+        }
+    ).commit("existing package")
+
+    repo.write({"app/__init__.py": "from app.a import h\nfrom app import u\n"})
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_for_absolute_submodule_import_from_package_child(repo):
+    repo.write(
+        {
+            "app/__init__.py": "from app.a import h\n",
+            "app/a.py": "def h(): ...\n",
+            "app/u.py": "VALUE = 1\n",
+        }
+    ).commit("existing package")
+
+    repo.write({"app/a.py": "from app import u\n\ndef h(): ...\n"})
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_circular_import_silent_when_one_start_works(repo):
+    # `compat` binds `Wrapper` before it imports `console`, so the circle loads when `compat` comes first.
+    repo.write(
+        {
+            "app/compat.py": "class Wrapper: ...\n\n\nfrom app.console import stream\n",
+            "app/console.py": "from app.compat import Wrapper\n\n\ndef stream(): ...\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+    repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
+    assert findings_for(repo.check(), "WC101")

@@ -199,6 +199,7 @@ class ImportRef:
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
     version_checked: bool = False  # only reached after the code looked at the Python version
+    in_main: bool = False  # inside if __name__ == '__main__'
 
 
 @dataclass
@@ -292,6 +293,7 @@ class Module:
     early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
     typed_attrs: list[TypedAttr] = field(default_factory=list)  # `name.attr` where name holds a known builtin
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
+    top_bound_lines: dict[str, int] = field(default_factory=dict)  # first module-level binding line
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
