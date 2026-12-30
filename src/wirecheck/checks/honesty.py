@@ -908,9 +908,47 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_COVERAGE_MARKERS = {"no-cover", "no-cover-allowed"}
+
+
+def _new_coverage_exclusions(ctx: CheckContext) -> Iterator[Finding]:
+    """New pragma lines, after accounting for unchanged and relocated copies."""
+    changed = list(ctx.changed_modules())
+    before = Counter(
+        marker.text
+        for base in ctx.base_modules.values()
+        if base is not None
+        for marker in base.markers
+        if marker.kind in _COVERAGE_MARKERS
+    )
+    kept = Counter(
+        marker.text
+        for m in changed
+        for marker in m.markers
+        if marker.kind in _COVERAGE_MARKERS and not ctx.is_new_line(m, marker.line)
+    )
+    moved = before - kept
+    for m in changed:
+        for marker in m.markers:
+            if marker.kind not in _COVERAGE_MARKERS or not ctx.is_new_line(m, marker.line):
+                continue
+            if moved[marker.text] > 0:
+                moved[marker.text] -= 1
+                continue
+            if marker.kind == "no-cover":
+                yield finding(
+                    "WC403",
+                    Severity.INFO,
+                    m,
+                    marker.line,
+                    "new `# pragma: no cover` excludes code from coverage",
+                    "Remove the pragma and add a test that exercises the excluded code.",
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
-    tests that a later test with the same name replaces.
+    tests that a later test with the same name replaces, and new coverage exclusions.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
@@ -918,6 +956,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
+    yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
