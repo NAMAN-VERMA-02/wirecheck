@@ -1049,7 +1049,6 @@ def test_wc403_inlining_existing_helper_assertions_stays_silent(repo):
             "def check(n):\n    try:\n        assert charge(n) == n * 100\n    except AssertionError:\n        pass\n",
             "    check(1)\n",
         ),
-        ("def check(n):\n    inner(n)\n\ndef inner(n):\n" + _TWO_CHECKS, "    check(1)\n"),
         ("def check(n):\n" + _TWO_CHECKS, "    check\n"),
         ("def check(n):\n" + _TWO_CHECKS, "    return\n    check(1)\n"),
         ("def check(n):\n" + _TWO_CHECKS, "    if False:\n        check(1)\n"),
@@ -2577,6 +2576,14 @@ def test_wc403_a_build_tool_with_another_task_is_no_test(repo, command):
 )
 def test_wc403_a_helper_that_moves_or_is_split_is_no_loss(repo, after):
     before = "def verify(r):\n    assert r == 1\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n"
+    repo.write({"tests/test_h.py": before}).commit()
+    repo.write({"tests/test_h.py": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_asserts_two_helpers_deep_are_not_lost(repo):
+    before = "def test_a():\n    r = 1\n    assert r == 1\n    assert r != 2\n"
+    after = "def inner(r):\n    assert r == 1\n    assert r != 2\n\n\ndef check(r):\n    inner(r)\n\n\ndef test_a():\n    check(1)\n"
     repo.write({"tests/test_h.py": before}).commit()
     repo.write({"tests/test_h.py": after})
     assert not findings_for(repo.check(), "WC403")
