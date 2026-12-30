@@ -257,8 +257,8 @@ def _scan_comments(
     return suppressions, markers, file_suppressions
 
 
-def _coverage_guard(test: ast.expr) -> bool:
-    if pyfacts.dotted(test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"}:
+def _coverage_guard(test: ast.expr, name: str) -> bool:
+    if name in {"TYPE_CHECKING", "typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"}:
         return True
     match test:
         case (
@@ -302,7 +302,7 @@ def _classify_coverage_markers(tree: ast.Module, markers: list[Marker], imports:
                 if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and pyfacts.stub_kind(method) == "ellipsis"
             )
-        elif isinstance(node, ast.If) and _coverage_guard(node.test):
+        elif isinstance(node, ast.If) and _coverage_guard(node.test, imported_name(node.test)):
             # The pragma may be on the closing line of a multiline guard.
             allowed.append((node.lineno, max(node.lineno, node.body[0].lineno - 1)))
         elif isinstance(node, ast.Raise):

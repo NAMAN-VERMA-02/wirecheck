@@ -642,6 +642,7 @@ def test_wc403_new_no_cover_is_info(repo):
     [
         'if __name__ == "__main__":  # pragma: no cover\n    charge(1)',
         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:  # pragma: no cover\n    import decimal",
+        "import typing as t\nif t.TYPE_CHECKING:  # pragma: no cover\n    import decimal",
         "def refund(order):\n    raise NotImplementedError('refund')  # pragma: no cover",
         """
         from abc import abstractmethod
