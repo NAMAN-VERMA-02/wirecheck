@@ -2268,3 +2268,40 @@ def test_wc403_review_unstaged_alternative_ci_does_not_hide_warning(repo):
     repo.git("add", "-A")
     repo.write({"azure-pipelines.yml": "steps:\n  - script: pytest\n"})
     assert findings_for(repo.check(staged=True), "WC403")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".circleci/config.yml",
+        "Jenkinsfile",
+        ".travis.yml",
+        "bitbucket-pipelines.yml",
+        ".buildkite/pipeline.yml",
+        ".forgejo/workflows/ci.yml",
+    ],
+)
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc403_tests_moved_to_another_ci_service(repo, path, staged):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.delete(".github/workflows/ci.yml")
+    repo.write({path: "script: pytest\n"})
+    if staged:
+        repo.git("add", "-A")
+    assert not findings_for(repo.check(staged=staged), "WC403")
+
+
+@pytest.mark.parametrize(
+    "command", ["make", "make ci", "npm run ci", "./gradlew build", "mvn -B verify", "bazel build //..."]
+)
+def test_wc403_a_build_tool_may_run_the_tests(repo, command):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow(f"      - run: {command}"))
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("command", ["make docs", "npm run lint", "python -m build"])
+def test_wc403_a_build_tool_with_another_task_is_no_test(repo, command):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow(f"      - run: {command}"))
+    assert findings_for(repo.check(), "WC403")

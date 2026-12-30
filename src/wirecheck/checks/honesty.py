@@ -668,7 +668,29 @@ def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
             yield no, known
 
 
-_OTHER_CI_FILES = (".gitlab-ci.yml", "azure-pipelines.yml")
+_OTHER_CI = (  # files and folders of other CI services
+    ".gitlab-ci.yml",
+    "azure-pipelines.yml",
+    ".azure-pipelines",
+    ".circleci",
+    "Jenkinsfile",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    ".buildkite",
+    ".drone.yml",
+    ".woodpecker.yml",
+    ".woodpecker",
+    "appveyor.yml",
+    ".appveyor.yml",
+    ".cirrus.yml",
+    ".forgejo/workflows",
+    ".gitea/workflows",
+)
+# A build tool without a task, or with a general one, often runs the tests too.
+_BUILD_TOOL = re.compile(
+    r"(?<![\w.-])(?:make|just|task|earthly|bazel|gradlew?|mvnw?|(?:npm|pnpm|yarn|bun)\s+run|yarn|pnpm)"
+    r"(?:\s*$|\s(?:.*[\s+:])?(?:ci|all|build|check|verify|validate|package|install)\b)"
+)
 _TEST_HINT = re.compile(r"(?<![a-z0-9])(?:pytest|unittest|tests?)(?![a-z0-9])", re.IGNORECASE)
 _LOCAL_ACTION = re.compile(r"(?:^|[\s{,])uses:\s*['\"]?\s*\./")
 _DYNAMIC_RUN = re.compile(r"(?:^|[\s{,])run:\s*['\"]?\s*\$\{\{")
@@ -684,7 +706,13 @@ def _workflow_may_run_tests(text: str) -> bool:
             continue
         if _TEST_HINT.search(line) or _LOCAL_ACTION.search(line) or _DYNAMIC_RUN.search(line):
             return True
+        if _BUILD_TOOL.search(line):
+            return True
     return False
+
+
+def _is_other_ci(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _OTHER_CI)
 
 
 def _current_workflows(ctx: CheckContext) -> list[str] | None:
@@ -694,8 +722,8 @@ def _current_workflows(ctx: CheckContext) -> list[str] | None:
         return None
     try:
         if ctx.changes.staged:
-            tree = gitdiff.StagedTree.load(root, ".github/workflows", *_OTHER_CI_FILES)
-            if any(path in tree.blobs for path in _OTHER_CI_FILES):
+            tree = gitdiff.StagedTree.load(root, ".github/workflows", *_OTHER_CI)
+            if any(map(_is_other_ci, tree.blobs)):
                 return None
             paths = [p for p in tree.blobs if gitdiff.is_workflow(p)]
             return list(tree.read(paths).values())
@@ -708,18 +736,18 @@ def _current_workflows(ctx: CheckContext) -> list[str] | None:
             "--exclude-standard",
             "--",
             ".github/workflows",
-            *_OTHER_CI_FILES,
+            *_OTHER_CI,
         )
         paths = {p.decode("utf-8", "surrogateescape") for p in listed.split(b"\0") if p}
         texts = []
         for path in sorted(paths):
-            if not gitdiff.is_workflow(path) and path not in _OTHER_CI_FILES:
+            if not gitdiff.is_workflow(path) and not _is_other_ci(path):
                 continue
             file = root / path
             if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
                 return None
             if file.is_file():
-                if path in _OTHER_CI_FILES:
+                if _is_other_ci(path):
                     return None
                 texts.append(gitdiff.decode_text(file.read_bytes()))
         return texts
