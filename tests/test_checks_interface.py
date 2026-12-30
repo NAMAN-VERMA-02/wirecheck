@@ -115,6 +115,100 @@ def test_wc201_silent_for_valid_or_uncheckable_calls(repo, call):
     assert not findings_for(repo.check(), "WC201")
 
 
+SUPER_INIT = """import ext
+from dataclasses import dataclass
+from typing import Protocol
+
+
+class Base:
+    def __init__(self, name, *, size=1):
+        self.name = name
+
+
+class Mid(Base):
+    pass
+
+
+class Empty:
+    pass
+
+
+class Extra:
+    def __init__(self, a, b):
+        self.a = a
+
+
+class Own(Empty, Extra):
+    def __init__(self, name):
+        self.name = name
+
+
+@dataclass
+class Point:
+    x: int
+    y: int = 0
+"""
+
+
+def _child(bases, call, method="__init__(self, *args, **opts)"):
+    return f"class Child({bases}):\n    def {method}:\n        {call}\n"
+
+
+@pytest.mark.parametrize(
+    "bases, call, problem",
+    [
+        ("Base", 'super().__init__("a", "b")', "`Base.__init__(...)` takes at most 1"),
+        ("Base", "super().__init__()", "missing required argument `name`"),
+        ("Base", 'super().__init__("a", sise=2)', "has no parameter `sise`"),
+        ("Mid", "super().__init__()", "missing required argument `name`"),  # inherited from `Base`
+        ("Own", "super().__init__()", "missing required argument `name`"),  # found before its two bases
+        ("Empty", 'super().__init__("a")', "`Empty.__init__(...)` takes no arguments"),
+        ("Point", "super().__init__(1, 2, 3)", "takes at most 2"),
+    ],
+)
+def test_wc201_super_init(repo, bases, call, problem):
+    repo.write({"app/child.py": f"{SUPER_INIT}\n\n{_child(bases, call)}"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message, f
+    assert "Signature:" in f.hint and "app/child.py" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        _child("Base", 'super().__init__("a")'),
+        _child("Base", 'super().__init__("a", size=2)'),
+        _child("Mid", 'super().__init__(name="a")'),
+        _child("Empty", "super().__init__()"),
+        _child("Point", "super().__init__(1, y=2)"),
+        _child("Base", "super().__init__(*args)"),
+        _child("Base", "super().__init__(**opts)"),
+        # with several bases, here or further down, the final class decides what comes next
+        _child("Base, Extra", "super().__init__()"),
+        _child("Base", 'super().__init__("a", "b")') + "\n\nclass Final(Child, Extra):\n    pass\n",
+        # several bases further up: `Extra.__init__` runs, although `Empty` comes first
+        "class Both(Empty, Extra):\n    pass\n\n\n" + _child("Both", "super().__init__(1, 2)"),
+        # a base that cannot be read completely
+        _child("ext.Model", "super().__init__(1, 2, 3)"),
+        "class Outer(ext.Model):\n    pass\n\n\n" + _child("Outer", "super().__init__(1, 2, 3)"),
+        "class Wrapped:\n    @ext.inject\n    def __init__(self, a):\n        pass\n\n\n"
+        + _child("Wrapped", "super().__init__()"),
+        "class Made:\n    __init__ = ext.make_init()\n\n\n" + _child("Made", "super().__init__(1)"),
+        "try:\n    from ext import Web\nexcept ImportError:\n    class Web:\n        pass\n\n\n"
+        + _child("Web", "super().__init__(1)"),
+        # a protocol without `__init__` accepts anything
+        "class Shape(Protocol):\n    def area(self): ...\n\n\n" + _child("Shape", "super().__init__(1)"),
+        # here the object itself is the first argument
+        _child("Base", 'super().__init__(object.__new__(cls), "a")', "__new__(cls)"),
+        _child("Base", 'super().__init__("a")')
+        + '\n    @classmethod\n    def make(cls, new):\n        super().__init__(new, "a")\n        return new\n',
+    ],
+)
+def test_wc201_super_init_silent(repo, code):
+    repo.write({"app/child.py": f"{SUPER_INIT}\n\n{code}"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_silent_for_decorated_function(repo):
     repo.write(
         {

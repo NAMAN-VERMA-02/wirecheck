@@ -10,7 +10,7 @@ from itertools import chain
 from pathlib import PurePosixPath
 
 from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
-from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 from .wiring import _read_text
@@ -95,6 +95,30 @@ def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bo
     return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}", via_instance, True)
 
 
+def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
+    """What `super().__init__(...)` runs, when the one base class and its constructor are known."""
+    name = acc.type_expr.removeprefix("@super:")
+    init = m.symbols.get(f"{name}.__init__")
+    if init is None or not init.line <= acc.line <= init.end_line:
+        return None  # `__new__` or a classmethod passes the object itself as the first argument
+    base = idx.super_class(m, name)
+    if base is None:
+        return None
+    for fq in (base, *_ancestors(idx, base)):
+        mod, info = idx.class_info(fq)  # type: ignore[misc]
+        if any(imp.alias == info.name for imp in mod.imports):
+            return None  # a fallback for a failed import: the imported class may be the one that runs
+        if "__init__" in info.methods:
+            break
+        if "__init__" in info.class_attrs or len(idx.class_bases(fq)) > 1:
+            return None  # made at run time, or the order of several bases decides which one runs
+        if any(b.split("[")[0].endswith("Protocol") for b in info.bases):
+            return None  # Python gives a protocol an `__init__` that accepts anything
+    mod, info = idx.class_info(base)  # type: ignore[misc]
+    target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    return replace(target, label=f"{target.label}.__init__") if target is not None else None
+
+
 def resolve_name_call(idx: ProjectIndex, m: Module, callee: str) -> Target | None:
     """What `callee(...)` calls, when it is a project callable with a trustworthy signature."""
     ref = idx.resolve_dotted(m, callee)
@@ -158,6 +182,11 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
 
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
+            continue
+        if acc.attr == "__init__" and acc.type_expr.startswith("@super:"):
+            target = _super_init_target(idx, m, acc)
+            if target is not None:
+                yield acc.call, target
             continue
         cls = idx.resolve_type(m, acc.type_expr)
         if cls is None:
