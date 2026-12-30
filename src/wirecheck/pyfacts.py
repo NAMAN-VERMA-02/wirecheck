@@ -1405,6 +1405,11 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             bind(node.target.id, "")
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bind(node.name, "")
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                bind(node.name, "")
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bind(node.rest, "")
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bind((alias.asname or alias.name).split(".")[0], "")
