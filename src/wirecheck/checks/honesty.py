@@ -756,6 +756,130 @@ def _current_workflows(ctx: CheckContext) -> list[str] | None:
         return None
 
 
+
+def _workflow_triggers(text: str) -> tuple[int, set[str]] | None:
+    """Read simple GitHub Actions event declarations conservatively."""
+    lines = text.splitlines()
+    declarations = [
+        (i, m.group(1))
+        for i, line in enumerate(lines)
+        if (m := re.fullmatch(r"""(?:on|'on'|"on"):\s*(.*)""", line))
+    ]
+    if len(declarations) != 1:
+        return None
+
+    index, value = declarations[0]
+    value = _strip_recipe_comment(value).strip()
+    event_pattern = r"[A-Za-z_][A-Za-z0-9_]*"
+
+    def event_name(raw: str) -> str | None:
+        raw = raw.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            raw = raw[1:-1]
+        return raw if re.fullmatch(event_pattern, raw) else None
+
+    if value:
+        if value.startswith("[") and value.endswith("]"):
+            parts = value[1:-1].split(",")
+        else:
+            parts = [value]
+        events = [event_name(part) for part in parts]
+        if any(event is None for event in events):
+            return None
+        return index + 1, set(events)
+
+    events: set[str] = set()
+    indent = None
+    style = None
+    for line in lines[index + 1:]:
+        line = _strip_recipe_comment(line).rstrip()
+        if not line.strip():
+            continue
+        if not line.startswith(" "):
+            break
+        width = len(line) - len(line.lstrip(" "))
+        if indent is None:
+            indent = width
+        if width > indent:
+            continue
+        if width < indent:
+            return None
+
+        entry = line.strip()
+        entry_style = "list" if entry.startswith("- ") else "mapping"
+        if style is not None and style != entry_style:
+            return None
+        style = entry_style
+
+        if entry.startswith("- "):
+            name = event_name(entry[2:])
+        else:
+            key, sep, rest = entry.partition(":")
+            if not sep or rest.strip() not in ("", "{}"):
+                return None
+            name = event_name(key)
+
+        if name is None or name in events:
+            return None
+        events.add(name)
+
+    return (index + 1, events) if events else None
+
+
+def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a test workflow loses its automatic CI triggers."""
+    automatic = {"push", "pull_request"}
+
+    for path, old in sorted(ctx.changes.base_sources.items()):
+        old_path = ctx.changes.renamed_from.get(path, path)
+
+        if (
+            old is None
+            or not gitdiff.is_workflow(old_path)
+            or not gitdiff.is_workflow(path)
+            or ctx.config.is_excluded(old_path)
+            or ctx.config.is_excluded(path)
+        ):
+            continue
+
+        if path in ctx.changes.deleted_files:
+            continue
+
+        current = _read_text(ctx, path, base=False)
+        if current is None:
+            continue
+
+        before = _workflow_triggers(old)
+        after = _workflow_triggers(current)
+
+        if before is None or after is None:
+            continue
+
+        _, old_events = before
+        line_no, new_events = after
+
+        if not old_events & automatic or new_events & automatic:
+            continue
+
+        if not any(known for _, known in _workflow_test_steps(old)):
+            continue
+
+        if not any(known for _, known in _workflow_test_steps(current)):
+            continue
+
+        if _is_suppressed_wc403(current, line_no):
+            continue
+
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path,
+            line_no,
+            "this test workflow no longer runs on push or pull_request",
+            "Restore a push or pull_request trigger so CI runs automatically.",
+        )
+
+
 def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: the change removes the last statically recognized CI test step."""
     candidates = []
@@ -1272,6 +1396,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
     yield from removed_ci_test_steps(ctx)
+    yield from _removed_workflow_triggers(ctx)
     yield from _pytest_settings_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
