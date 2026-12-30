@@ -914,14 +914,21 @@ class _Collector(ast.NodeVisitor):
         probes_name = pyfacts.expects_name_error(node)
         statement = "async with" if isinstance(node, ast.AsyncWith) else "with"
         self.patch_error_depth += probes or expects_store or may_fail  # also `with raises(...), patch(...):`
+        suppresses_file = pyfacts.suppresses_file_error(node, imports=self.mod.imports, shadowed=shadowed)
         added_file_depth = 0
+
         for item in node.items:
             if isinstance(item.context_expr, ast.Call):
                 self._with_calls[id(item.context_expr)] = statement
+
             self.visit(item)
-            if pyfacts.item_suppresses_file_error(item, imports=self.mod.imports, shadowed=shadowed):
+
+            if suppresses_file and pyfacts.item_suppresses_file_error(
+                item, imports=self.mod.imports, shadowed=shadowed
+            ):
                 self.file_error_depth += 1
                 added_file_depth += 1
+
         self.attr_error_depth += probes
         self.call_error_depth += expects
         self.file_error_depth += expects_file
