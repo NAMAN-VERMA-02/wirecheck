@@ -25,6 +25,10 @@
   cases (#407).
 
 **Catches more**
+- WC201 reports a click option whose name the command function does not accept (#434).
+- WC105 reports `with` or `async with` on a project class that does not have the context manager methods (#316).
+- WC201 reports a method that takes no parameter at all, so calling it on an instance raises
+  `TypeError` (#429).
 - WC105 reports a method that the builtin a name holds does not have, such as `items.push(1)` on a
   list or `text.trim()` on a string (#413).
 - WC104 reports a local variable that is read above every line that sets it, so it raises

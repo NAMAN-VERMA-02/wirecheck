@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
-from .. import pyfacts
+from .. import gitdiff, pyfacts
 from ..model import Finding, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
@@ -529,6 +529,27 @@ def _step_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
+def _strip_recipe_comment(command: str) -> str:
+    """Remove an unquoted shell comment while preserving quoted hashes."""
+    quote = None
+    escaped = False
+    for i, char in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "#" and (i == 0 or command[i - 1].isspace()):
+            return command[:i].rstrip()
+    return command
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a CI step that runs the tests and can no longer fail.
 
@@ -537,11 +558,19 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     for the job. The workflow file is read as text: wirecheck has no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
-        if not _WORKFLOW_PATH.match(path):
+        recipe = gitdiff.is_recipe_file(path)
+        if recipe and ctx.config.is_excluded(path):
+            continue
+        if not recipe and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        old_recipe_lines = (
+            {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
+            if recipe
+            else set()
+        )
         for no in sorted(ctx.changes.added_lines[path]):
             if not 1 <= no <= len(lines):
                 continue
@@ -549,6 +578,31 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
                 continue
+            if recipe:
+                if not line[:1].isspace():
+                    continue
+
+                command = line.strip()
+                if command.startswith("#") or command in old_recipe_lines:
+                    continue
+                command = _strip_recipe_comment(command)
+
+                is_makefile = PurePosixPath(path).name.lower() == "makefile"
+                prefixes = re.match(r"^[@+-]*", command) if is_makefile else re.match(r"^@*", command)
+                prefix = prefixes.group() if prefixes else ""
+                command = command[len(prefix) :].lstrip()
+
+                if _runs_tests(command) and ("-" in prefix or _MASKING.search(command)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this recipe runs the tests but hides test failures",
+                        "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
             if _MASKING.search(line) and _runs_tests(line):
                 yield finding(
                     "WC403",
@@ -605,7 +659,7 @@ def _is_suppressed_wc403(text: str, line_no: int) -> bool:
     return bool(ignore and _ignored_rules(ignore[1]) & {"*", "WC403"})
 
 
-def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
+def _ini_addopts(text: str, filename: str, key: str = "addopts") -> tuple[str, int] | None:
     target_section = "tool:pytest" if filename == "setup.cfg" else "pytest"
     section = ""
     lines = text.splitlines()
@@ -618,7 +672,7 @@ def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
             continue
         if section != target_section:
             continue
-        if match := re.match(r"^addopts\s*[:=]\s*(.*)$", stripped, re.IGNORECASE):
+        if match := re.match(rf"^{re.escape(key)}\s*[:=]\s*(.*)$", stripped, re.IGNORECASE):
             parts = [match.group(1).strip()]
             j = idx + 1
             while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
@@ -630,12 +684,12 @@ def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
     return None
 
 
-def _toml_addopts(text: str) -> tuple[list[str], int] | None:
+def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | None:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("addopts")
+    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get(key)
     if isinstance(raw, str):
         tokens = _split_addopts(raw)
     elif isinstance(raw, list):
@@ -649,7 +703,7 @@ def _toml_addopts(text: str) -> tuple[list[str], int] | None:
         if stripped.startswith("[") and "]" in stripped:
             in_section = stripped[1 : stripped.index("]")].strip() == "tool.pytest.ini_options"
             continue
-        if in_section and re.match(r"^addopts\s*=", stripped):
+        if in_section and re.match(rf"^{re.escape(key)}\s*=", stripped):
             line_no = idx
             break
     return tokens, line_no
@@ -728,6 +782,66 @@ def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
     return entries
 
 
+def _pytest_testpaths(text: str, filename: str) -> tuple[list[str], int] | None:
+    if filename == "pyproject.toml":
+        return _toml_addopts(text, "testpaths")
+    parsed = _ini_addopts(text, filename, "testpaths")
+    if parsed is None:
+        return None
+    raw, line_no = parsed
+    return _split_addopts(raw), line_no
+
+
+def _covered_by_testpaths(path: PurePosixPath, folders: list[str]) -> bool:
+    """`path` is relative to the settings file, as the entries are. An entry may be a glob."""
+    for folder in map(PurePosixPath, folders):
+        if any(
+            len(part.parts) == len(folder.parts) and (not folder.parts or part.match(str(folder)))
+            for part in (path, *path.parents)
+        ):
+            return True
+    return False
+
+
+def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_text: str) -> Iterator[Finding]:
+    name = PurePosixPath(path).name
+    old = _pytest_testpaths(old_text, name)
+    new = _pytest_testpaths(new_text, name)
+    if old is None or new is None:
+        return
+
+    old_paths, _ = old
+    new_paths, line_no = new
+    if not old_paths or not new_paths or _is_suppressed_wc403(new_text, line_no):
+        return
+    if any("**" in entry or ".." in entry for entry in (*old_paths, *new_paths)):
+        return
+
+    root = PurePosixPath(path).parent
+    excluded = []
+    for module in ctx.index.modules.values():
+        test_path = PurePosixPath(module.path)
+        if test_path.suffix != ".py" or not _is_test_file(module.path) or not test_path.is_relative_to(root):
+            continue
+        test_path = test_path.relative_to(root)
+        if _covered_by_testpaths(test_path, old_paths) and not _covered_by_testpaths(test_path, new_paths):
+            excluded.append(module.path)
+
+    if excluded:
+        excluded.sort()
+        preview = ", ".join(excluded[:3])
+        if len(excluded) > 3:
+            preview += ", ..."
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path,
+            line_no,
+            f"pytest `testpaths` now excludes existing tests ({preview})",
+            "Keep existing test files covered by pytest testpaths.",
+        )
+
+
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
@@ -735,6 +849,9 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
         if new_text is None:
             continue
         old_text = _read_text(ctx, path, base=True) or ""
+
+        if name in _PYTEST_INI_FILES or name == "pyproject.toml":
+            yield from _pytest_testpaths_weakened(ctx, path, old_text, new_text)
 
         if name in _PYTEST_INI_FILES:
             new_parsed = _ini_addopts(new_text, name)
@@ -958,6 +1075,21 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     new.line,
                     f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
+                    qual,
+                )
+            elif (
+                old.test_exact_asserts > new.test_exact_asserts
+                and new.test_weak_asserts > old.test_weak_asserts
+                and new.test_asserts >= old.test_asserts
+            ):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    new.line,
+                    f"test `{qual}` has an assertion that became weaker: an exact check was "
+                    "replaced by `is not None`, a truth check, or `in`",
+                    "Restore the exact expected value, unless the spec changed.",
                     qual,
                 )
         lost = [old for old in gone if not _renamed_test(ctx, m, old)]

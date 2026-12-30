@@ -346,6 +346,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# not production ready", "not production ready"),
         ("# Not production-ready yet", "not production ready"),
         ("# this is not yet production ready", "not production ready"),
+        ("# your code goes here", "your code goes here"),
+        ("# Add your code here", "your code goes here"),
+        ("# the real call would go here", "real call would go here"),
+        ("# skipping validation for now", "skipping validation for now"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -388,6 +392,13 @@ def test_give_up_markers(text, label):
         "# stub out the clock in this test",
         "# the build is production ready",
         "# ship a production-ready image",
+        "# the code goes here in the template",
+        "# the real call goes through the proxy",
+        "# the real call would go through the proxy",
+        "# skipping validation is allowed for admins",
+        "# your code here runs in a sandbox",
+        "# if your code here raises, the hook retries",
+        "# skip validation for now-deleted rows",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
@@ -806,3 +817,66 @@ def test_patched_self_calls_respects_module_level_shadowing():
         is_test=True,
     )
     assert mod.symbols["test_shadowed_module_global"].test_patched_calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A todo item.",
+        "The todo list",
+        "All todos",
+        "# Display the todo item",
+        "# Return the TODO list",
+    ],
+)
+def test_give_up_ignores_todo_nouns(text):
+    assert pyfacts.give_up_markers(text) == []
+    assert pyfacts.give_up_matches(text) == []
+
+
+def test_give_up_todo_class_docstring():
+    m = parse(
+        '''
+        class Todo:
+            """A todo item."""
+        '''
+    )
+    assert m.markers == []
+
+
+def test_give_up_todo_class_with_real_markers():
+    m = parse(
+        '''
+        class Todo:
+            """A todo item."""
+
+            def total(self):
+                """TODO"""
+                # TODO: check the total
+                return 0
+        '''
+    )
+    assert [(mk.text, mk.excerpt) for mk in m.markers] == [
+        ("TODO", "TODO"),
+        ("TODO", "TODO: check the total"),
+    ]
+
+
+def test_give_up_todo_noun_before_real_marker():
+    text = "A todo item. TODO: check the total"
+    assert pyfacts.give_up_matches(text) == [
+        ("TODO", text.index("TODO")),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# TODO list all users",
+        "# TODO: create a todo item",
+        "# todo later",
+        "# FIXME: handle errors",
+    ],
+)
+def test_give_up_preserves_actionable_todo_markers(text):
+    assert "TODO" in pyfacts.give_up_markers(text)

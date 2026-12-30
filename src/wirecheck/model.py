@@ -91,6 +91,8 @@ class Symbol:
     stub: str = ""  # "pass" | "ellipsis" | "docstring" | "not-implemented" | "not-implemented-constant" when the body is a placeholder
     constant_return: str = ""  # e.g. "return True" when the body starts with it; not a stub, a new function may do that
     test_asserts: int = -1  # for test functions: assertion count (-1 = not a test)
+    test_exact_asserts: int = 0  # assertions pinning an exact value (`==`, assertEqual)
+    test_weak_asserts: int = 0  # `is not None`, a plain truth check, or `in`
     test_skips: list[str] = field(default_factory=list)  # skip / xfail markers on a test
     test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
     test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
@@ -198,6 +200,7 @@ class ImportRef:
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
     version_checked: bool = False  # only reached after the code looked at the Python version
+    in_main: bool = False  # inside if __name__ == '__main__'
 
 
 @dataclass
@@ -291,6 +294,7 @@ class Module:
     early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
     typed_attrs: list[TypedAttr] = field(default_factory=list)  # `name.attr` where name holds a known builtin
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
+    top_bound_lines: dict[str, int] = field(default_factory=dict)  # first module-level binding line
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants

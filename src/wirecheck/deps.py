@@ -388,6 +388,27 @@ def _walk_dep_tables(obj: object) -> set[str]:
     return out
 
 
+def _dev_groups(data: dict) -> set[str]:
+    """The PEP 735 `dev` group and the groups it includes. Empty when the runtime dependencies are not in this file."""
+    project, groups = data.get("project"), data.get("dependency-groups")
+    if not isinstance(project, dict) or not isinstance(groups, dict):
+        return set()
+    dynamic = project.get("dynamic")
+    if isinstance(dynamic, list) and "dependencies" in dynamic:
+        return set()
+    found: set[str] = set()
+    pending = ["dev"]
+    while pending:
+        name = pending.pop()
+        if name in found or not isinstance(entries := groups.get(name), list):
+            continue
+        found.add(name)
+        pending += [
+            e["include-group"] for e in entries if isinstance(e, dict) and isinstance(e.get("include-group"), str)
+        ]
+    return found
+
+
 def _hatch_env_dependencies(envs: object) -> set[str]:
     """Collect declared requirements, not environment names or script/config fields."""
     names: set[str] = set()
@@ -688,7 +709,8 @@ def _requirement_includes_in(files: dict[str, str]) -> set[str]:
     return reached
 
 
-def _parse_manifests(files: dict[str, str]) -> set[str]:
+def _parse_manifests(files: dict[str, str], *, dev: bool = True) -> set[str]:
+    """Every declared distribution; with `dev=False`, without what only the `dev` dependency group declares."""
     names: set[str] = set()
     hatch_envs: object = None
     dynamic_files: list[str] = []  # requirements files whatever their extension
@@ -699,27 +721,50 @@ def _parse_manifests(files: dict[str, str]) -> set[str]:
             data = {}
         dynamic_files.extend(_setuptools_requirement_files(files["pyproject.toml"]))
         project = data.get("project", {})
-        names |= _walk_dep_tables(project.get("dependencies", []))
-        for group in project.get("optional-dependencies", {}).values():
-            names |= _walk_dep_tables(group)
-        for group in data.get("dependency-groups", {}).values():
-            names |= _walk_dep_tables(group)
-        poetry = data.get("tool", {}).get("poetry", {})
-        for key in ("dependencies", "dev-dependencies"):
-            names |= {normalise(k) for k in poetry.get(key, {})}
-        for group in poetry.get("group", {}).values():
-            names |= {normalise(k) for k in group.get("dependencies", {})}
-        pdm = data.get("tool", {}).get("pdm", {}).get("dev-dependencies", {})
+        if isinstance(project, dict):
+            names |= _walk_dep_tables(project.get("dependencies", []))
+
+            optional_dependencies = project.get("optional-dependencies", {})
+            if isinstance(optional_dependencies, dict):
+                for group in optional_dependencies.values():
+                    names |= _walk_dep_tables(group)
+
+        dependency_groups = data.get("dependency-groups", {})
+        if isinstance(dependency_groups, dict):
+            left_out = set() if dev else _dev_groups(data)
+            for name, group in dependency_groups.items():
+                if name not in left_out:
+                    names |= _walk_dep_tables(group)
+
+        tool = data.get("tool", {})
+        if not isinstance(tool, dict):
+            tool = {}
+
+        poetry = tool.get("poetry", {})
+        if isinstance(poetry, dict):
+            for key in ("dependencies", "dev-dependencies"):
+                dependencies = poetry.get(key, {})
+                if isinstance(dependencies, dict):
+                    names |= {normalise(k) for k in dependencies}
+
+            poetry_groups = poetry.get("group", {})
+            if isinstance(poetry_groups, dict):
+                for group in poetry_groups.values():
+                    if isinstance(group, dict):
+                        dependencies = group.get("dependencies", {})
+                        if isinstance(dependencies, dict):
+                            names |= {normalise(k) for k in dependencies}
+        pdm = tool.get("pdm", {}).get("dev-dependencies", {})
         for group in pdm.values():
             names |= _walk_dep_tables(group)
-        uv = data.get("tool", {}).get("uv", {}).get("dev-dependencies", [])
+        uv = tool.get("uv", {}).get("dev-dependencies", [])
         names |= _walk_dep_tables(uv)
-        hatch = data.get("tool", {}).get("hatch", {})
+        hatch = tool.get("hatch", {})
         if isinstance(hatch, dict):
             hatch_envs = hatch.get("envs")
         build = data.get("build-system", {}).get("requires", [])
         names |= _walk_dep_tables(build)
-        names |= _pixi_dependencies(data.get("tool", {}).get("pixi", {}))
+        names |= _pixi_dependencies(tool.get("pixi", {}))
     if "pixi.toml" in files:
         with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
             names |= _pixi_dependencies(tomllib.loads(files["pixi.toml"]))
@@ -893,6 +938,11 @@ class DependencyOracle:
         return names
 
     @cached_property
+    def not_dev(self) -> set[str]:
+        """What is still declared without the `dev` dependency groups."""
+        return set().union(*(_parse_manifests(files, dev=False) for files in self._manifests))
+
+    @cached_property
     def own_distributions(self) -> set[str]:
         """Names this repository itself publishes (`[project] name`, Poetry `name`)."""
         out: set[str] = set()
@@ -1010,29 +1060,33 @@ class DependencyOracle:
                 return True
         return False
 
-    def is_declared(self, top: str) -> bool:
-        if not self.declared:
+    def is_declared(self, top: str, declared: set[str] | None = None) -> bool:
+        """Whether some manifest declares `top`, or one of the names in `declared` when given."""
+        declared = self.declared if declared is None else declared
+        if not declared:
             return False
         n = normalise(top)
         candidates = {n} | {normalise(a) for a in IMPORT_ALIASES.get(top, set())}
         candidates |= {f"python-{n}", f"py{n}", f"{n}-python", f"django-{n}"}
-        if candidates & self.declared or any(
-            d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in self.declared
-        ):
+        if candidates & declared or any(d.startswith(n + "-") or (len(n) >= 4 and d.startswith(n)) for d in declared):
             return True  # `mem0` from `mem0ai`, `requests_oauthlib` from `requests-oauthlib`
         # Fall back to installed distribution metadata (slow, so only when needed).
-        return bool({normalise(d) for d in self.installed_map.get(top, [])} & self.declared)
+        return bool({normalise(d) for d in self.installed_map.get(top, [])} & declared)
 
     def classify(self, top: str) -> str:
-        """Return one of: stdlib, project, known, declared, installed-undeclared, unknown."""
+        """Return one of: stdlib, project, known, declared, dev-only, installed-undeclared, unknown."""
         if self.is_stdlib(top):
             return "stdlib"
         if top in self.project_packages:
             return "project"
         if top in self.extra_known:
             return "known"
-        declared = self.is_declared(top)
-        if declared:
+
+        if self.is_declared(top):
+            # Only an exact name counts as dev-only: `django-redis` in `dev` says nothing about `redis`.
+            names = {normalise(a) for a in {top, *IMPORT_ALIASES.get(top, ())}}
+            if names & (self.declared - self.not_dev) and not self.is_declared(top, self.not_dev):
+                return "dev-only"
             return "declared"
         if self.is_installed(top):
             return "installed-undeclared"

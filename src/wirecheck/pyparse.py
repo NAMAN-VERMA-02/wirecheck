@@ -314,6 +314,7 @@ class _Collector(ast.NodeVisitor):
         self.type_checking_depth = 0
         self.debug_depth = 0
         self.version_depth = 0
+        self.main_depth = 0
         self.version_flags: set[str] = set()  # names assigned from a look at the version
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
@@ -461,7 +462,9 @@ class _Collector(ast.NodeVisitor):
             )
             if self.mod.is_test and node.name.startswith("test"):
                 sym = self.mod.symbols[qual]
-                sym.test_asserts, sym.test_skips = pyfacts.test_facts(node)
+                sym.test_asserts, sym.test_skips, sym.test_exact_asserts, sym.test_weak_asserts = pyfacts.test_facts(
+                    node
+                )
                 if sym.test_asserts == 0:
                     sym.test_unchecked = pyfacts.unchecked_test(node)
         self._docstring_markers(node)
@@ -754,6 +757,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    in_main=self.main_depth > 0,
                 )
             )
             if alias.name.split(".")[0] in _LOGGING_MODULES:
@@ -778,6 +782,7 @@ class _Collector(ast.NodeVisitor):
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                         version_checked=self.version_depth > 0,
+                        in_main=self.main_depth > 0,
                     )
                 )
                 continue
@@ -794,6 +799,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    in_main=self.main_depth > 0,
                 )
             )
 
@@ -911,8 +917,13 @@ class _Collector(ast.NodeVisitor):
             self.type_checking_depth += 1
         if is_debug:
             self.debug_depth += 1
+        main_guard = is_main and not self.func_depth
+        if main_guard:
+            self.main_depth += 1
         for stmt in node.body:
             self.visit(stmt)
+        if main_guard:
+            self.main_depth -= 1
         if is_debug:
             self.debug_depth -= 1
         if is_tc:
@@ -1262,6 +1273,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
+    mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
         for use, scope in collector.scoped_loads

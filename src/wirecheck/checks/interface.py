@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -12,6 +13,7 @@ from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
+from .wiring import _read_text
 
 
 @dataclass
@@ -167,6 +169,7 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
 
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: new calls to project callables with arguments they do not accept."""
+    yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
@@ -182,6 +185,202 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
                 if close:
                     hint = f"{close} {hint}"
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
+
+
+# Click decorators that do not add a parameter we would have to work out.
+_CLICK_PLAIN = {"argument", "confirmation_option", "help_option", "pass_context", "pass_obj", "version_option"}
+
+
+def _click_names(tree: ast.Module) -> dict[str, str]:
+    """Local name -> what it is in click ("" for the module itself)."""
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.update({a.asname or a.name: "" for a in node.names if a.name == "click"})
+        elif isinstance(node, ast.ImportFrom) and node.module == "click" and not node.level:
+            out.update({a.asname or a.name: a.name for a in node.names})
+    return out
+
+
+def _click_member(node: ast.expr, names: dict[str, str]) -> str:
+    """ "option" for `click.option(...)` or an imported `option(...)`; "" when it is not click's."""
+    func = node.func if isinstance(node, ast.Call) else node
+    if isinstance(func, ast.Name):
+        return names.get(func.id, "")
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and names.get(func.value.id) == "":
+        return func.attr
+    return ""
+
+
+def _click_parameter(call: ast.Call) -> str | None:
+    """The keyword click passes for this option, following `click.Option`; None when unknown or not passed."""
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    if None in keywords or "cls" in keywords:
+        return None
+    expose = keywords.get("expose_value")
+    if expose is not None and not (isinstance(expose, ast.Constant) and expose.value is True):
+        return None
+    decls: list[str] = []
+    for arg in call.args:
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        decls.append(arg.value)
+    for decl in decls:
+        if decl.isidentifier():
+            return decl
+    flags: list[tuple[int, str]] = []  # (prefix length, name)
+    for decl in decls:
+        first = decl.split(";" if decl.startswith("/") else "/", 1)[0].rstrip()
+        if not first or first[0].isalnum():
+            return None
+        width = 2 if first[1:2] == first[0] else 1
+        flags.append((width, first[width:]))
+    if not flags:
+        return None
+    # The longest prefix wins, then the first one written: `--from --since` gives `from`.
+    name = max(flags, key=lambda flag: flag[0])[1].replace("-", "_").lower()
+    return name if name.isidentifier() else None
+
+
+def bad_click_options(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a click option whose name the command function does not accept, so every call fails."""
+    if ctx.index.resolve("click") is not None:
+        return  # a project module called `click`
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or "click" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        names = _click_names(tree)
+        if not names:
+            continue
+        functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
+        groups: set[str] = set()
+        for node in sorted(functions, key=lambda n: n.lineno):
+            options: list[ast.Call] = []
+            kind = ""
+            for deco in node.decorator_list:
+                member = _click_member(deco, names)
+                func = deco.func if isinstance(deco, ast.Call) else deco
+                if (
+                    not member
+                    and isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in groups
+                    and func.attr in ("command", "group")
+                ):
+                    member = func.attr
+                if member in ("command", "group"):
+                    if isinstance(deco, ast.Call) and any(kw.arg in (None, "cls") for kw in deco.keywords):
+                        break
+                    kind = member
+                elif member == "option" and isinstance(deco, ast.Call):
+                    options.append(deco)
+                elif member not in _CLICK_PLAIN:
+                    break  # an unknown decorator may add or remove arguments
+            else:
+                if kind == "group":
+                    groups.add(node.name)
+                if not kind or node.args.kwarg is not None:
+                    continue
+                accepted = [a.arg for a in (*node.args.args, *node.args.kwonlyargs)]
+                signature = range(node.lineno, node.body[0].lineno)
+                for option in options:
+                    name = _click_parameter(option)
+                    lines = [*range(option.lineno, (option.end_lineno or option.lineno) + 1), *signature]
+                    if name is None or name in accepted or not any(ctx.is_new_line(m, n) for n in lines):
+                        continue
+                    close = did_you_mean(name, accepted)
+                    hint = f"Add a `{name}` parameter to `{node.name}`, or name it in the option."
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        option.lineno,
+                        f"click passes `{name}` to `{node.name}`, which has no such parameter",
+                        f"{close} {hint}" if close else hint,
+                        f"{m.name}.{node.name}",
+                    )
+
+
+def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a method that takes no parameter at all, so `instance.method()` raises TypeError."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        if {"getattr", "setattr", "vars", "globals", "locals"} & m.referenced_names:
+            continue  # a name looked up at run time may be a method this class never calls directly
+        # A bare `total` is the class body calling it, or an alias. `Cart.total` is not bare: a class
+        # used as a namespace is legal, so it is looked for as an attribute instead.
+        bare = {use.name for use in m.name_loads}
+        for cls in m.classes.values():
+            if cls.dynamic or not _plain_mro(idx, f"{m.name}.{cls.name}"):
+                continue  # a metaclass or a base we do not know may turn the name into something else
+            for name, spec in cls.methods.items():
+                if spec is None or name.startswith("__") or name in bare:
+                    continue
+                if cls.method_kinds.get(name, "instance") != "instance":
+                    continue
+                if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
+                    continue
+                sym = m.symbols.get(f"{cls.name}.{name}")
+                if sym is None or sym.decorators or sym.stub or not ctx.is_new_line(m, sym.line):
+                    continue  # a stub is a placeholder that a subclass or a later change fills in
+                if _read_on_the_class(idx, cls.name, name):
+                    continue  # `Cart.total()` from this or another module: the class is used as a namespace
+                yield finding(
+                    "WC201",
+                    Severity.ERROR,
+                    m,
+                    sym.line,
+                    f"`{cls.name}.{name}` takes no `self`",
+                    f"`{cls.name}().{name}()` raises `TypeError`, because an instance method gets the instance as its "
+                    "first parameter. Add `self`, or decorate the method with `@staticmethod` if it never uses the "
+                    "instance.",
+                    f"{cls.name}.{name}",
+                )
+
+
+def _read_on_the_class(idx: ProjectIndex, cls: str, name: str) -> bool:
+    """Some module may read `Cart.total` on the class itself, also as `C.total` or `cart.Cart.total`."""
+    for mod in idx.modules.values():
+        if name not in mod.referenced_names:
+            continue
+        local = {cls, *(imp.alias for imp in mod.imports if imp.name == cls)}
+        if any(ref.attr == name and ref.base in local for ref in mod.attr_refs):
+            return True
+        if cls in mod.referenced_names and cls not in {use.name for use in mod.name_loads}:
+            return True  # reached through its module
+    return False
+
+
+def _plain_mro(idx: ProjectIndex, fq: str) -> bool:
+    """Every class up the bases is a plain project class: no metaclass, no base we cannot resolve.
+
+    A metaclass on any ancestor can make an attribute mean something else, so the whole chain has
+    to be plain before a method with no parameters is called wrong.
+    """
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind != "class":
+                continue
+            entry = idx.class_info(base.fq)
+            if entry is None or entry[1].dynamic:
+                return False
+            stack.append(base.fq)
+    return True
 
 
 def _names(m: Module, written: str, target: str) -> bool:
@@ -1085,7 +1284,7 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
 
 
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx)),
+    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx), bad_click_options(ctx)),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }
