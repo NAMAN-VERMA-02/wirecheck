@@ -153,6 +153,8 @@ IMPORT_ALIASES: dict[str, set[str]] = {
 
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _REQ_INCLUDE_RE = re.compile(r"^(?:--requirement(?:\s+|=)|-r\s*)(.+)$")
+_REQ_EDITABLE_RE = re.compile(r"^(?:--editable(?:\s+|=)|-e\s*)(.+)$")
+_REQ_URL_PREFIXES = ("git+", "hg+", "svn+", "bzr+", "http:", "https:", "file:")
 
 
 def normalise(dist: str) -> str:
@@ -371,6 +373,112 @@ def _names_from_requirements(lines: list[str]) -> set[str]:
     return out
 
 
+def _local_req_paths(lines: list[str]) -> list[str]:
+    """Return local folder path targets from requirement lines (including `-e` / `--editable`)."""
+    out: list[str] = []
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        editable = _REQ_EDITABLE_RE.match(line)
+        if editable:
+            target = editable.group(1).strip()
+        elif line.startswith("-"):
+            continue
+        else:
+            target = line
+        target = target.split(";", 1)[0].strip()
+        if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"'):
+            target = target[1:-1].strip()
+        if not target or target.startswith(_REQ_URL_PREFIXES):
+            continue
+        target = re.sub(r"\[[^\]]*\]$", "", target).strip()
+        if not target:
+            continue
+        if not editable:
+            looks_like_path = target.startswith((".", "/", "\\")) or "/" in target or "\\" in target
+            if not looks_like_path or any(ch in target for ch in ("<", ">", "=", "!", "~", "@")):
+                continue
+        out.append(target.replace("\\", "/"))
+    return out
+
+
+def _local_dir_dist_name(pyproject: str | None, setup_cfg: str | None, folder_name: str) -> str:
+    """Distribution name from a local folder's `pyproject.toml` or `setup.cfg`, else its folder name."""
+    if pyproject is not None:
+        with contextlib.suppress(tomllib.TOMLDecodeError):
+            data = tomllib.loads(pyproject)
+            project = data.get("project")
+            if isinstance(project, dict) and isinstance(project.get("name"), str) and project["name"].strip():
+                return normalise(project["name"])
+            poetry = data.get("tool", {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+            if isinstance(poetry, dict) and isinstance(poetry.get("name"), str) and poetry["name"].strip():
+                return normalise(poetry["name"])
+    if setup_cfg is not None:
+        config = configparser.ConfigParser(interpolation=None)
+        with contextlib.suppress(configparser.Error):
+            config.read_string(setup_cfg)
+            name = config.get("metadata", "name", fallback="").strip()
+            if name:
+                return normalise(name)
+    return normalise(folder_name)
+
+
+def _read_contained_text(path: Path, boundary: Path) -> str | None:
+    """Read *path* only when its resolved location stays inside *boundary*."""
+    with contextlib.suppress(OSError):
+        resolved = path.resolve()
+        if resolved.is_relative_to(boundary) and resolved.is_file():
+            return decode_text(resolved.read_bytes())
+    return None
+
+
+def _local_declared_fs(req_files: list[tuple[Path, str]], boundary: Path) -> set[str]:
+    """Resolve local folder dependencies from requirements files without reading outside *boundary*."""
+    root_resolved = boundary.resolve()
+    names: set[str] = set()
+    for req_path, text in req_files:
+        for target in _local_req_paths(text.splitlines()):
+            with contextlib.suppress(OSError):
+                candidate = (req_path.parent / target).resolve()
+                if candidate == root_resolved or not candidate.is_relative_to(root_resolved) or not candidate.is_dir():
+                    continue
+                pyproject = _read_contained_text(candidate / "pyproject.toml", root_resolved)
+                setup_cfg = _read_contained_text(candidate / "setup.cfg", root_resolved)
+                names.add(_local_dir_dist_name(pyproject, setup_cfg, candidate.name))
+    return names
+
+
+def _local_declared_staged(req_files: list[tuple[str, str]], tree: StagedTree) -> set[str]:
+    """Resolve local folder dependencies from a git index snapshot without leaving the repo."""
+    names: set[str] = set()
+    targets: list[PurePosixPath] = []
+    to_read: list[str] = []
+    for rel, text in req_files:
+        base = PurePosixPath(rel).parent
+        for target in _local_req_paths(text.splitlines()):
+            if re.match(r"^[A-Za-z]:", target) or target.startswith("/"):
+                continue
+            norm = posixpath.normpath((base / target).as_posix())
+            dir_path = PurePosixPath(norm)
+            if norm in ("", ".") or dir_path.is_absolute() or ".." in dir_path.parts:
+                continue
+            prefix = f"{norm}/"
+            if not any(blob.startswith(prefix) for blob in tree.blobs):
+                continue
+            targets.append(dir_path)
+            for manifest in (f"{norm}/pyproject.toml", f"{norm}/setup.cfg"):
+                if manifest in tree.blobs:
+                    to_read.append(manifest)
+    loaded = tree.read(set(to_read)) if to_read else {}
+    for dir_path in targets:
+        norm = dir_path.as_posix()
+        pyproject = loaded.get(f"{norm}/pyproject.toml")
+        setup_cfg = loaded.get(f"{norm}/setup.cfg")
+        names.add(_local_dir_dist_name(pyproject, setup_cfg, dir_path.name))
+    return names
+
+
 def _walk_dep_tables(obj: object) -> set[str]:
     """Collect requirement strings from nested pyproject structures."""
     out: set[str] = set()
@@ -571,7 +679,14 @@ _MANIFEST_PATTERNS = (
 
 
 def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
+    return _manifest_files_with_reqs(root, boundary)[0]
+
+
+def _manifest_files_with_reqs(
+    root: Path, boundary: Path | None = None
+) -> tuple[dict[str, str], list[tuple[Path, str]]]:
     texts: dict[str, str] = {}
+    req_files: list[tuple[Path, str]] = []
     root_resolved = (boundary if boundary is not None else root).resolve()
     pending: list[tuple[Path, str]] = []
     seen: set[Path] = set()
@@ -581,11 +696,14 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
                 rel = path.relative_to(root).as_posix()
                 text = decode_text(path.read_bytes())
                 texts[rel] = text
-                if rel.endswith((".txt", ".in", ".lock")) or rel in ("pyproject.toml", "tox.ini", "noxfile.py"):
-                    resolved = path.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        pending.append((resolved, text))
+                resolved = path.resolve()
+                if rel.endswith((".txt", ".in", ".lock")):
+                    req_files.append((resolved, text))
+                if (
+                    rel.endswith((".txt", ".in", ".lock")) or rel in ("pyproject.toml", "tox.ini", "noxfile.py")
+                ) and resolved not in seen:
+                    seen.add(resolved)
+                    pending.append((resolved, text))
     while pending:
         current, text = pending.pop()
         for inc in _included_files(current.name, text):
@@ -600,8 +718,10 @@ def _manifest_files(root: Path, boundary: Path | None = None) -> dict[str, str]:
             with contextlib.suppress(OSError):
                 inc_text = decode_text(candidate.read_bytes())
                 texts.setdefault(inc_rel, inc_text)
+                if candidate.name not in _NOT_REQUIREMENTS:
+                    req_files.append((candidate, inc_text))
                 pending.append((candidate, inc_text))
-    return texts
+    return texts, req_files
 
 
 _SETUP_PY_KEYS = ("install_requires", "setup_requires", "tests_require", "extras_require")
@@ -687,7 +807,8 @@ def _pixi_dependencies(table: object) -> set[str]:
 
 
 def declared_distributions(root: Path) -> set[str]:
-    return _parse_manifests(_manifest_files(root))
+    files, req_files = _manifest_files_with_reqs(root)
+    return _parse_manifests(files) | _local_declared_fs(req_files, root)
 
 
 #: Manifests that a `-r` line can name but that are never a requirements file.
@@ -862,10 +983,16 @@ class DependencyOracle:
     staged_tree: StagedTree | None = None
 
     @cached_property
-    def _manifests(self) -> list[dict[str, str]]:
+    def _manifest_bundle(self) -> tuple[list[dict[str, str]], set[str]]:
         dirs = {".", *self.manifest_dirs}
         if self.staged_tree is None:
-            return [_manifest_files(self.root / d, boundary=self.root) for d in sorted(dirs)]
+            manifest_list: list[dict[str, str]] = []
+            req_files: list[tuple[Path, str]] = []
+            for d in sorted(dirs):
+                files, reqs = _manifest_files_with_reqs(self.root / d, boundary=self.root)
+                manifest_list.append(files)
+                req_files.extend(reqs)
+            return manifest_list, _local_declared_fs(req_files, self.root)
         # Match relative to each package root, including nested requirements/ files.
         selected: dict[str, tuple[str, str]] = {}
         for rel in self.staged_tree.blobs:
@@ -895,11 +1022,14 @@ class DependencyOracle:
                         break
         loaded = self.staged_tree.read(selected)
         groups: dict[str, dict[str, str]] = {}
+        staged_reqs: list[tuple[str, str]] = []
         pending: list[tuple[str, str, str]] = []
         visited: set[tuple[str, str]] = set()
         for rel, text in loaded.items():
             parent, name = selected[rel]
             groups.setdefault(parent, {})[name] = text
+            if name.endswith((".txt", ".in", ".lock")):
+                staged_reqs.append((rel, text))
             if name.endswith((".txt", ".in", ".lock")) or name in ("pyproject.toml", "tox.ini", "noxfile.py"):
                 visited.add((parent, rel))
                 pending.append((parent, rel, text))
@@ -926,13 +1056,20 @@ class DependencyOracle:
                 inc_rel = inc_path.as_posix()
                 if inc_rel in loaded and inc_rel not in groups.get(parent, {}):
                     groups.setdefault(parent, {})[inc_rel] = loaded[inc_rel]
+                    if PurePosixPath(inc_rel).name not in _NOT_REQUIREMENTS:
+                        staged_reqs.append((inc_rel, loaded[inc_rel]))
                     pending.append((parent, inc_rel, loaded[inc_rel]))
-        return list(groups.values())
+        return list(groups.values()), _local_declared_staged(staged_reqs, self.staged_tree)
+
+    @cached_property
+    def _manifests(self) -> list[dict[str, str]]:
+        return self._manifest_bundle[0]
 
     @cached_property
     def declared(self) -> set[str]:
-        names = set()
-        for files in self._manifests:
+        manifests, local = self._manifest_bundle
+        names = set(local)
+        for files in manifests:
             with contextlib.suppress(ValueError):
                 names |= _parse_manifests(files)
         return names
@@ -940,7 +1077,8 @@ class DependencyOracle:
     @cached_property
     def not_dev(self) -> set[str]:
         """What is still declared without the `dev` dependency groups."""
-        return set().union(*(_parse_manifests(files, dev=False) for files in self._manifests))
+        manifests, local = self._manifest_bundle
+        return set(local).union(*(_parse_manifests(files, dev=False) for files in manifests))
 
     @cached_property
     def own_distributions(self) -> set[str]:

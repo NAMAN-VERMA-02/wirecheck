@@ -1336,6 +1336,99 @@ def test_wc102_conda_variant_filename_and_short_form_pass_check(tmp_path, staged
     assert f.symbol == "third_fake_pkg"
 
 
+def test_requirements_local_folders_read_manifest_or_folder_name(tmp_path):
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    write(
+        outside,
+        {"pyproject.toml": '[project]\nname = "should-not-be-read"\n'},
+    )
+    write(
+        root,
+        {
+            "requirements.txt": """
+                ./libs/paylib
+                -e ./libs/cfg_pkg
+                --editable=./libs/poetry_pkg
+                ./libs/bare_pkg
+                ./libs/extra_pkg[dev]
+                ./libs/marker_pkg; python_version >= "3.11"
+                -e ../outside
+                -e .
+                ./libs/missing_dir
+                ./wheels/pkg-1.0.whl
+                -e git+https://example.invalid/repo.git#egg=vcs_pkg
+                https://example.invalid/file.whl
+                requests>=2.0
+            """,
+            "libs/paylib/pyproject.toml": '[project]\nname = "pay_core"\n',
+            "libs/cfg_pkg/setup.cfg": "[metadata]\nname = cfg_dist\n",
+            "libs/poetry_pkg/pyproject.toml": '[tool.poetry]\nname = "poetry_dist"\n',
+            "libs/bare_pkg/README.md": "no package manifest\n",
+            "libs/extra_pkg/pyproject.toml": '[project]\nname = "extra_dist"\n',
+            "libs/marker_pkg/pyproject.toml": '[project]\nname = "marker_dist"\n',
+            "wheels/pkg-1.0.whl": "",
+            "pyproject.toml": '[project]\nname = "root_pkg"\n',
+        },
+    )
+    names = declared_distributions(root)
+    assert {
+        "pay-core",
+        "cfg-dist",
+        "poetry-dist",
+        "bare-pkg",
+        "extra-dist",
+        "marker-dist",
+        "vcs-pkg",
+        "requests",
+    } <= names
+    assert "should-not-be-read" not in names
+    assert "outside" not in names
+    assert "root-pkg" not in names
+    assert "missing-dir" not in names
+    assert "pkg-1-0-whl" not in names
+
+
+def test_requirements_local_relative_parent_inside_repo_is_followed(tmp_path):
+    write(
+        tmp_path,
+        {
+            "services/api/requirements.txt": "-e ../../libs/shared\n",
+            "libs/shared/pyproject.toml": '[project]\nname = "shared_lib"\n',
+        },
+    )
+    oracle = DependencyOracle(tmp_path, set(), manifest_dirs=["services/api"])
+    assert "shared-lib" in oracle.declared
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_local_folder_in_requirements_passes_check(tmp_path, staged):
+    root = tmp_path / "repo"
+    write(
+        tmp_path / "outside_fake",
+        {"pyproject.toml": '[project]\nname = "outside_fake"\n'},
+    )
+    repo = (
+        Repo(root)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "requirements.txt": "./libs/first_dir\n-e ./libs/second_fake_pkg\n-e ../outside_fake\n",
+                "libs/first_dir/pyproject.toml": '[project]\nname = "first_fake_pkg"\n',
+                "libs/second_fake_pkg/README.md": "fallback to folder name\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\nimport outside_fake\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("libs/first_dir/pyproject.toml", "libs/second_fake_pkg/README.md")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "outside_fake"
+
+
 @pytest.mark.parametrize(
     "module, dist",
     [
