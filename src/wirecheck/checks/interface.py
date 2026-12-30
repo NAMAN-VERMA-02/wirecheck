@@ -9,8 +9,9 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import PurePosixPath
 
-from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
+from ..index import _DICT_BASES, _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..pyfacts import annotation_type, local_types
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 from .wiring import _read_text
@@ -1283,8 +1284,182 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
+def _typed_dict_keys(idx: ProjectIndex, class_fq: str) -> set[str] | None:
+    """All keys of a project TypedDict across its local bases, or None if not a closed TypedDict."""
+    keys: set[str] = set()
+    is_typed_dict = False
+    seen: set[str] = set()
+    stack = [class_fq]
+    while stack:
+        fq = stack.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        entry = idx.class_info(fq)
+        if entry is None:
+            return None
+        _, info = entry
+        if info.dynamic or "__init__" in info.methods or "__new__" in info.methods:
+            return None
+        keys.update(info.fields)
+        for base in idx.class_bases(fq):
+            if base is None:
+                return None  # external or unresolvable base
+            if base.kind == "builtin":
+                if base.fq in _DICT_BASES:
+                    is_typed_dict = True
+                else:
+                    return None
+            else:
+                stack.append(base.fq)
+    return keys if is_typed_dict else None
+
+
+def _lookup_type(name: str, envs: list[tuple[str, dict[str, str]]]) -> str:
+    """Look up a variable's type annotation following Python's scoping rules (skipping enclosing class bodies)."""
+    allow_class = True
+    for kind, env in reversed(envs):
+        if kind == "class" and not allow_class:
+            continue
+        if name in env:
+            return env[name]
+        allow_class = False
+    return ""
+
+
+def _shadowed_locally(name: str, envs: list[tuple[str, dict[str, str]]]) -> bool:
+    """True if a visible non-module scope binds the head of `name`, hiding any module-level type."""
+    head = name.split(".")[0]
+    allow_class = True
+    for kind, env in reversed(envs[1:]):
+        if kind == "class" and not allow_class:
+            continue
+        if head in env:
+            return True
+        allow_class = False
+    return False
+
+
+def _resolve_typed_dict(
+    idx: ProjectIndex, m: Module, type_name: str, envs: list[tuple[str, dict[str, str]]]
+) -> str | None:
+    if not type_name or _shadowed_locally(type_name, envs):
+        return None
+    return idx.resolve_type(m, type_name)
+
+
+def _typed_dict_finding(m: Module, line: int, cls_fq: str, cls_name: str, bad_key: str, keys: set[str]) -> Finding:
+    hint = f"Keys: {', '.join(f'`{k}`' for k in sorted(keys))}." if keys else f"`{cls_name}` defines no keys."
+    if close := did_you_mean(bad_key, keys):
+        hint = f"{close} {hint}"
+    return finding("WC201", Severity.ERROR, m, line, f"`{cls_name}` has no key `{bad_key}`", hint, cls_fq)
+
+
+def bad_typed_dict_keys(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a constant string key that a project TypedDict does not define."""
+    idx = ctx.index
+    if not any(
+        base is not None and base.kind == "builtin" and base.fq in _DICT_BASES
+        for fq in idx.classes
+        for base in idx.class_bases(fq)
+    ):
+        return
+    keys_cache: dict[str, set[str] | None] = {}
+
+    def get_keys(cls_fq: str) -> set[str] | None:
+        if cls_fq not in keys_cache:
+            keys_cache[cls_fq] = _typed_dict_keys(idx, cls_fq)
+        return keys_cache[cls_fq]
+
+    def walk(node: ast.AST, m: Module, envs: list[tuple[str, dict[str, str]]]) -> Iterator[Finding]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for deco in node.decorator_list:
+                yield from walk(deco, m, envs)
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    yield from walk(default, m, envs)
+            inner = [*envs, ("function", local_types(node, node.body))]
+            for stmt in node.body:
+                yield from walk(stmt, m, inner)
+            return
+        if isinstance(node, ast.ClassDef):
+            for deco in node.decorator_list:
+                yield from walk(deco, m, envs)
+            for base in node.bases:
+                yield from walk(base, m, envs)
+            for kw in node.keywords:
+                yield from walk(kw.value, m, envs)
+            inner = [*envs, ("class", local_types(None, node.body))]
+            for stmt in node.body:
+                yield from walk(stmt, m, inner)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    yield from walk(default, m, envs)
+            params = {
+                a.arg: ""
+                for a in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    node.args.vararg,
+                    node.args.kwarg,
+                )
+                if a is not None
+            }
+            yield from walk(node.body, m, [*envs, ("function", params)])
+            return
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and isinstance(node.value, ast.Dict):
+            cls_fq = _resolve_typed_dict(idx, m, annotation_type(node.annotation), envs)
+            if cls_fq is not None and (keys := get_keys(cls_fq)) is not None:
+                cls_name = cls_fq.rsplit(".", 1)[-1]
+                for key in node.value.keys:
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and ctx.is_new_line(m, key.lineno)
+                        and key.value not in keys
+                    ):
+                        yield _typed_dict_finding(m, key.lineno, cls_fq, cls_name, key.value, keys)
+            yield from walk(node.value, m, envs)
+            return
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and ctx.is_new_line(m, node.lineno)
+        ):
+            cls_fq = _resolve_typed_dict(idx, m, _lookup_type(node.value.id, envs), envs)
+            if cls_fq is not None and (keys := get_keys(cls_fq)) is not None and node.slice.value not in keys:
+                cls_name = cls_fq.rsplit(".", 1)[-1]
+                yield _typed_dict_finding(m, node.lineno, cls_fq, cls_name, node.slice.value, keys)
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child, m, envs)
+
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or ":" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        mod_envs = [("module", local_types(None, tree.body))]
+        for stmt in tree.body:
+            yield from walk(stmt, m, mod_envs)
+
+
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx), bad_click_options(ctx)),
+    "WC201": lambda ctx: chain(
+        bad_calls(ctx),
+        bad_replace_calls(ctx),
+        bad_click_options(ctx),
+        bad_typed_dict_keys(ctx),
+    ),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }

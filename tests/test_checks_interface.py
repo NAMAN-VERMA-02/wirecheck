@@ -1599,3 +1599,122 @@ def test_wc201_click_group_command_and_imported_names(repo):
 def test_wc201_click_near_misses_stay_silent(repo, decorated):
     repo.write({"app/cli.py": f"import click\n\n\n{decorated}    return 1\n"})
     assert not findings_for(repo.check(), "WC201")
+
+
+# WC201: wrong key in a TypedDict ----------------------------------------------------
+TYPED_DICT_MODELS = """
+    from typing import TypedDict
+
+    from external import ExternalBase
+
+
+    class BaseMovie(TypedDict):
+        title: str
+
+
+    class Movie(BaseMovie):
+        year: int
+
+
+    class ExternalMovie(BaseMovie, ExternalBase):
+        rating: int
+"""
+
+
+def test_wc201_typed_dict_wrong_key_in_literal_and_subscript(tmp_path):
+    code = """
+        from typing import TypedDict
+
+
+        class Movie(TypedDict):
+            title: str
+
+
+        movie: Movie = {"titel": "Up"}
+        movie["titel"]
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    found = findings_for(repo.check(), "WC201")
+    assert [(f.line, f.message) for f in found] == [
+        (8, "`Movie` has no key `titel`"),
+        (9, "`Movie` has no key `titel`"),
+    ]
+    assert all("`title`" in f.hint for f in found)
+
+
+def test_wc201_typed_dict_subclass_reports_missing_key(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": TYPED_DICT_MODELS}).commit()
+    repo.write(
+        {
+            "app/use.py": """
+                from app.models import Movie
+
+                m: Movie = {"titel": "Up", "year": 2009}
+                m["titel"]
+            """
+        }
+    )
+    found = findings_for(repo.check(), "WC201")
+    assert [(f.line, f.message) for f in found] == [
+        (3, "`Movie` has no key `titel`"),
+        (4, "`Movie` has no key `titel`"),
+    ]
+    assert all("Did you mean `title`?" in f.hint for f in found)
+
+
+def test_wc201_typed_dict_unpack_still_checks_other_keys_and_typing_alias(tmp_path):
+    code = """
+        import typing
+
+
+        class Movie(typing.TypedDict):
+            title: str
+
+
+        def f(extra):
+            m: Movie = {
+                **extra,
+                "titel": "Up",
+            }
+            return m
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.line, f.message) == (11, "`Movie` has no key `titel`")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'm: Movie = {"title": "Up", "year": 2009}\n',
+        'm: Movie = {"title": "Up", "year": 2009}\nm["title"]\nm["year"]\n',
+        'def f(m: Movie):\n    return m.get("x")\n',
+        "def f(m: Movie, key: str):\n    return m[key]\n",
+        'def f(key: str):\n    m: Movie = {key: "Up"}\n    return m\n',
+        'def f(extra):\n    m: Movie = {"title": "Up", **extra}\n    return m\n',
+        'def f():\n    m: Movie = {"title": "Up"}\n    return m\n\ndef g():\n    return m["titel"]\n',
+        'class C:\n    m: Movie = {"title": "Up"}\n\n    def method(self):\n        return m["titel"]\n',
+        'def f(other):\n    m: Movie = {"title": "Up"}\n    m = other\n    return m["titel"]\n',
+        'def f(m: ExternalMovie):\n    return m["unknown"]\n',
+        'm: ExternalMovie = {"unknown": 1}\n',
+        'def f(movie: Movie):\n    class C:\n        other = 1\n    return movie["title"]\n',
+    ],
+    ids=[
+        "valid-literal",
+        "valid-subscript-and-inherited-key",
+        "dict-get",
+        "dynamic-subscript-key",
+        "dynamic-literal-key",
+        "dict-unpack",
+        "scope-does-not-leak-to-sibling-func",
+        "class-scope-does-not-leak-to-method",
+        "reassigned-variable-subscript",
+        "external-base-subscript",
+        "external-base-literal",
+        "valid-param-subscript",
+    ],
+)
+def test_wc201_typed_dict_near_misses_stay_silent(tmp_path, body):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": TYPED_DICT_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import ExternalMovie, Movie\n\n{body}"})
+    assert not findings_for(repo.check(), "WC201")
