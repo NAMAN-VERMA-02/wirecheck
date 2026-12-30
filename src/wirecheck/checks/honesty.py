@@ -668,28 +668,59 @@ def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
             yield no, known
 
 
+_OTHER_CI_FILES = (".gitlab-ci.yml", "azure-pipelines.yml")
+_TEST_HINT = re.compile(r"(?<![a-z0-9])(?:pytest|unittest|tests?)(?![a-z0-9])", re.IGNORECASE)
+_LOCAL_ACTION = re.compile(r"(?:^|[\s{,])uses:\s*['\"]?\s*\./")
+_DYNAMIC_RUN = re.compile(r"(?:^|[\s{,])run:\s*['\"]?\s*\$\{\{")
+
+
+def _workflow_may_run_tests(text: str) -> bool:
+    if any(_workflow_test_steps(text)) or _REUSABLE_WORKFLOW.search(text):
+        return True
+    for raw in text.splitlines():
+        line = _strip_recipe_comment(raw).strip()
+        # A bare job/key named test is not evidence that anything runs.
+        if not line or line.endswith(":"):
+            continue
+        if _TEST_HINT.search(line) or _LOCAL_ACTION.search(line) or _DYNAMIC_RUN.search(line):
+            return True
+    return False
+
+
 def _current_workflows(ctx: CheckContext) -> list[str] | None:
-    """Read all current workflows, including unchanged ones, from the selected tree."""
+    """Read current workflows; return None if another CI system may run tests."""
     root = ctx.changes.root
     if root is None:
         return None
     try:
         if ctx.changes.staged:
-            tree = gitdiff.StagedTree.load(root, ".github/workflows")
+            tree = gitdiff.StagedTree.load(root, ".github/workflows", *_OTHER_CI_FILES)
+            if any(path in tree.blobs for path in _OTHER_CI_FILES):
+                return None
             paths = [p for p in tree.blobs if gitdiff.is_workflow(p)]
             return list(tree.read(paths).values())
         listed = gitdiff._git(
-            root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".github/workflows"
+            root,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".github/workflows",
+            *_OTHER_CI_FILES,
         )
         paths = {p.decode("utf-8", "surrogateescape") for p in listed.split(b"\0") if p}
         texts = []
         for path in sorted(paths):
-            if not gitdiff.is_workflow(path):
+            if not gitdiff.is_workflow(path) and path not in _OTHER_CI_FILES:
                 continue
             file = root / path
             if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
                 return None
             if file.is_file():
+                if path in _OTHER_CI_FILES:
+                    return None
                 texts.append(gitdiff.decode_text(file.read_bytes()))
         return texts
     except (OSError, gitdiff.GitError, ValueError):
@@ -715,7 +746,7 @@ def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
         return
     # A test that moved to any other job/workflow is fine. If a script may run
     # tests, or a reusable workflow does opaque work, stay silent.
-    if any(any(_workflow_test_steps(text)) or _REUSABLE_WORKFLOW.search(text) for text in current):
+    if any(_workflow_may_run_tests(text) for text in current):
         return
 
     for path, old_path, no in candidates:

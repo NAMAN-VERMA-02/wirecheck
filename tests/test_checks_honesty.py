@@ -2216,3 +2216,55 @@ def test_wc403_workflow_moved_out_of_actions_directory(repo):
     repo.git("mv", ".github/workflows/ci.yml", "ci.yml")
     (f,) = findings_for(repo.check(), "WC403")
     assert f.path == ".github/workflows/ci.yml"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "    steps:\n      - uses: ./.github/actions/check",
+        "    steps:\n      - uses: some/pytest-action@v1",
+        "    steps:\n      - run: ${{ matrix.cmd }}",
+        "    steps: [{run: pytest}]",
+        "    env:\n      CIBW_TEST_COMMAND: pytest\n    steps:\n      - run: cibuildwheel",
+    ],
+)
+def test_wc403_review_opaque_workflow_replacement(repo, replacement):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(
+        {
+            ".github/workflows/ci.yml": "name: ci\non: [push]\njobs:\n  checks:\n"
+            "    runs-on: ubuntu-latest\n" + replacement + "\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("path", [".gitlab-ci.yml", "azure-pipelines.yml"])
+def test_wc403_review_alternative_ci(repo, path):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.delete(".github/workflows/ci.yml")
+    repo.write({path: "checks:\n  script: pytest\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_review_comment_is_not_evidence(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow("      - run: pip install . # pytest\n      # run: pytest"))
+    assert findings_for(repo.check(), "WC403")
+
+
+def test_wc403_review_alternative_ci_staged_only(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.delete(".github/workflows/ci.yml")
+    repo.write({".gitlab-ci.yml": "checks:\n  script: pytest\n"})
+    repo.git("add", "-A")
+    repo.delete(".gitlab-ci.yml")
+    assert not findings_for(repo.check(staged=True), "WC403")
+
+
+def test_wc403_review_unstaged_alternative_ci_does_not_hide_warning(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.delete(".github/workflows/ci.yml")
+    repo.git("add", "-A")
+    repo.write({"azure-pipelines.yml": "steps:\n  - script: pytest\n"})
+    assert findings_for(repo.check(staged=True), "WC403")
