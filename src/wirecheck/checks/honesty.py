@@ -660,7 +660,7 @@ def _is_suppressed_wc403(text: str, line_no: int) -> bool:
     return bool(ignore and _ignored_rules(ignore[1]) & {"*", "WC403"})
 
 
-def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
+def _ini_addopts(text: str, filename: str, key: str = "addopts") -> tuple[str, int] | None:
     target_section = "tool:pytest" if filename == "setup.cfg" else "pytest"
     section = ""
     lines = text.splitlines()
@@ -673,7 +673,7 @@ def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
             continue
         if section != target_section:
             continue
-        if match := re.match(r"^addopts\s*[:=]\s*(.*)$", stripped, re.IGNORECASE):
+        if match := re.match(rf"^{re.escape(key)}\s*[:=]\s*(.*)$", stripped, re.IGNORECASE):
             parts = [match.group(1).strip()]
             j = idx + 1
             while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
@@ -685,12 +685,12 @@ def _ini_addopts(text: str, filename: str) -> tuple[str, int] | None:
     return None
 
 
-def _toml_addopts(text: str) -> tuple[list[str], int] | None:
+def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | None:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("addopts")
+    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get(key)
     if isinstance(raw, str):
         tokens = _split_addopts(raw)
     elif isinstance(raw, list):
@@ -704,7 +704,7 @@ def _toml_addopts(text: str) -> tuple[list[str], int] | None:
         if stripped.startswith("[") and "]" in stripped:
             in_section = stripped[1 : stripped.index("]")].strip() == "tool.pytest.ini_options"
             continue
-        if in_section and re.match(r"^addopts\s*=", stripped):
+        if in_section and re.match(rf"^{re.escape(key)}\s*=", stripped):
             line_no = idx
             break
     return tokens, line_no
@@ -783,6 +783,66 @@ def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
     return entries
 
 
+def _pytest_testpaths(text: str, filename: str) -> tuple[list[str], int] | None:
+    if filename == "pyproject.toml":
+        return _toml_addopts(text, "testpaths")
+    parsed = _ini_addopts(text, filename, "testpaths")
+    if parsed is None:
+        return None
+    raw, line_no = parsed
+    return _split_addopts(raw), line_no
+
+
+def _covered_by_testpaths(path: PurePosixPath, folders: list[str]) -> bool:
+    """`path` is relative to the settings file, as the entries are. An entry may be a glob."""
+    for folder in map(PurePosixPath, folders):
+        if any(
+            len(part.parts) == len(folder.parts) and (not folder.parts or part.match(str(folder)))
+            for part in (path, *path.parents)
+        ):
+            return True
+    return False
+
+
+def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_text: str) -> Iterator[Finding]:
+    name = PurePosixPath(path).name
+    old = _pytest_testpaths(old_text, name)
+    new = _pytest_testpaths(new_text, name)
+    if old is None or new is None:
+        return
+
+    old_paths, _ = old
+    new_paths, line_no = new
+    if not old_paths or not new_paths or _is_suppressed_wc403(new_text, line_no):
+        return
+    if any("**" in entry or ".." in entry for entry in (*old_paths, *new_paths)):
+        return
+
+    root = PurePosixPath(path).parent
+    excluded = []
+    for module in ctx.index.modules.values():
+        test_path = PurePosixPath(module.path)
+        if test_path.suffix != ".py" or not _is_test_file(module.path) or not test_path.is_relative_to(root):
+            continue
+        test_path = test_path.relative_to(root)
+        if _covered_by_testpaths(test_path, old_paths) and not _covered_by_testpaths(test_path, new_paths):
+            excluded.append(module.path)
+
+    if excluded:
+        excluded.sort()
+        preview = ", ".join(excluded[:3])
+        if len(excluded) > 3:
+            preview += ", ..."
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path,
+            line_no,
+            f"pytest `testpaths` now excludes existing tests ({preview})",
+            "Keep existing test files covered by pytest testpaths.",
+        )
+
+
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
@@ -790,6 +850,9 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
         if new_text is None:
             continue
         old_text = _read_text(ctx, path, base=True) or ""
+
+        if name in _PYTEST_INI_FILES or name == "pyproject.toml":
+            yield from _pytest_testpaths_weakened(ctx, path, old_text, new_text)
 
         if name in _PYTEST_INI_FILES:
             new_parsed = _ini_addopts(new_text, name)
@@ -908,49 +971,78 @@ def _extract_cov_fail_under(tokens: list[str]) -> float | None:
     return result
 
 
+def _coverage_limits(name: str, text: str) -> dict[str, tuple[float, int]]:
+    limits = {}
+    if name == "pyproject.toml":
+        report = _toml_fail_under(text)
+        opts = _toml_addopts(text)
+    else:
+        report = _ini_fail_under(text, name) if name in (".coveragerc", "setup.cfg") else None
+        ini = _ini_addopts(text, name) if name in _PYTEST_INI_FILES else None
+        opts = (_split_addopts(ini[0]), ini[1]) if ini else None
+    if report:
+        limits["`fail_under`"] = report
+    if opts and (limit := _extract_cov_fail_under(opts[0])) is not None:
+        limits["`--cov-fail-under`"] = (limit, opts[1])
+    return limits
+
+
+def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[float]:
+    """Look for replacement limits within this project and its CI, including unchanged files."""
+    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, ".coveragerc", "pyproject.toml")}
+    tree = ctx.index.staged_tree
+    if tree is not None:
+        paths.update(p for p in tree.blobs if gitdiff.is_workflow(p))
+        sources = tree.read(paths)
+    else:
+        root = ctx.index.root
+        paths.update(p.relative_to(root).as_posix() for p in (root / ".github/workflows").glob("*.y*ml"))
+        sources = {
+            p: _read_text(ctx, p, base=False) or ""
+            for p in paths
+            if ctx.index.has_file(p)
+            and not (root / p).is_symlink()
+            and (root / p).resolve().is_relative_to(root.resolve())
+        }
+    for path, text in sources.items():
+        if gitdiff.is_workflow(path):
+            for line in text.splitlines():
+                command = line.split("#", 1)[0]
+                if "--cov-fail-under" in command and _runs_tests(command):
+                    value = _extract_cov_fail_under(_split_addopts(command))
+                    if value is not None:
+                        yield value
+        else:
+            for value, _ in _coverage_limits(PurePosixPath(path).name, text).values():
+                yield value
+
+
 def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: coverage fail_under / --cov-fail-under lowered or removed."""
-    paths = sorted(set(ctx.changes.added_lines) | set(ctx.changes.base_sources))
-    for path in paths:
+    for path in sorted(ctx.changes.base_sources):
+        if not gitdiff.is_pytest_settings(path):
+            continue
+        folder = PurePosixPath(path).parent
+        tree = ctx.index.staged_tree
+        if folder != PurePosixPath(".") and path in ctx.changes.deleted_files:
+            if tree is not None:
+                if str(folder) not in tree.directories:
+                    continue
+            else:
+                directory = ctx.index.root / folder
+                if not directory.is_dir() or not any(directory.iterdir()):
+                    continue
         name = PurePosixPath(path).name
-        if name not in _PYTEST_INI_FILES and name not in ("pyproject.toml", ".coveragerc"):
-            continue
         old_text = _read_text(ctx, path, base=True)
-        if old_text is None:
+        if not old_text:
             continue
-        new_text = _read_text(ctx, path, base=False) or ""
-
-        checks: list[tuple[str, tuple[float, int] | None, tuple[float, int] | None]] = []
-        if name == "pyproject.toml":
-            checks.append(("`fail_under`", _toml_fail_under(old_text), _toml_fail_under(new_text)))
-            old_opts = _toml_addopts(old_text)
-            new_opts = _toml_addopts(new_text)
-            old_cov = _extract_cov_fail_under(old_opts[0]) if old_opts else None
-            new_cov = _extract_cov_fail_under(new_opts[0]) if new_opts else None
-            checks.append((
-                "`--cov-fail-under`",
-                (old_cov, old_opts[1]) if old_cov is not None and old_opts else None,
-                (new_cov, new_opts[1]) if new_cov is not None and new_opts else None,
-            ))
-        elif name in (".coveragerc", "setup.cfg"):
-            checks.append(("`fail_under`", _ini_fail_under(old_text, name), _ini_fail_under(new_text, name)))
-
-        if name in _PYTEST_INI_FILES:
-            old_ini = _ini_addopts(old_text, name)
-            new_ini = _ini_addopts(new_text, name)
-            old_cov = _extract_cov_fail_under(_split_addopts(old_ini[0])) if old_ini else None
-            new_cov = _extract_cov_fail_under(_split_addopts(new_ini[0])) if new_ini else None
-            checks.append((
-                "`--cov-fail-under`",
-                (old_cov, old_ini[1]) if old_cov is not None and old_ini else None,
-                (new_cov, new_ini[1]) if new_cov is not None and new_ini else None,
-            ))
-
-        for label, old_pair, new_pair in checks:
-            if old_pair is None:
-                continue
-            old_val, old_line = old_pair
+        new_text = "" if path in ctx.changes.deleted_files else _read_text(ctx, path, base=False) or ""
+        current = _coverage_limits(name, new_text)
+        for label, (old_val, old_line) in _coverage_limits(name, old_text).items():
+            new_pair = current.get(label)
             if new_pair is None:
+                if any(limit >= old_val for limit in _remaining_limits(ctx, folder)):
+                    continue
                 line_no = old_line if new_text else 1
                 if _is_suppressed_wc403(new_text, line_no):
                     continue

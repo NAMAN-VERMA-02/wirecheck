@@ -176,6 +176,7 @@ def _check_claims(
     if transcript is not None:
         try:
             final, edits, ev.test_runs, ev.check_runs = claims.read_task(transcript)
+            ev.git_runs = claims.read_git_runs(transcript)
         except OSError as exc:
             raise ValueError(f"cannot read transcript {transcript}: {exc}") from exc
         if report is None:
@@ -313,7 +314,7 @@ def run_check(
         changes,
         added_lines={p: v for p, v in changes.added_lines.items() if kept(p)},
         new_files={p for p in changes.new_files if kept(p)},
-        deleted_files={p for p in changes.deleted_files if p.endswith(".py")},
+        deleted_files={p for p in changes.deleted_files if p.endswith(".py") or gitdiff.is_pytest_settings(p)},
         renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
         base_sources={p: v for p, v in changes.base_sources.items() if kept(p)},
         current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},

@@ -2070,6 +2070,56 @@ def test_wc403_recipe_inline_comment_is_quiet(repo, path):
     assert not findings_for(repo.check(), "WC403")
 
 
+@pytest.mark.parametrize(
+    ("old_paths", "new_paths", "test_file", "expected"),
+    [
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/integration/test_api.py", True),
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/unit/test_api.py", False),
+        ('["custom_tests/unit"]', '["custom_tests"]', "custom_tests/unit/test_api.py", False),
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/docs/README.md", False),
+        ('["custom_tests/unit"]', '["custom_tests/unit", "custom_tests/api"]', "custom_tests/unit/test_api.py", False),
+    ],
+)
+def test_wc403_pytest_testpaths_narrowing(repo, old_paths, new_paths, test_file, expected):
+    repo.write(
+        {
+            "pyproject.toml": f"[tool.pytest.ini_options]\ntestpaths = {old_paths}\n",
+            test_file: "def test_example():\n    assert True\n",
+        }
+    ).commit()
+    repo.write(
+        {
+            "pyproject.toml": f"[tool.pytest.ini_options]\ntestpaths = {new_paths}\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert bool(found) == expected
+
+
+@pytest.mark.parametrize(
+    ("folder", "old_paths", "new_paths", "expected"),
+    [
+        ("", '["checks"]', '["checks/*"]', False),
+        ("", '["checks/*"]', '["checks/unit"]', True),
+        ("pkg/", '["checks"]', '["checks/unit"]', True),
+        ("pkg/", '["other"]', '["checks"]', False),
+    ],
+)
+def test_wc403_testpaths_globs_and_subprojects(repo, folder, old_paths, new_paths, expected):
+    settings = "[tool.pytest.ini_options]\ntestpaths = {}\n"
+    test = "def test_example():\n    assert True\n"
+    repo.write(
+        {
+            f"{folder}pyproject.toml": settings.format(old_paths),
+            f"{folder}checks/unit/test_a.py": test,
+            f"{folder}checks/api/test_b.py": test,
+            "other/test_root.py": test,
+        }
+    ).commit()
+    repo.write({f"{folder}pyproject.toml": settings.format(new_paths)})
+    assert bool(findings_for(repo.check(), "WC403")) == expected
+
+
 def test_wc403_coverage_fail_under_lowered_pyproject(repo):
     repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
     repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 40\n"})
@@ -2113,3 +2163,62 @@ def test_wc403_cov_fail_under_in_pytest_addopts(repo):
     found = findings_for(repo.check(), "WC403")
     assert len(found) == 1
     assert "90" in found[0].message and "60" in found[0].message
+
+
+@pytest.mark.parametrize(
+    ("source", "before", "target", "after"),
+    [
+        (".coveragerc", "[report]\nfail_under = 90\n", "pyproject.toml", "[tool.coverage.report]\nfail_under = 90\n"),
+        ("setup.cfg", "[coverage:report]\nfail_under = 90\n", ".coveragerc", "[report]\nfail_under = 95\n"),
+        (
+            "pytest.ini",
+            "[pytest]\naddopts = --cov-fail-under=90\n",
+            ".github/workflows/check.yml",
+            "steps:\n  - run: pytest --cov-fail-under=90\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts = --cov-fail-under 90\n",
+            "setup.cfg",
+            "[coverage:report]\nfail_under = 90\n",
+        ),
+    ],
+)
+def test_wc403_coverage_moved(repo, source, before, target, after):
+    repo.write({source: before}).commit()
+    repo.delete(source).write({target: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_deleted_coverage_file(repo):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc")
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "removed" in found[0].message
+
+
+def test_wc403_deleted_subproject(repo):
+    repo.write({"pkg/pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n", "pkg/app.py": "x = 1\n"}).commit()
+    repo.delete("pkg/pyproject.toml", "pkg/app.py")
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_uses_staged_replacement(repo):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc").write({"pytest.ini": "[pytest]\naddopts = --cov-fail-under 90\n"})
+    repo.git("add", "-A")
+    repo.write({"pytest.ini": "[pytest]\naddopts = --cov-fail-under 40\n"})
+    assert not findings_for(repo.check(staged=True), "WC403")
+    assert len(findings_for(repo.check(), "WC403")) == 1
+
+
+def test_wc403_coverage_unchanged_workflow(repo):
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 90\n",
+            ".github/workflows/check.yaml": "steps:\n  - run: python -m pytest --cov-fail-under 90\n",
+        }
+    ).commit()
+    repo.delete(".coveragerc")
+    assert not findings_for(repo.check(), "WC403")

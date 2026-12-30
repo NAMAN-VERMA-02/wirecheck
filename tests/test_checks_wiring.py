@@ -300,6 +300,92 @@ def test_wc303_silent_once_registered(repo):
     assert not findings_for(repo.check(), "WC303")
 
 
+def test_wc303_silent_for_route_different_methods_and_kwargs(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.route("/c", methods=["GET"])
+                def get_c():
+                    return "get"
+
+                @app.route("/c", methods=["POST"])
+                def post_c():
+                    return "post"
+
+                @app.get("/h", host="a.example.com")
+                def h_a():
+                    return "a"
+
+                @app.get("/h", host="b.example.com")
+                def h_b():
+                    return "b"
+
+                @app.get("/v")
+                @version(1)
+                def v1():
+                    return "1"
+
+                @app.get("/v")
+                @version(2)
+                def v2():
+                    return "2"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_silent_for_branches_factories_reassignment_and_non_router(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                if True:
+                    @app.get("/branch")
+                    def branch_a():
+                        return "a"
+                else:
+                    @app.get("/branch")
+                    def branch_b():
+                        return "b"
+
+                def factory_one():
+                    app = FastAPI()
+                    @app.get("/f")
+                    def f1():
+                        return 1
+
+                def factory_two():
+                    app = FastAPI()
+                    @app.get("/f")
+                    def f2():
+                        return 2
+
+                app = FastAPI()
+                @app.get("/reassigned")
+                def r1():
+                    return 1
+
+                app = FastAPI()
+                @app.get("/reassigned")
+                def r2():
+                    return 2
+
+                cli = CustomCli()
+                @cli.get("/cmd")
+                def c1():
+                    return 1
+
+                @cli.get("/cmd")
+                def c2():
+                    return 2
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
 # WC304 ------------------------------------------------------------------------------
 def test_wc304_co_change_partner_missed(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": "A = 0\n", "app/schema.py": "S = 0\n"})
@@ -571,4 +657,58 @@ def test_wc303_silent_for_private_or_directly_used_helper(repo):
             "app/handlers/create.py": "from app.handlers.helpers import util2\n\ndef handle(): return util2()\n",
         }
     )
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_duplicate_route_same_method_and_path(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                @app.get("/cart")
+                def show_cart():
+                    return "show_cart"
+            """),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "show_cart" in f.message and "cart" in f.message
+
+
+def test_wc303_silent_for_different_methods_or_non_string_path(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                CART_PATH = "/cart"
+
+                @app.get("/cart")
+                def get_cart():
+                    return "get"
+
+                @app.post("/cart")
+                def post_cart():
+                    return "post"
+
+                @app.get(CART_PATH)
+                def dynamic_cart():
+                    return "dyn"
+
+                @app.get(CART_PATH)
+                def dynamic_cart_2():
+                    return "dyn2"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_old_duplicate_route_stays_silent_when_the_function_line_changes(repo):
+    routes = '@app.get("/cart")\ndef cart(): ...\n\n\n@app.get("/cart")\ndef show_cart(): ...\n'
+    repo.write({"app/web.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n" + routes}).commit("old duplicate")
+    repo.write({"app/web.py": (repo.root / "app/web.py").read_text().replace("def show_cart()", "def show_cart(q)")})
     assert not findings_for(repo.check(), "WC303")
