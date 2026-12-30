@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import shlex
+import symtable
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
@@ -1134,6 +1135,112 @@ def _new_coverage_exclusions(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _test_assertion_counts(ctx: CheckContext, m: Module, path: str, *, base: bool) -> dict[str, tuple[int, int, int]]:
+    """Count assertions in a test and in unambiguous, directly called module helpers.
+
+    Resolve names in the same revision as the test, and never recurse through a
+    helper, follow imports, or infer dispatch through an attribute. Use the normal
+    assertion facts so trivial and swallowed checks do not earn extra credit.
+    """
+    tests = _test_symbols(m)
+    counts = {q: (s.test_asserts, s.test_exact_asserts, s.test_weak_asserts) for q, s in tests.items()}
+    if not tests or not any(s.kind == "function" and s.test_asserts < 0 for s in m.top_level()):
+        return counts
+    source = _read_text(ctx, path, base=base)
+    if source is None:
+        return counts
+    try:
+        tree = ast.parse(source)
+        scope = symtable.symtable(source, m.path, "exec")
+    except (SyntaxError, ValueError):
+        return counts
+
+    # A name reassigned at module level, imported, or defined more than once is
+    # not a statically known helper. Function-local shadowing is checked below.
+    rebound = {
+        sub.id
+        for sub in pyfacts._walk_own(tree.body)
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del))
+    }
+    for sub in pyfacts._walk_own(tree.body):
+        if isinstance(sub, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and sub.name:
+            rebound.add(sub.name)
+        elif isinstance(sub, ast.MatchMapping) and sub.rest:
+            rebound.add(sub.rest)
+    helpers = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("test"):
+            continue
+        binding = scope.lookup(node.name)
+        if node.name in rebound or binding.is_imported() or len(binding.get_namespaces()) != 1 or node.decorator_list:
+            continue
+        if pyfacts.is_generator(node):
+            continue  # calling a generator does not execute its body
+        total, _, exact, weak = pyfacts.test_facts(node)
+        helpers[node.name] = (node, (total, exact, weak))
+    if not helpers:
+        return counts
+
+    # Match each collected function/method by its definition line, including
+    # files with duplicate test names (the parser keeps the last definition).
+    tables = {}
+    pending = list(scope.get_children())
+    while pending:
+        table = pending.pop()
+        if table.get_type() == "function":
+            tables[table.get_lineno(), table.get_name()] = table
+        pending.extend(table.get_children())
+    nodes = {n.lineno: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for qual, sym in tests.items():
+        node = nodes.get(sym.line)
+        table = tables.get((sym.line, sym.name))
+        if node is None or table is None:
+            continue
+        own = list(pyfacts._walk_own(node.body))
+        awaited = {id(sub.value) for sub in own if isinstance(sub, ast.Await)}
+        # Comprehensions can introduce their own bindings or defer execution.
+        # A statically unreachable branch likewise does not call its helper.
+        excluded = set()
+        for sub in own:
+            if isinstance(sub, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                excluded.update(id(child) for child in ast.walk(sub))
+            elif isinstance(sub, ast.If) and isinstance(sub.test, ast.Constant):
+                skipped = sub.orelse if sub.test.value else sub.body
+                excluded.update(id(child) for stmt in skipped for child in ast.walk(stmt))
+            elif isinstance(sub, ast.While) and isinstance(sub.test, ast.Constant) and not sub.test.value:
+                excluded.update(id(child) for stmt in sub.body for child in ast.walk(stmt))
+            elif isinstance(sub, ast.IfExp) and isinstance(sub.test, ast.Constant):
+                excluded.update(id(child) for child in ast.walk(sub.orelse if sub.test.value else sub.body))
+            elif isinstance(sub, ast.BoolOp):
+                for i, value in enumerate(sub.values):
+                    if isinstance(value, ast.Constant) and bool(value.value) == isinstance(sub.op, ast.Or):
+                        excluded.update(id(child) for later in sub.values[i + 1 :] for child in ast.walk(later))
+                        break
+            elif isinstance(sub, ast.AnnAssign):
+                # Local variable annotations are not evaluated at runtime.
+                excluded.update(id(child) for child in ast.walk(sub.annotation))
+        calls = {}
+        for sub in own:
+            if not isinstance(sub, ast.Call) or not isinstance(sub.func, ast.Name) or sub.func.id not in helpers:
+                continue
+            name = sub.func.id
+            if name not in table.get_identifiers():
+                continue
+            binding = table.lookup(name)
+            if not binding.is_global() or binding.is_assigned():
+                continue
+            helper, facts = helpers[name]
+            if id(sub) in excluded or (isinstance(helper, ast.AsyncFunctionDef) and id(sub) not in awaited):
+                # Also override the heuristic for a known assert-named helper.
+                calls[id(sub)] = (0, 0, 0)
+            else:
+                calls[id(sub)] = facts
+        if calls:
+            total, _, exact, weak = pyfacts.test_facts(node, calls)
+            counts[qual] = total, exact, weak
+    return counts
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -1244,6 +1351,8 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        before_assertions = _test_assertion_counts(ctx, base, m.path, base=True)
+        after_assertions = _test_assertion_counts(ctx, m, m.path, base=False)
         gone = []
         for qual, old in before.items():
             new = after.get(qual)
@@ -1294,22 +1403,20 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     "Fix the code so the test passes instead of skipping it.",
                     qual,
                 )
-            if old.test_asserts > new.test_asserts and (qual not in hiding or new.test_asserts == 0):
-                sev = Severity.ERROR if new.test_asserts == 0 and not source_removed else Severity.WARNING
+            old_count, old_exact, old_weak = before_assertions[qual]
+            new_count, new_exact, new_weak = after_assertions[qual]
+            if old_count > new_count and (qual not in hiding or new_count == 0):
+                sev = Severity.ERROR if new_count == 0 and not source_removed else Severity.WARNING
                 yield finding(
                     "WC403",
                     sev,
                     m,
                     new.line,
-                    f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
+                    f"test `{qual}` lost assertions ({old_count} -> {new_count})",
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
                     qual,
                 )
-            elif (
-                old.test_exact_asserts > new.test_exact_asserts
-                and new.test_weak_asserts > old.test_weak_asserts
-                and new.test_asserts >= old.test_asserts
-            ):
+            elif old_exact > new_exact and new_weak > old_weak and new_count >= old_count:
                 yield finding(
                     "WC403",
                     Severity.WARNING,
