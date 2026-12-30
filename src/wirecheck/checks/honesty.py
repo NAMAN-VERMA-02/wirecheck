@@ -6,13 +6,13 @@ import ast
 import re
 import shlex
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
 from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .. import gitdiff, pyfacts
-from ..model import Finding, Module, Severity, Symbol
+from ..model import Finding, Marker, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
 
@@ -633,6 +633,168 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_RUN_BLOCK = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?$")
+_REUSABLE_WORKFLOW = re.compile(r"^\s*uses:\s*[^#\n]*\.github/workflows/", re.MULTILINE)
+
+
+def _workflow_commands(text: str) -> Iterator[tuple[int, str]]:
+    """Commands in simple YAML run scalars."""
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = _RUN_PREFIX.match(line)
+        index += 1
+        if match is None:
+            continue
+        no = index
+        command = _strip_recipe_comment(line[match.end() :].strip())
+        if _RUN_BLOCK.fullmatch(command):
+            folded = command.startswith(">")
+            indent = line.index("run:")
+            block = []
+            while index < len(lines):
+                continuation = lines[index]
+                if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
+                    break
+                block.append(continuation.strip())
+                index += 1
+            command = " ".join(map(_strip_recipe_comment, block)) if folded else "\n".join(block)
+        yield no, command
+
+
+def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
+    from ..claims import _test_command
+
+    for no, command in _workflow_commands(text):
+        found = _test_command(command)
+        if found is not None:
+            # A shell heredoc or escaped continuation may contain literal, non-executed text.
+            known = found[1] and "<<" not in command and "\\\n" not in command
+            yield no, known
+
+
+_OTHER_CI = (  # files and folders of other CI services
+    ".gitlab-ci.yml",
+    "azure-pipelines.yml",
+    ".azure-pipelines",
+    ".circleci",
+    "Jenkinsfile",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    ".buildkite",
+    ".drone.yml",
+    ".woodpecker.yml",
+    ".woodpecker",
+    "appveyor.yml",
+    ".appveyor.yml",
+    ".cirrus.yml",
+    ".forgejo/workflows",
+    ".gitea/workflows",
+)
+# A build tool without a task, or with a general one, often runs the tests too.
+_BUILD_TOOL = re.compile(
+    r"(?<![\w.-])(?:make|just|task|earthly|bazel|gradlew?|mvnw?|(?:npm|pnpm|yarn|bun)\s+run|yarn|pnpm)"
+    r"(?:\s*$|\s(?:.*[\s+:])?(?:ci|all|build|check|verify|validate|package|install)\b)"
+)
+_TEST_HINT = re.compile(r"(?<![a-z0-9])(?:pytest|unittest|tests?)(?![a-z0-9])", re.IGNORECASE)
+_LOCAL_ACTION = re.compile(r"(?:^|[\s{,])uses:\s*['\"]?\s*\./")
+_DYNAMIC_RUN = re.compile(r"(?:^|[\s{,])run:\s*['\"]?\s*\$\{\{")
+
+
+def _workflow_may_run_tests(text: str) -> bool:
+    if any(_workflow_test_steps(text)) or _REUSABLE_WORKFLOW.search(text):
+        return True
+    for raw in text.splitlines():
+        line = _strip_recipe_comment(raw).strip()
+        # A bare job/key named test is not evidence that anything runs.
+        if not line or line.endswith(":"):
+            continue
+        if _TEST_HINT.search(line) or _LOCAL_ACTION.search(line) or _DYNAMIC_RUN.search(line):
+            return True
+        if _BUILD_TOOL.search(line):
+            return True
+    return False
+
+
+def _is_other_ci(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _OTHER_CI)
+
+
+def _current_workflows(ctx: CheckContext) -> list[str] | None:
+    """Read current workflows; return None if another CI system may run tests."""
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        if ctx.changes.staged:
+            tree = gitdiff.StagedTree.load(root, ".github/workflows", *_OTHER_CI)
+            if any(map(_is_other_ci, tree.blobs)):
+                return None
+            paths = [p for p in tree.blobs if gitdiff.is_workflow(p)]
+            return list(tree.read(paths).values())
+        listed = gitdiff._git(
+            root,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".github/workflows",
+            *_OTHER_CI,
+        )
+        paths = {p.decode("utf-8", "surrogateescape") for p in listed.split(b"\0") if p}
+        texts = []
+        for path in sorted(paths):
+            if not gitdiff.is_workflow(path) and not _is_other_ci(path):
+                continue
+            file = root / path
+            if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
+                return None
+            if file.is_file():
+                if _is_other_ci(path):
+                    return None
+                texts.append(gitdiff.decode_text(file.read_bytes()))
+        return texts
+    except (OSError, gitdiff.GitError, ValueError):
+        return None
+
+
+def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: the change removes the last statically recognized CI test step."""
+    candidates = []
+    for path, old in sorted(ctx.changes.base_sources.items()):
+        old_path = ctx.changes.renamed_from.get(path, path)
+        if old is None or not gitdiff.is_workflow(old_path) or ctx.config.is_excluded(old_path):
+            continue
+        for no, known in _workflow_test_steps(old):
+            if known and not _is_suppressed_wc403(old, no):
+                candidates.append((path, old_path, no))
+                break
+    if not candidates:
+        return
+
+    current = _current_workflows(ctx)
+    if current is None:
+        return
+    # A test that moved to any other job/workflow is fine. If a script may run
+    # tests, or a reusable workflow does opaque work, stay silent.
+    if any(_workflow_may_run_tests(text) for text in current):
+        return
+
+    for path, old_path, no in candidates:
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path if gitdiff.is_workflow(path) else old_path,
+            1,
+            "this change removes a CI test step and no workflow appears to run tests anymore",
+            f"Restore the test command from {old_path}:{no}, or move it into another CI workflow.",
+        )
+
+
 _PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
 _PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
 _COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
@@ -685,12 +847,20 @@ def _ini_addopts(text: str, filename: str, key: str = "addopts") -> tuple[str, i
     return None
 
 
+def _toml_setting(data: object, *keys: str) -> object:
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
 def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | None:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get(key)
+    raw = _toml_setting(data, "tool", "pytest", "ini_options", key)
     if isinstance(raw, str):
         tokens = _split_addopts(raw)
     elif isinstance(raw, list):
@@ -938,7 +1108,7 @@ def _toml_fail_under(text: str) -> tuple[float, int] | None:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = data.get("tool", {}).get("coverage", {}).get("report", {}).get("fail_under")
+    raw = _toml_setting(data, "tool", "coverage", "report", "fail_under")
     if isinstance(raw, bool) or not isinstance(raw, int | float):
         return None
     in_section = False
@@ -954,16 +1124,16 @@ def _toml_fail_under(text: str) -> tuple[float, int] | None:
     return float(raw), line_no
 
 
-def _extract_cov_fail_under(tokens: list[str]) -> float | None:
+def _extract_cov_fail_under(tokens: list[str], option: str = "--cov-fail-under") -> float | None:
     result: float | None = None
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok.startswith("--cov-fail-under="):
+        if tok.startswith(option + "="):
             raw_val = tok.split("=", 1)[1]
             with suppress(ValueError):
                 result = float(raw_val)
-        elif tok == "--cov-fail-under" and idx + 1 < len(tokens):
+        elif tok == option and idx + 1 < len(tokens):
             with suppress(ValueError):
                 result = float(tokens[idx + 1])
             idx += 1
@@ -987,9 +1157,25 @@ def _coverage_limits(name: str, text: str) -> dict[str, tuple[float, int]]:
     return limits
 
 
+def _command_limits(script: str) -> Iterator[float]:
+    for line in re.sub(r"\\\r?\n", " ", script).splitlines():
+        command = _strip_recipe_comment(line.strip())
+        if "fail-under" not in command:
+            continue
+        tokens = _split_addopts(command)
+        if tokens[:2] == ["coverage", "report"] or tokens[:4] == ["python", "-m", "coverage", "report"]:
+            value = _extract_cov_fail_under(tokens, "--fail-under")
+        elif _runs_tests(command):
+            value = _extract_cov_fail_under(tokens)
+        else:
+            continue
+        if value is not None:
+            yield value
+
+
 def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[float]:
     """Look for replacement limits within this project and its CI, including unchanged files."""
-    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, ".coveragerc", "pyproject.toml")}
+    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, ".coveragerc", "pyproject.toml", "Makefile")}
     tree = ctx.index.staged_tree
     if tree is not None:
         paths.update(p for p in tree.blobs if gitdiff.is_workflow(p))
@@ -1005,14 +1191,25 @@ def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[floa
             and (root / p).resolve().is_relative_to(root.resolve())
         }
     for path, text in sources.items():
+        name = PurePosixPath(path).name
         if gitdiff.is_workflow(path):
-            for line in text.splitlines():
-                command = line.split("#", 1)[0]
-                if "--cov-fail-under" in command and _runs_tests(command):
-                    value = _extract_cov_fail_under(_split_addopts(command))
-                    if value is not None:
-                        yield value
+            for _, script in _workflow_commands(text):
+                yield from _command_limits(script)
+        elif name == "Makefile":
+            for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+                if line.startswith("\t"):
+                    yield from _command_limits(line.lstrip().lstrip("@+-"))
         else:
+            if name == "tox.ini":
+                in_commands = False
+                for line in text.splitlines():
+                    if match := re.match(r"^\s*commands\s*=\s*(.*)", line):
+                        in_commands = True
+                        yield from _command_limits(match[1])
+                    elif in_commands and line.startswith((" ", "\t")):
+                        yield from _command_limits(line)
+                    elif line.strip():
+                        in_commands = False
             for value, _ in _coverage_limits(PurePosixPath(path).name, text).values():
                 yield value
 
@@ -1068,17 +1265,89 @@ def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_COVERAGE_MARKERS = {"no-cover", "no-cover-allowed"}
+
+
+def _coverage_markers(m: Module) -> Iterator[tuple[Marker, tuple[str, str]]]:
+    for marker in m.markers:
+        if marker.kind in _COVERAGE_MARKERS:
+            owner = next(
+                (
+                    s.qualname
+                    for s in m.symbols.values()
+                    if s.kind in {"function", "method"} and s.line <= marker.line <= s.end_line
+                ),
+                "",
+            )
+            yield marker, (owner, marker.kind)
+
+
+def _new_coverage_exclusions(ctx: CheckContext) -> Iterator[Finding]:
+    """Match unchanged pragmas, edits within the same scope, and lines that moved."""
+    before = {
+        path: Counter((scope, marker.text) for marker, scope in _coverage_markers(base))
+        for path, base in ctx.base_modules.items()
+        if base is not None
+    }
+    moved: Counter[str] = Counter()
+    unmatched: list[tuple[Module, Marker]] = []
+    for m in ctx.changed_modules():
+        remaining = before.pop(m.path, Counter())
+        added = []
+        for marker, scope in _coverage_markers(m):
+            if ctx.is_new_line(m, marker.line):
+                added.append((marker, scope))
+            else:
+                remaining[scope, marker.text] -= 1
+
+        edited = []
+        for marker, scope in added:
+            key = (scope, marker.text)
+            if remaining[key] > 0:
+                remaining[key] -= 1
+            else:
+                edited.append((marker, scope))
+
+        # Match changed lines by count within their function, or at module scope.
+        removed = defaultdict(list)
+        for scope, text in remaining.elements():
+            removed[scope].append(text)
+        for marker, scope in edited:
+            if removed[scope]:
+                removed[scope].pop()
+            else:
+                unmatched.append((m, marker))
+        moved.update(text for lines in removed.values() for text in lines)
+
+    # Deleted files can also be the source of an unchanged line that moved.
+    moved.update(text for marks in before.values() for _, text in marks.elements())
+    for m, marker in unmatched:
+        if moved[marker.text] > 0:
+            moved[marker.text] -= 1
+        elif marker.kind == "no-cover":
+            yield finding(
+                "WC403",
+                Severity.INFO,
+                m,
+                marker.line,
+                "new `# pragma: no cover` excludes code from coverage",
+                "Remove the pragma and add a test that exercises the excluded code.",
+            )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
-    tests that a later test with the same name replaces.
+    tests that a later test with the same name replaces, and new coverage exclusions.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
     """
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
+    yield from removed_ci_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
     yield from _coverage_limit_weakened(ctx)
+    yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)

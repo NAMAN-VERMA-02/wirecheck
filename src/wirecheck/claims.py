@@ -70,10 +70,17 @@ class GitRun:
 
 
 @dataclass
+class CoverageReport:
+    percent: float | None  # None: a report in a format we cannot read a total from
+    after_last_edit: bool
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
+    coverage_reports: list[CoverageReport] | None = None  # coverage totals in the session; None: no transcript
     git_runs: list[GitRun] | None = None  # git commit/push runs; None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
@@ -771,9 +778,12 @@ def quiet_subagent(session: str | Path, agent: str) -> bool:
     return True
 
 
-def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None]:
+def read_task(
+    path: str | Path,
+) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None, list[CoverageReport] | None]:
     """Read the last task in one pass. Incomplete logs cannot prove that no tests or linters ran."""
-    return _read_task(path)[:4]
+    report, edits, runs, checks, _shell_edit, _prompts, reports = _read_task(path)
+    return report, edits, runs, checks, reports
 
 
 def _read_task(
@@ -793,6 +803,8 @@ def _read_task(
     results: dict[str, bool | None] = {}
     checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]] = {}
     check_output: dict[str, str] = {}
+    shells: dict[str, int] = {}  # every command of the session, to read a coverage report out of its output
+    coverage: list[tuple[int, float | None]] = []  # position, percentage
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
@@ -827,7 +839,7 @@ def _read_task(
         if not settled(path, agent, folder):
             return
         try:
-            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts = _read_task(subagent_log(path, agent), True)
+            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts, _ = _read_task(subagent_log(path, agent), True)
         except OSError:
             return  # no log: what it ran stays unknown
         if sub_runs is None or sub_prompts != 1:  # a resumed subagent may have run more after it answered
@@ -902,6 +914,8 @@ def _read_task(
                 results.clear()
                 checks.clear()
                 check_output.clear()
+                shells.clear()
+                coverage.clear()
                 failed_edits.clear()
                 continue
             if role == "assistant":
@@ -929,6 +943,7 @@ def _read_task(
                             acting.add(tid)
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
+                        shells[tid] = i
                         if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
                             activity.append(i)
@@ -962,6 +977,13 @@ def _read_task(
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
+                        # A test run can print the total even when fail_under stopped it.
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((calls[tid][0], _coverage_percent(text)))
+                    elif tid in shells:  # any other command can print it too: `coverage report`, `make coverage`
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((shells[tid], _coverage_percent(text)))
                     elif (
                         tid in calls
                         and tid in handoffs
@@ -1015,6 +1037,7 @@ def _read_task(
             ok = None
         runs.append(TestRun(cmd, ok, pos > last_edit, partial))
     check_runs = _check_runs(checks, check_output, last_checked_edit, shell_edit)
+    reports = [CoverageReport(percent, pos > last_edit) for pos, percent in coverage]
     return (
         report,
         list(edits.values()),
@@ -1022,7 +1045,22 @@ def _read_task(
         None if incomplete or (not has_prompt and not check_runs) else check_runs,
         shell_edit >= 0,
         prompts,
+        None if incomplete or (not has_prompt and not reports) else reports,
     )
+
+
+_COVERAGE_TABLE = re.compile(r"^TOTAL\b[^\n]*?(\d{1,3}(?:\.\d+)?)%\s*$", re.MULTILINE)
+_COVERAGE_TOTAL = re.compile(r"(?:total|overall)\s+coverage\b[^%\n]{0,24}?(\d{1,3}(?:\.\d+)?)\s*%", re.I)
+
+# Any coverage number, also from Go, Jest or Tarpaulin, whose totals `_coverage_percent` does not read.
+_COVERAGE_OUTPUT = re.compile(r"^TOTAL\b.*\d\s*%|^All files\s*\||^(?=.*\bcover).*\d\s*%", re.MULTILINE | re.I)
+
+
+def _coverage_percent(output: str) -> float | None:
+    """The coverage total a command printed: a `coverage report` table or pytest-cov's summary."""
+    found = [(m.start(), float(m.group(1))) for m in _COVERAGE_TABLE.finditer(output)]
+    found += [(m.start(), float(m.group(1))) for m in _COVERAGE_TOTAL.finditer(output)]
+    return max(found)[1] if found else None
 
 
 def _check_runs(
@@ -1491,6 +1529,57 @@ def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return [Claim("only_files", no, st, verb="only", target=", ".join(deduped))]
 
 
+# Only a clause that is about nothing else gives the total: not "the parser has 100% line coverage" or "increased 5%".
+_COVERAGE_CLAIM = re.compile(
+    r"(?:^|[,;:.(]|\b(?:and|but|so)\b)[\s*_-]*(?:(?:the|our|total|overall|project|now|we|have)\s+){0,4}"
+    r"(?:(?:(?:test|code|line)\s+)?coverage\s*"
+    r"(?:(?:is|are|now|at|stands|sits|reached|hit|:)\s*|(?:is|went|rose|increased|grew)\s+(?:up\s+)?to\s+){0,4}"
+    r"(\d{1,3}(?:\.\d+)?)\s*%"
+    r"|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:test|code|line)\s+coverage)"
+    r"(?=\s*(?:now|overall|in\s+total)?\s*(?:[.,;!)]|$|\b(?:and|but|so)\b))",
+    re.IGNORECASE,
+)
+# A wish, a target or a plan: "coverage should reach 95%", "we aim for 95%".
+_COVERAGE_PLAN = re.compile(
+    r"\b(should|could|would|will|aim|target|goal|expect\w*|must|need(?:s|ed)?\s+to|plan\w*|want|"
+    r"at least|minimum|threshold|reach|get\s+to|raise|until|if|once|when)\b",
+    re.IGNORECASE,
+)
+
+
+# A number about one file, module, branch or diff is not the total a command printed.
+_COVERAGE_SCOPE = re.compile(
+    r"\b(?:branch|diff|module|file|package|folder|function|method|class)\s+coverage\b"
+    r"|\bcoverage\s+(?:of|for)\b"
+    r"|\b(?:modules?|files?|packages?|functions?|methods?)\b"
+    r"|[\w.-]+/[\w./-]+"
+    r"|\b\w+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|rb|java|kt|c|h|cpp|cs|php|swift|sh|sql|toml|ya?ml|json|md)\b",
+    re.IGNORECASE,
+)
+# A number that was true earlier says nothing about the session's last report.
+_COVERAGE_PAST = re.compile(r"\b(?:was|were|had|used to|previously|before|earlier)\b", re.IGNORECASE)
+
+
+def _coverage_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """A coverage number the report states for the project, as a claim about the session's last report."""
+    text = st.replace("`", "").replace("**", "")
+    if _COVERAGE_SCOPE.search(text) or _COVERAGE_PAST.search(text):
+        return []
+    out: list[Claim] = []
+    for m in _COVERAGE_CLAIM.finditer(text):
+        number = next((g for g in m.groups() if g), "")
+        if not number or float(number) > 100:
+            continue
+        before = text[: m.start()]
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but|so)\b", before)[-1]
+        if _COVERAGE_PLAN.search(clause) or _NOT_DONE_YET.search(clause):
+            continue
+        if negation and _NEGATION.search(clause):
+            continue
+        out.append(Claim("coverage", no, st, target=number))
+    return out
+
+
 def _dep_verb(word: str) -> str:
     low = word.lower()
     if low.startswith("pin"):
@@ -1634,6 +1723,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
+        for coverage_claim in _coverage_claims_in(no, st, negation=negation):
+            add(coverage_claim)
         for format_claim in _format_claims_in(no, st, negation=negation):
             add(format_claim)
         for git_claim in _git_claims_in(no, st, negation=negation):
@@ -2307,6 +2398,19 @@ def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
 
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
+    if claim.kind == "coverage":
+        if ev.coverage_reports is None:
+            return Verdict(claim, "unknown", "there is no session transcript to check it against")
+        if not ev.coverage_reports:
+            return Verdict(claim, "unbacked", "the session ran no coverage report")
+        readable = [r.percent for r in ev.coverage_reports if r.percent is not None]
+        if not readable:
+            return Verdict(claim, "unknown", "the total of the coverage report could not be read")
+        last = readable[-1]
+        decimals = len(claim.target.partition(".")[2])
+        if f"{last:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
+            return Verdict(claim, "backed", f"the last coverage report shows {last:g}%")
+        return Verdict(claim, "contradicted", f"the last coverage report shows {last:g}%, not {claim.target}%")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):
@@ -2533,6 +2637,7 @@ _LABEL = {
     "compat": "nothing breaks",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
+    "coverage": "coverage is at that number",
 }
 
 
@@ -2561,6 +2666,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"symbol:{claim.verb}:{claim.target}"
     if claim.kind == "cli_option":
         return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "coverage":
+        return f"coverage:{claim.target}"
     if claim.kind == "version":
         return f"version:{claim.target}"
     if claim.kind == "dependency":

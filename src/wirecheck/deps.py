@@ -949,7 +949,10 @@ class DependencyOracle:
         for files in self._manifests:
             with contextlib.suppress(ValueError):
                 data = tomllib.loads(files.get("pyproject.toml", ""))
-                for name in (data.get("project", {}).get("name"), data.get("tool", {}).get("poetry", {}).get("name")):
+                tool = data.get("tool")
+                poetry = tool.get("poetry") if isinstance(tool, dict) else None
+                for table in (data.get("project"), poetry):
+                    name = table.get("name") if isinstance(table, dict) else None
                     if isinstance(name, str):
                         out.add(normalise(name))
         return out
@@ -985,7 +988,7 @@ class DependencyOracle:
                 return None
             if isinstance(data.get("project"), dict):
                 return _lowest_python(data["project"].get("requires-python"))
-            if "poetry" in data.get("tool", {}):
+            if isinstance(data.get("tool"), dict) and "poetry" in data["tool"]:
                 return None  # its own project, which states the version elsewhere
         return None
 

@@ -175,7 +175,7 @@ def _check_claims(
     ev.broken_callers = [f for f in findings if f.rule in ("WC202", "WC203")]
     if transcript is not None:
         try:
-            final, edits, ev.test_runs, ev.check_runs = claims.read_task(transcript)
+            final, edits, ev.test_runs, ev.check_runs, ev.coverage_reports = claims.read_task(transcript)
             ev.git_runs = claims.read_git_runs(transcript)
         except OSError as exc:
             raise ValueError(f"cannot read transcript {transcript}: {exc}") from exc
@@ -310,13 +310,23 @@ def run_check(
             gitdiff.has_code(p) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p) or gitdiff.is_recipe_file(p)
         )
 
+    removed_workflows = {
+        old: changes.base_sources.get(new)
+        for new, old in changes.renamed_from.items()
+        if gitdiff.is_workflow(old) and not gitdiff.is_workflow(new)
+    }
     changes = replace(
         changes,
         added_lines={p: v for p, v in changes.added_lines.items() if kept(p)},
         new_files={p for p in changes.new_files if kept(p)},
-        deleted_files={p for p in changes.deleted_files if p.endswith(".py") or gitdiff.is_pytest_settings(p)},
+        deleted_files={
+            p
+            for p in changes.deleted_files
+            if p.endswith(".py") or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p)
+        }
+        | set(removed_workflows),
         renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
-        base_sources={p: v for p, v in changes.base_sources.items() if kept(p)},
+        base_sources={**{p: v for p, v in changes.base_sources.items() if kept(p)}, **removed_workflows},
         current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},
     )
     has_python_changes = bool(changes.added_lines or changes.deleted_files)
