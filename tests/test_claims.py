@@ -176,6 +176,18 @@ def test_extracts_type_hint_claims():
     assert ("type_hints", "add", "User.load") in got
 
 
+def test_type_hint_claims_without_backticked_names():
+    msg = """
+- Added type hints to save
+- Added type hints to the save function
+- Added type hints to all functions
+- Added type hints to every method
+- Added type hints for the public API
+- Added type hints to app/a.py
+"""
+    assert kinds(msg) == [("type_hints", "add", "")]
+
+
 def test_type_hint_plans_and_negations_are_not_claims():
     msg = """
 - Will add type hints to save
@@ -824,7 +836,17 @@ def test_type_hint_claim_without_annotation():
 
 def test_type_hint_claim_for_wrong_function():
     src = C.FileDiff("app.py", added=["def load(data: str):"])
-    assert bad("Added type hints to save", ev(src)) == ["WC601"]
+    verdicts, findings = C.check_report(
+        "Added type hints to `save`",
+        ev(src),
+    )
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+def test_type_hint_claim_without_backticked_name():
+    src = C.FileDiff("app.py", added=["def load(data: str):"])
+    assert bad("Added type hints to save", ev(src)) == []
 
 
 def test_type_hint_claim_in_typescript_is_unknown():
@@ -857,6 +879,97 @@ def test_type_hint_claim_ignores_dictionary_colon():
 def test_type_hint_claim_ignores_regular_code():
     src = C.FileDiff("app.py", added=["value = {'name': 'Alice'}"])
     assert bad("Added type hints", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_with_multiline_signature():
+    src = C.FileDiff(
+        "app.py",
+        added=[
+            "def save(",
+            "    x: int,",
+            ") -> bool:",
+        ],
+    )
+    verdicts, findings = C.check_report("Added type hints to `save`", ev(src))
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_nested_default():
+    src = C.FileDiff(
+        "app.py",
+        added=["def save(x=(1, 2), y: int = 0):"],
+    )
+    verdicts, findings = C.check_report("Added type hints to `save`", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_class_annotation():
+    src = C.FileDiff(
+        "app.py",
+        added=["class Config:", "    name: str"],
+    )
+    verdicts, findings = C.check_report("Added type annotations to `Config`", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_variable_annotation():
+    src = C.FileDiff("app.py", added=["total: int = 0"])
+    verdicts, findings = C.check_report("Added type hints", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_unrelated_class_annotation():
+    src = C.FileDiff(
+        "app.py",
+        added=[
+            "class Config:",
+            "    value = 1",
+            "class Other:",
+            "    name: str",
+        ],
+    )
+    verdicts, findings = C.check_report(
+        "Added type annotations to `Config`",
+        ev(src),
+    )
+    assert verdicts[0].status != "backed"
+
+
+def test_type_hint_incomplete_signature_is_unknown():
+    src = C.FileDiff(
+        "app.py",
+        added=["def save(", "    x: int,"],
+    )
+
+    verdicts, findings = C.check_report(
+        "Added type hints to `save`",
+        ev(src),
+    )
+
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+def test_type_hint_non_python_is_unknown():
+    src = C.FileDiff(
+        "app.go",
+        added=["func save(x int) bool {"],
+    )
+
+    verdicts, findings = C.check_report(
+        "Added type hints",
+        ev(src),
+    )
+
+    assert verdicts[0].status == "unknown"
+    assert findings == []
 
 
 # -------------------------------------------------------------- transcript

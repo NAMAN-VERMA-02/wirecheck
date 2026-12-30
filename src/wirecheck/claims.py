@@ -23,6 +23,8 @@ import json
 import re
 import shlex
 import unicodedata
+import ast
+import textwrap
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -892,13 +894,13 @@ _DOCS_PASSIVE = re.compile(
 _TYPE_HINTS = re.compile(
     rf"\b({_ADD})\b\s+"
     r"(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\b"
-    r"(?:\s+(?:to|for|on)\s+`?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`?(?:\(\))?)?",
+    r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
     re.IGNORECASE,
 )
 _TYPE_HINTS_PASSIVE = re.compile(
     r"^\W*(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\s+"
     r"(?:were|have\s+been|are)\s+(?:added|introduced|included|implemented|written|created)\b"
-    r"(?:\s+(?:to|for|on)\s+`?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`?(?:\(\))?)?",
+    r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
     re.IGNORECASE,
 )
 _EXTS = (
@@ -1439,7 +1441,7 @@ _TEST_DEF = re.compile(
     r"^\s*TEST(?:_F)?\s*\(\s*\w+\s*,\s*\w+\s*\)|"
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
-_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?:->\s*[^:]+)?\s*:")
+_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
 # Python doctest prompts in source files can provide executable examples.
 _PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
@@ -2170,21 +2172,100 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "unknown", "no broken caller found")
     if claim.kind == "type_hints":
         target = claim.target.removesuffix("()").rsplit(".", 1)[-1] if claim.target else ""
-        has_ts = any(f.path.lower().endswith((".ts", ".tsx", ".mts", ".cts")) for f in files)
+        uncertain = ev.truncated
+        saw_target = False
+        has_python = False
+
         for f in files:
-            if not f.path.lower().endswith((".py", ".pyi")):
+            if not f.added:
                 continue
-            for line in f.added:
-                m = _TYPE_HINT_DEF.match(line)
-                if not m:
-                    continue
-                name, params = m.group(1), m.group(2)
-                if target and name != target:
-                    continue
-                if re.search(r"(?:^|,)\s*\*{0,2}[A-Za-z_]\w*\s*:", params) or "->" in line:
-                    return Verdict(claim, "backed", f"type hints added to `{name}` in `{f.path}`")
-        if has_ts or ev.truncated:
-            return Verdict(claim, "unknown", "TypeScript files or incomplete patches")
+
+            if not f.path.lower().endswith((".py", ".pyi")):
+                if not f.path.lower().endswith((".md", ".rst", ".txt", ".adoc")):
+                    uncertain = True
+                continue
+
+            has_python = True
+            lines = f.added
+
+            for i, line in enumerate(lines):
+                if m := _TYPE_HINT_DEF.match(line):
+                    name = m.group(1)
+                    if target and name != target:
+                        continue
+
+                    saw_target = True
+                    func = None
+
+                    for end in range(i + 1, len(lines) + 1):
+                        signature = textwrap.dedent("\n".join(lines[i:end]))
+                        try:
+                            tree = ast.parse(signature + "\n    pass\n")
+                        except SyntaxError:
+                            continue
+
+                        if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            func = tree.body[0]
+                            break
+
+                    if func is None:
+                        uncertain = True
+                        continue
+
+                    args = func.args
+                    params = [
+                        *args.posonlyargs,
+                        *args.args,
+                        *args.kwonlyargs,
+                    ]
+
+                    if args.vararg:
+                        params.append(args.vararg)
+                    if args.kwarg:
+                        params.append(args.kwarg)
+
+                    if func.returns is not None or any(arg.annotation is not None for arg in params):
+                        return Verdict(claim, "backed", f"type hints added to `{name}` in `{f.path}`")
+
+                elif m := re.match(r"^(\s*)class\s+([A-Za-z_]\w*)\b", line):
+                    name = m.group(2)
+                    if target and name != target:
+                        continue
+
+                    saw_target = True
+                    indent = len(m.group(1))
+
+                    for part in lines[i + 1 :]:
+                        if not part.strip():
+                            continue
+
+                        level = len(part) - len(part.lstrip())
+                        if level <= indent:
+                            break
+
+                        try:
+                            tree = ast.parse(part.strip())
+                        except SyntaxError:
+                            uncertain = True
+                            continue
+
+                        if any(isinstance(node, ast.AnnAssign) for node in tree.body):
+                            return Verdict(claim, "backed", f"type annotation added to `{name}` in `{f.path}`")
+
+                else:
+                    try:
+                        tree = ast.parse(line.strip())
+                    except SyntaxError:
+                        continue
+
+                    for node in tree.body:
+                        if isinstance(node, ast.AnnAssign):
+                            name = node.target.id if isinstance(node.target, ast.Name) else ""
+                            if not target or name == target:
+                                return Verdict(claim, "backed", f"type annotation added in `{f.path}`")
+
+        if uncertain or not has_python or (target and not saw_target):
+            return Verdict(claim, "unknown", "the added lines do not establish whether type hints were added")
         return Verdict(claim, "unbacked", "no matching type annotations found in added lines")
     if claim.kind == "dependency":
         return _verify_dependency(claim, ev)
