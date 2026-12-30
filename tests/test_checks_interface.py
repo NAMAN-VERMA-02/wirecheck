@@ -85,6 +85,134 @@ def test_wc201_bad_calls(repo, call, problem):
     assert "Signature:" in found[0].hint and "app/users.py" in found[0].hint
 
 
+@pytest.mark.parametrize(
+    ("use", "expected_count"),
+    [
+        ("saved.id", 1),
+        ("saved[0]", 1),
+        ("for item in saved: pass", 1),
+        ("saved is None", 0),
+    ],
+)
+def test_wc201_none_result_uses(tmp_path, use, expected_count):
+    existing = "def save(order):\n    print(order)\n\nsaved = save('order')\n"
+    repo = Repo(tmp_path).write({"app.py": existing}).commit()
+
+    repo.write({"app.py": existing + use + "\n"})
+
+    found = findings_for(repo.check(), "WC201")
+    assert len(found) == expected_count, found
+    if expected_count:
+        assert found[0].line == 5
+        assert "save(order)" in found[0].hint and "app.py:1" in found[0].hint
+
+
+def test_wc201_does_not_treat_constructor_result_as_none(tmp_path):
+    existing = "class User:\n    def __init__(self):\n        self.id = 1\n\nuser = User()\n"
+    repo = Repo(tmp_path).write({"app.py": existing}).commit()
+    repo.write({"app.py": existing + "user.id\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "s = save('order')\nif s is not None: s.id\n",
+        "s = save('order')\nif s: s.id\n",
+        "s = save('order')\ns and s.id\n",
+        "s = save('order')\ns.id if s else 0\n",
+        "def use():\n    s = save('order')\n    if s is None: return\n    s.id\n",
+        "try:\n    save('order').id\nexcept AttributeError: pass\n",
+        "s = save('order')\ntry:\n    s[0]\nexcept TypeError: pass\n",
+    ],
+)
+def test_wc201_none_result_guarded(tmp_path, use):
+    base = "def save(order):\n    print(order)\n"
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\n" + use})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "s = save('order')\nif s.id: pass\n",
+        "try:\n    save('order').id\nexcept KeyError: pass\n",
+        "s = save('order')\ntry:\n    pass\nexcept AttributeError: pass\nelse:\n    s.id\n",
+    ],
+)
+def test_wc201_none_result_still_reports(tmp_path, use):
+    base = "def save(order):\n    print(order)\n"
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\n" + use})
+    assert len(findings_for(repo.check(), "WC201")) == 1
+
+
+def test_wc201_none_result_always_raises(tmp_path):
+    base = "def save(order):\n    raise ValueError(order)\n"
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\nsave('order').id\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "def wrap(fn): return lambda o: o\nsave = wrap(save)\n",
+        "def replace():\n    global save\n    save = lambda o: o\nreplace()\n",
+    ],
+)
+def test_wc201_none_result_rebound_function(tmp_path, replacement):
+    base = "def save(order):\n    print(order)\n" + replacement
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\nsave('order').id\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_none_result_monkeypatch(tmp_path):
+    base = {
+        "app/__init__.py": "",
+        "app/s.py": "def save(order):\n    print(order)\n",
+        "tests/test_save.py": "import app.s\napp.s.save = lambda o: o\n",
+    }
+    repo = Repo(tmp_path).write(base).commit()
+    repo.write({"tests/test_save.py": base["tests/test_save.py"] + "app.s.save('order').id\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_does_not_track_stored_results_of_globals_reassigned_in_nested_functions(tmp_path):
+    existing = (
+        "def save():\n"
+        "    print('saved')\n\n"
+        "class User:\n"
+        "    id = 1\n\n"
+        "saved = save()\n\n"
+        "def replace():\n"
+        "    global saved\n"
+        "    saved = User()\n\n"
+        "replace()\n"
+    )
+    repo = Repo(tmp_path).write({"app.py": existing}).commit()
+    repo.write({"app.py": existing + "saved.id\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(("override", "should_report"), [(True, False), (False, True)])
+def test_wc201_none_result_method_dispatch(tmp_path, override, should_report):
+    models = "class Base:\n    def save(self):\n        print('saved')\n"
+    if override:
+        models += "\n\nclass Derived(Base):\n    def save(self):\n        return self\n"
+    use = "from app.models import Base\n\n\ndef use(repo: Base):\n    saved = repo.save()\n"
+    base = {"app/__init__.py": "", "app/models.py": models, "app/use.py": use}
+    repo = Repo(tmp_path).write(base).commit()
+    repo.write({"app/use.py": use + "    saved.id\n"})
+    found = findings_for(repo.check(), "WC201")
+    if should_report:
+        assert [(f.line, f.rule) for f in found] == [(6, "WC201")]
+    else:
+        assert not found
+
+
 def test_wc201_method_call_on_typed_receiver(repo):
     repo.write(_append("app/api.py", "def again(repo: Repo):\n    return repo.get('k', 1, 2)\n"))
     (f,) = findings_for(repo.check(), "WC201")

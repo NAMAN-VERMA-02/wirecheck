@@ -128,6 +128,16 @@ def test_cache_round_trip_preserves_every_fact(tmp_path):
         assert second.modules[name] == mod
 
 
+def test_cache_round_trip_preserves_none_result_uses(tmp_path):
+    source = "def save(): print(5)\nsaved = save()\nsaved.id\n"
+    first = make(tmp_path, {"m.py": source}, use_cache=True)
+    first.save_cache()
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    (call,) = [nc.call for nc in second.modules["m"].name_calls if nc.callee == "save"]
+    assert second.stats["parsed"] == 0
+    assert call.none_result_uses == [("attribute", 3)]
+
+
 def test_cache_keeps_modules_not_serialized_copies(tmp_path):
     first = make(tmp_path, FILES, use_cache=True)
     assert first._parse_used

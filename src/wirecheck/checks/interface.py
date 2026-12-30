@@ -167,8 +167,49 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
             yield acc.call, target
 
 
+def _none_result_misuses(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: calls whose known-None result is newly used as an attribute, subscript or iterable."""
+    idx = ctx.index
+    usage_names = {
+        "attribute": "attribute access",
+        "subscript": "subscripting",
+        "iteration": "iteration",
+    }
+    for m in ctx.changed_modules():
+        for call, target in _call_targets(ctx, m):
+            sym = target.sym
+            if sym is None or not sym.returns_only_none or (sym.kind != "function" and not target.is_method):
+                continue
+            if sym.name in idx.foreign_attr_stores:
+                continue
+            if target.is_method:
+                owner, _, name = target.fq.rpartition(".")
+                overridden = False
+                for child in idx.descendants(owner):
+                    child_info = idx.class_info(child)
+                    if child_info is not None and name in child_info[1].own_members():
+                        overridden = True
+                        break
+                if overridden:
+                    continue
+            for kind, line in call.none_result_uses:
+                if ctx.is_new_line(m, line):
+                    usage = usage_names[kind]
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        line,
+                        f"`{target.label}(...)` returns None; its result is used for {usage}",
+                        f"{signature_hint(target.label, _display_spec(target), sym)}. "
+                        "Use a value that supports this operation, or make the function return one.",
+                        target.fq,
+                    )
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: new calls to project callables with arguments they do not accept."""
+    yield from _none_result_misuses(ctx)
     yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
         for call, target in _call_targets(ctx, m):

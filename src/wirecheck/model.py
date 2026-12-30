@@ -100,6 +100,7 @@ class Symbol:
     property_value: str = ""  # definite literal or simple return annotation for a property getter
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
+    returns_only_none: bool = False
     is_generator: bool = False  # the body yields and the name is not assigned again
 
     @property
@@ -149,6 +150,7 @@ class CallSite:
     # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
     result_use: str = ""
     with_statement: str = ""  # "with" | "async with" when the call is what the statement enters
+    none_result_uses: list[tuple[str, int]] = field(default_factory=list)
 
     @property
     def checkable(self) -> bool:

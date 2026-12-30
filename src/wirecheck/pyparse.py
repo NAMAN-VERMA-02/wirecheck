@@ -373,6 +373,7 @@ class _Collector(ast.NodeVisitor):
         # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
         self.shadowed = shadowed or set()
         self.rebound = rebound or set()
+        self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
         self.func_depth = 0
         self.try_depth = 0
@@ -404,6 +405,7 @@ class _Collector(ast.NodeVisitor):
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
+        self.none_uses: dict[int, list[tuple[str, int]]] = {}
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
@@ -466,6 +468,8 @@ class _Collector(ast.NodeVisitor):
     def _scope_bind(self, name: str, line: int, imported: bool = False) -> None:
         self._record_bound(name, line)
         scope = self._binding_scope()
+        if scope is self.module_scope and name in scope.bound:
+            self.module_rebound.add(name)
         scope.bound.add(name)
         (scope.imported if imported else scope.assigned).add(name)
         first = scope.binds.get(name)
@@ -522,6 +526,7 @@ class _Collector(ast.NodeVisitor):
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=pyfacts.call_result(node),
+                returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 is_generator=pyfacts.is_generator(node),
             )
             if self.mod.is_test and node.name.startswith("test"):
@@ -1154,6 +1159,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.dunder_all_partial = True
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
+        site.none_result_uses = self.none_uses.get(id(node), [])
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
@@ -1332,11 +1338,15 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
+    collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
+    for sym in mod.top_level():
+        if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
+            sym.returns_only_none = False
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
