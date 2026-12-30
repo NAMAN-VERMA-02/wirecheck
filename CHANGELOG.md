@@ -25,6 +25,7 @@
   cases (#407).
 
 **Catches more**
+- WC105 reports `with` or `async with` on a project class that does not have the context manager methods (#316).
 - WC201 reports a method that takes no parameter at all, so calling it on an instance raises
   `TypeError` (#429).
 - WC105 reports a method that the builtin a name holds does not have, such as `items.push(1)` on a

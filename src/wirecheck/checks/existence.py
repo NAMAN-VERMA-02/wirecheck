@@ -895,6 +895,67 @@ def _builtin_attrs(type_name: str) -> frozenset[str]:
     return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
 
 
+def _missing_context_methods(ctx: CheckContext, cls: str, statement: str) -> list[str]:
+    """The methods `statement` needs that a `cls` instance certainly does not have."""
+    idx = ctx.index
+    # `class_has_member` answers True for every dunder. "" is nobody's member, so it answers
+    # False only when the class and its whole ancestry are known.
+    if idx.class_has_member(cls, "") is not False:
+        return []
+    prefix = "a" if statement == "async with" else ""
+    return [
+        name
+        for name in (f"__{prefix}enter__", f"__{prefix}exit__")
+        if name not in idx.foreign_attr_stores and not _defines_dunder(ctx, cls, name)
+    ]
+
+
+def _defines_dunder(ctx: CheckContext, cls: str, name: str) -> bool:
+    idx = ctx.index
+    if idx.lookup_member_owner(cls, name):
+        return True
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is None:
+                return True  # unknown base: assume it has the method
+            if base.kind != "builtin":
+                todo.append(base.fq)
+            elif idx._builtin_has(base.fq, name):
+                return True
+    return False
+
+
+def _not_context_managers(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    """WC105: `with Cart():` where `Cart` is a project class without the context manager methods."""
+    idx = ctx.index
+    for nc in m.name_calls:
+        statement = nc.call.with_statement
+        if not statement or nc.call.expects_error or not ctx.is_new_line(m, nc.call.line):
+            continue
+        ref = idx.resolve_dotted(m, nc.callee)
+        if ref is None or ref.kind != "class":
+            continue
+        missing = _missing_context_methods(ctx, ref.fq, statement)
+        if not missing:
+            continue
+        o_mod, info = idx.class_info(ref.fq)  # type: ignore[misc]
+        names = " and ".join(f"`{name}`" for name in missing)
+        yield finding(
+            "WC105",
+            Severity.ERROR,
+            m,
+            nc.call.line,
+            f"`{statement} {nc.callee}(...)` raises TypeError: `{info.name}` ({o_mod.path}:{info.line}) has no {names}",
+            f"Add {names} to `{info.name}`, or do not use it in `{statement}`.",
+            f"{ref.fq}.{missing[0]}",
+        )
+
+
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
@@ -923,6 +984,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if problem is not None:
                 message, hint, missing = problem
                 yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
+
+        yield from _not_context_managers(ctx, m)
 
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:

@@ -1677,3 +1677,58 @@ def test_wc102_reports_near_miss_for_host_supplied_module(repo):
     repo.write({"app/api.py": "import bpy_helper\n"})
     (f,) = findings_for(repo.check(), "WC102")
     assert "bpy_helper" in f.message
+
+
+_CARTS = """
+    class Cart:
+        def add(self, item):
+            return item
+
+
+    class HalfCart:
+        def __enter__(self):
+            return self
+
+
+    class Base:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+
+    class GoodCart(Base):
+        pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        ("def use():\n    with Cart() as cart:\n        return cart\n", "`__enter__` and `__exit__`"),
+        ("def use():\n    with HalfCart():\n        pass\n", "no `__exit__`"),
+        ("async def use():\n    async with GoodCart():\n        pass\n", "`__aenter__` and `__aexit__`"),
+    ],
+)
+def test_wc105_with_on_a_class_that_is_not_a_context_manager(repo, body, missing):
+    repo.write({"app/carts.py": dedent(_CARTS) + "\n\n" + body})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "raises TypeError" in f.message and missing in f.message, f
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def use():\n    with GoodCart():\n        pass\n",
+        "def use():\n    with Cart().add(1):\n        pass\n",
+        "from contextlib import closing\n\n\ndef use():\n    with closing(Cart()):\n        pass\n",
+        "import pytest\n\n\ndef use():\n    with pytest.raises(TypeError):\n        with Cart():\n            pass\n",
+        "Cart.__enter__ = lambda self: self\nCart.__exit__ = lambda *a: None\n\n\ndef use():\n    with Cart():\n        pass\n",
+        "from vendor import Thing\n\n\nclass Child(Thing):\n    pass\n\n\ndef use():\n    with Child():\n        pass\n",
+        "class Lock:\n    def __new__(cls):\n        return open('x')\n\n\ndef use():\n    with Lock():\n        pass\n",
+    ],
+)
+def test_wc105_with_near_misses_stay_silent(repo, body):
+    repo.write({"app/carts.py": dedent(_CARTS) + "\n\n" + body})
+    assert not findings_for(repo.check(), "WC105")
