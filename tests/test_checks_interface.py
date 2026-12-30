@@ -1398,3 +1398,204 @@ def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, ol
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
     repo.write({"app/db.py": new})
     assert not findings_for(repo.check(), "WC203")
+
+
+@pytest.mark.parametrize(
+    "call, problem",
+    [
+        ("len(items, 1)", "takes at most 1"),
+        ("len()", "missing required argument"),
+        ("isinstance(order)", "missing required argument"),
+        ("getattr(obj)", "missing required argument"),
+        ("getattr(obj, 'x', None, 1)", "takes at most 3"),
+        ("sorted(items, None)", "takes at most 1"),
+    ],
+)
+def test_wc201_bad_builtin_calls(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+    assert "Signature:" in f.hint
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "len(items)",
+        "isinstance(order, dict)",
+        "getattr(obj, 'x')",
+        "getattr(obj, 'x', None)",
+        "sorted(items, reverse=True)",
+        "sorted(items, key=str)",
+        "len(*args)",
+        "sorted(items, **opts)",
+    ],
+)
+def test_wc201_valid_builtin_calls(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def len(a, b): return a\nlen(1, 2)",
+        "def new(len): return len(1, 2)",
+        "len = lambda a, b: a\nlen(1, 2)",
+        "from external import len\nlen(1, 2)",
+        "from external import *\nlen(1, 2)",
+        "def new():\n    def len(a, b): return a\n    return len(1, 2)",
+        "def new():\n    from math import hypot as len\n    return len(3, 4)",
+    ],
+)
+def test_wc201_shadowed_builtin_calls(repo, body):
+    repo.write(_append("app/api.py", body + "\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+# WC201: a method that takes no `self`
+def test_wc201_method_without_self(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`Cart.total` takes no `self`" in f.message
+    assert "@staticmethod" in f.hint
+
+
+def test_wc201_reports_the_example_from_the_issue(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart().total()\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`Cart.total` takes no `self`" in f.message
+
+
+def test_wc201_silent_when_the_class_is_used_as_a_namespace(repo):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart.total()\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "from app.cart import Cart\n\n\nCart.total()\n",
+        "from app.cart import Cart as C\n\n\nC.total()\n",
+        "from app import cart\n\n\ncart.Cart.total()\n",
+        "import app.cart\n\n\napp.cart.Cart.total()\n",
+    ],
+)
+def test_wc201_silent_when_another_module_uses_the_class_as_a_namespace(repo, use):
+    repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n", "app/use.py": use})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_a_base_has_a_metaclass(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Meta(type):
+                    pass
+
+
+                class Base(metaclass=Meta):
+                    pass
+
+
+                class Cart(Base):
+                    def total():
+                        return 1
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_silent_when_a_grandparent_has_a_metaclass(repo):
+    repo.write(
+        {
+            "app/base.py": "class Base(metaclass=type):\n    pass\n",
+            "app/cart.py": "from app.base import Base\n\n\nclass Cart(Base):\n    def total():\n        return 1\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class Cart:\n    def total(self):\n        return 1\n",
+        "class Cart:\n    @staticmethod\n    def total():\n        return 1\n",
+        "class Cart:\n    @classmethod\n    def make(cls):\n        return cls()\n",
+        "class Cart:\n    @property\n    def total(self):\n        return 1\n",
+        "class Cart:\n    def total(*args):\n        return args\n",
+        "class Cart:\n    def __len__():\n        return 0\n",
+        "class Cart:\n    def total():\n        return 1\n\n    value = total()\n",
+        "from unknown_pkg import Base\n\n\nclass Cart(Base):\n    def total():\n        return 1\n",
+    ],
+    ids=[
+        "takes self",
+        "staticmethod",
+        "classmethod",
+        "property",
+        "only varargs",
+        "dunder",
+        "called in the class body",
+        "unknown base",
+    ],
+)
+def test_wc201_silent_when_the_method_may_be_fine(repo, source):
+    repo.write({"app/cart.py": source})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("option", "param", "passed"),
+    [
+        ('"--user-name"', "username", "user_name"),
+        ('"-u", "--user-name"', "u", "user_name"),
+        ('"--from", "--since"', "since", "from"),
+        ('"--shout/--no-shout"', "no_shout", "shout"),
+        ('"--name", "who"', "name", "who"),
+        ('"-v"', "verbose", "v"),
+    ],
+)
+def test_wc201_click_option_that_does_not_fit_the_function(repo, option, param, passed):
+    code = f"import click\n\n\n@click.command()\n@click.option({option})\ndef go({param}):\n    return {param}\n"
+    repo.write({"app/cli.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f"click passes `{passed}`" in f.message, f
+
+
+def test_wc201_click_group_command_and_imported_names(repo):
+    code = """
+        from click import group, option
+
+
+        @group()
+        def cli():
+            pass
+
+
+        @cli.command()
+        @option("--user-name")
+        def go(username):
+            return username
+    """
+    repo.write({"app/cli.py": dedent(code)})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`user_name`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorated",
+    [
+        '@click.command()\n@click.option("--user-name")\ndef go(user_name):\n',
+        '@click.command()\n@click.option("--user-name")\ndef go(**kwargs):\n',
+        '@click.command()\n@click.option("--yes", expose_value=False)\ndef go():\n',
+        '@click.command()\n@click.option("--user-name", cls=Custom)\ndef go(username):\n',
+        '@click.command()\n@inject\n@click.option("--user-name")\ndef go(username):\n',
+        '@click.command(cls=Custom)\n@click.option("--user-name")\ndef go(username):\n',
+        '@click.option("--user-name")\ndef go(username):\n',
+        '@other.command()\n@click.option("--user-name")\ndef go(username):\n',
+    ],
+)
+def test_wc201_click_near_misses_stay_silent(repo, decorated):
+    repo.write({"app/cli.py": f"import click\n\n\n{decorated}    return 1\n"})
+    assert not findings_for(repo.check(), "WC201")

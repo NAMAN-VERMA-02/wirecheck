@@ -207,6 +207,98 @@ def test_staged_check_reads_utf16_requirements_and_includes(tmp_path):
     assert f.symbol == "third_fake_pkg"
 
 
+def test_pixi_dependencies_from_pixi_toml(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [dependencies]
+                polars = "1.*"
+
+                [pypi-dependencies]
+                rich = "*"
+
+                [feature.test.dependencies]
+                pytest = "*"
+
+                [feature.lint.pypi-dependencies]
+                ruff = ">=0.6"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "rich", "pytest", "ruff"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependencies_from_target_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [target.linux-64.dependencies]
+                numpy = "*"
+
+                [feature.gpu.target.linux-64.pypi-dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"numpy", "cupy"} <= names
+
+
+def test_pixi_dependencies_from_host_and_build_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pixi.toml": """
+                [host-dependencies]
+                python = "3.12.*"
+
+                [build-dependencies]
+                cmake = "*"
+
+                [package.run-dependencies]
+                rich = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"python", "cmake", "rich"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependencies_from_pyproject_tool_pixi(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.pixi.dependencies]
+                polars = "1.*"
+
+                [tool.pixi.pypi-dependencies]
+                rich = "*"
+
+                [tool.pixi.feature.gpu.dependencies]
+                cupy = "*"
+            """,
+        },
+    )
+    names = declared_distributions(tmp_path)
+    assert {"polars", "rich", "cupy"} <= names
+    assert "numpy" not in names
+
+
+def test_pixi_dependency_is_not_reported_as_undeclared(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "pixi.toml": '[dependencies]\nfirst_fake_pkg = "1.*"\n'})
+    repo.commit()
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\n"})
+    repo.git("add", "-A")
+    (f,) = findings_for(repo.check(staged=True), "WC102")
+    assert f.symbol == "second_fake_pkg"
+
+
 @pytest.mark.parametrize(("manifest", "prefix"), [("pyproject.toml", "tool.hatch."), ("hatch.toml", "")])
 def test_hatch_dependencies_from_all_environments(tmp_path, manifest, prefix):
     write(
@@ -586,6 +678,392 @@ def test_wc102_setuptools_dynamic_dependencies_are_declared(tmp_path, folder, st
         repo.delete(folder + "deps/base.txt", folder + "deps/extra")
     (f,) = findings_for(repo.check(staged=staged), "WC102")
     assert f.symbol == "third_fake_pkg"
+
+
+def test_wc102_warns_for_dev_dependency_imported_by_application_code(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dependencies = []
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    # Add application code AFTER the baseline commit.
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "warning"
+    assert "pytest" in f.message
+
+
+def test_wc102_runtime_dependency_wins_over_similarly_named_dev_dependency(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dependencies = ["requests", "pydantic"]
+
+                    [dependency-groups]
+                    dev = ["requests-mock", "pydantic-factories"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write(
+        {
+            "app/pay.py": """
+                import requests
+                import pydantic
+            """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_runtime_requirements_file_wins_over_dev_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "requirements.txt": "flask>=3.0\n",
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+_DEV_FLASK = '[project]\nname = "app"\ndependencies = []\n[dependency-groups]\ndev = ["flask"]\n'
+
+
+@pytest.mark.parametrize(
+    ("files", "package"),
+    [
+        ({"pyproject.toml": _DEV_FLASK, "requirements-prod.txt": "flask\n"}, "flask"),
+        ({"pyproject.toml": _DEV_FLASK, "environment.yml": "dependencies:\n  - flask\n"}, "flask"),
+        ({"pyproject.toml": _DEV_FLASK, "pixi.toml": '[dependencies]\nflask = "*"\n'}, "flask"),
+        # the runtime dependencies are not in this file
+        ({"pyproject.toml": '[dependency-groups]\ndev = ["flask"]\n'}, "flask"),
+        ({"pyproject.toml": _DEV_FLASK.replace("dependencies = []", 'dynamic = ["dependencies"]')}, "flask"),
+        # a similar name in `dev` says nothing about the package itself
+        ({"pyproject.toml": _DEV_FLASK.replace("= []", '= ["redis"]').replace("flask", "django-redis")}, "redis"),
+        (
+            {"pyproject.toml": _DEV_FLASK.replace("= []", '= ["psycopg2-binary"]').replace("flask", "psycopg2")},
+            "psycopg2",
+        ),
+    ],
+)
+def test_wc102_any_other_declaration_wins_over_the_dev_group(tmp_path, files, package):
+    repo = Repo(tmp_path).write({**files, "app/__init__.py": ""}).commit()
+    repo.write({"app/pay.py": f"import {package}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dev_dependency_imported_only_for_type_checking(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write(
+        {
+            "app/pay.py": """
+                from typing import TYPE_CHECKING
+
+                if TYPE_CHECKING:
+                    import pytest
+            """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_warns_for_dependency_included_from_dev_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    lint = ["ruff"]
+                    dev = [
+                        "pytest",
+                        {include-group = "lint"},
+                    ]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import ruff\n"})
+
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.severity.value == "warning"
+    assert "ruff" in f.message
+
+
+def test_wc102_allows_dev_dependency_imported_by_test_code(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"tests/test_pay.py": "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_nested_runtime_requirements(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "requirements/prod.txt": "flask>=3.0\n",
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_pipfile_packages(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "Pipfile": """
+                    [packages]
+                    flask = "*"
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_non_dev_dependency_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                    web = ["flask"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "pyproject",
+    [
+        """
+        [project]
+        name = "app"
+        optional-dependencies = 3
+
+        [dependency-groups]
+        dev = ["pytest"]
+        """,
+        """
+        [project]
+        name = "app"
+
+        [dependency-groups]
+        dev = ["pytest"]
+
+        [tool.poetry]
+        extras = ["a"]
+        """,
+    ],
+)
+def test_wc102_ignores_invalid_optional_dependency_types(tmp_path, pyproject):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": pyproject,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    assert findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "noxfile.py",
+        "conftest.py",
+        "docs/conf.py",
+        "scripts/task.py",
+    ],
+)
+def test_wc102_allows_dev_dependency_in_tooling_files(tmp_path, path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({path: "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_optional_dependency_imported_by_application_code(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [project.optional-dependencies]
+                    testing = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_runtime_dependency_also_in_dev_group(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dependencies = ["pytest"]
+
+                    [dependency-groups]
+                    dev = ["pytest"]
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import pytest\n"})
+
+    assert not findings_for(repo.check(), "WC102")
 
 
 def test_dependency_classification(tmp_path):
@@ -1073,3 +1551,59 @@ def test_wc102_staged_check_reads_the_staged_requires_python(tmp_path):
     repo.git("add", "-A")
     (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.12"\n')
     assert findings_for(repo.check(staged=True), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_setup_cfg_install_requires(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+
+                    [dependency-groups]
+                    dev = ["flask"]
+                """,
+                "setup.cfg": """
+                    [options]
+                    install_requires =
+                        flask>=3.0
+                """,
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_allows_dependency_also_in_dynamic_setuptools_dependencies(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "pyproject.toml": """
+                    [project]
+                    name = "app"
+                    dynamic = ["dependencies"]
+
+                    [dependency-groups]
+                    dev = ["flask"]
+
+                    [tool.setuptools.dynamic]
+                    dependencies = {file = ["requirements/base.txt"]}
+                """,
+                "requirements/base.txt": "flask>=3.0\n",
+                "app/__init__.py": "",
+            }
+        )
+        .commit()
+    )
+
+    repo.write({"app/pay.py": "import flask\n"})
+
+    assert not findings_for(repo.check(), "WC102")

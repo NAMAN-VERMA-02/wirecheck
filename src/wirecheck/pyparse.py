@@ -29,6 +29,7 @@ from .model import (
     NameUse,
     PatchTarget,
     Symbol,
+    TypedAttr,
 )
 
 # Must be the whole comment: a typo in the brackets or a mention in a sentence must not silence every rule.
@@ -301,14 +302,19 @@ class _Scope:
 
 
 class _Collector(ast.NodeVisitor):
-    def __init__(self, mod: Module) -> None:
+    def __init__(self, mod: Module, shadowed: set[str] | None = None, rebound: set[str] | None = None) -> None:
         self.mod = mod
+        # A module that defines its own `list` / `str` / ... and a name some scope declares
+        # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
+        self.shadowed = shadowed or set()
+        self.rebound = rebound or set()
         self.class_stack: list[str] = []
         self.func_depth = 0
         self.try_depth = 0
         self.type_checking_depth = 0
         self.debug_depth = 0
         self.version_depth = 0
+        self.main_depth = 0
         self.version_flags: set[str] = set()  # names assigned from a look at the version
         self.envs: list[dict[str, str]] = []
         self._handled: set[int] = set()
@@ -455,7 +461,9 @@ class _Collector(ast.NodeVisitor):
             )
             if self.mod.is_test and node.name.startswith("test"):
                 sym = self.mod.symbols[qual]
-                sym.test_asserts, sym.test_skips = pyfacts.test_facts(node)
+                sym.test_asserts, sym.test_skips, sym.test_exact_asserts, sym.test_weak_asserts = pyfacts.test_facts(
+                    node
+                )
                 if sym.test_asserts == 0:
                     sym.test_unchecked = pyfacts.unchecked_test(node)
         self._docstring_markers(node)
@@ -500,6 +508,12 @@ class _Collector(ast.NodeVisitor):
         self.guards.pop()
         self.envs.pop()
         self.scope = outer_scope
+        self.mod.typed_attrs.extend(
+            TypedAttr(name, attr, line, typ)
+            for name, attr, line, typ in pyfacts.typed_attr_refs(
+                node, node.body, self_type, self.shadowed, self.rebound
+            )
+        )
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._add_function(node)
@@ -742,6 +756,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    in_main=self.main_depth > 0,
                 )
             )
             if alias.name.split(".")[0] in _LOGGING_MODULES:
@@ -766,6 +781,7 @@ class _Collector(ast.NodeVisitor):
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                         version_checked=self.version_depth > 0,
+                        in_main=self.main_depth > 0,
                     )
                 )
                 continue
@@ -782,6 +798,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    in_main=self.main_depth > 0,
                 )
             )
 
@@ -899,8 +916,13 @@ class _Collector(ast.NodeVisitor):
             self.type_checking_depth += 1
         if is_debug:
             self.debug_depth += 1
+        main_guard = is_main and not self.func_depth
+        if main_guard:
+            self.main_depth += 1
         for stmt in node.body:
             self.visit(stmt)
+        if main_guard:
+            self.main_depth -= 1
         if is_debug:
             self.debug_depth -= 1
         if is_tc:
@@ -1243,18 +1265,26 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error = f"{type(exc).__name__}: {exc.msg}"
             mod.parse_error_line = exc.lineno or 0
         return mod
-    collector = _Collector(mod)
+    collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
+    mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
         for use, scope in collector.scoped_loads
         if use.name in mod.bound_names and scope.binder(use.name) is None
     ]
+    module_level = [s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    mod.typed_attrs.extend(
+        TypedAttr(name, attr, line, typ)
+        for name, attr, line, typ in pyfacts.typed_attr_refs(
+            None, module_level, "", collector.shadowed, collector.rebound
+        )
+    )
     # A read whose every local binding in the same function comes below it: the name is a local of
     # that function, so the read cannot fall back to the module, and it raises UnboundLocalError.
     # A binding inside a loop or a `try` may already have run, so those names are left alone.

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import os
 import re
 import sys
+import tomllib
 from collections.abc import Iterator
+from functools import cache
 from pathlib import PurePosixPath
 
 from ..deps import _NEWER_STDLIB
 from ..gitdiff import ChangeSet, decode_source, decode_text
+from ..index import list_files
 from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
 _BUILTIN_NAMES = set(dir(builtins)) | {
@@ -84,6 +89,24 @@ _REMOVED_STDLIB = {
 # These names are intentional in practice: CPython's test package and the
 # standard-library module that prints the Zen of Python.
 _STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
+
+# Modules that only exist inside another program (embedded Python / host runtime)
+# and are not distributed on PyPI in that form.
+_HOST_SUPPLIED_MODULES = frozenset(
+    {
+        "bpy",  # Blender
+        "bmesh",  # Blender
+        "gdb",  # GDB
+        "lldb",  # LLDB
+        "idaapi",  # IDA Pro
+        "idc",  # IDA Pro
+        "maya",  # Autodesk Maya
+        "hou",  # SideFX Houdini
+        "unreal",  # Unreal Engine
+        "machine",  # MicroPython
+        "micropython",  # MicroPython
+    }
+)
 
 
 def _public_names(m: Module) -> set[str]:
@@ -261,13 +284,123 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
+def _top_level_import_graph(
+    ctx: CheckContext,
+) -> dict[str, list[tuple[str, str | None, int]]]:
+    """Build unconditional top-level from-import dependencies."""
+    graph: dict[str, list[tuple[str, str | None, int]]] = {}
+
+    for module in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
+        for imp in module.imports:
+            if (
+                imp.in_function
+                or imp.in_main
+                or imp.type_checking
+                or imp.in_try
+                or imp.is_star
+                or imp.name is None
+                or not imp.module
+            ):
+                continue
+
+            submodule = ctx.index.resolve(f"{imp.module}.{imp.name}")
+            target = submodule or ctx.index.resolve(imp.module)
+            if target is not None:
+                # A submodule import is not a binding request from its parent.
+                imported_name = None if submodule is not None else imp.name
+                graph.setdefault(module.name, []).append((target.name, imported_name, imp.line))
+
+    return graph
+
+
+def _top_level_import_path(
+    graph: dict[str, list[tuple[str, str | None, int]]],
+    start: str,
+    goal: str,
+) -> tuple[list[str], list[tuple[str, str | None, int]]] | None:
+    """Find a dependency path and retain each edge's imported name and line."""
+    from collections import deque
+
+    if start == goal:
+        return [start], []
+
+    queue = deque([start])
+    visited = {start}
+    parent: dict[str, tuple[str, str | None, int]] = {}
+
+    while queue:
+        current = queue.popleft()
+        for dependency, imported_name, line in graph.get(current, []):
+            if dependency in visited:
+                continue
+
+            visited.add(dependency)
+            parent[dependency] = (current, imported_name, line)
+
+            if dependency == goal:
+                path = [goal]
+                edges = []
+                node = goal
+                while node != start:
+                    previous, name, edge_line = parent[node]
+                    edges.append((node, name, edge_line))
+                    path.append(previous)
+                    node = previous
+                path.reverse()
+                edges.reverse()
+                return path, edges
+
+            queue.append(dependency)
+
+    return None
+
+
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
+    import_graph = _top_level_import_graph(ctx)
     for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         for imp in m.imports:
-            if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
+            if imp.in_try or imp.in_main or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue
+
+            if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
+                # Importing a project submodule through its package is not
+                # a dependency on the package itself.
+                submodule = idx.resolve(f"{imp.module}.{imp.name}")
+                target = idx.resolve(imp.module)
+
+                if submodule is None and target is not None:
+                    cycle = _top_level_import_path(import_graph, target.name, m.name)
+                    if cycle is not None:
+                        path, edges = cycle
+
+                        # The circle loads when it can start at some module that has bound the
+                        # requested name before its own import in the circle. Which module comes
+                        # first is not known, so report only when no start works.
+                        ring = [(target.name, imp.name, imp.line), *edges]
+                        safe = False
+                        for i, (destination, imported_name, _line) in enumerate(ring):
+                            loaded = idx.resolve(destination)
+                            bound_line = loaded.top_bound_lines.get(imported_name, 0) if loaded else 0
+                            if imported_name is None or 0 < bound_line < ring[(i + 1) % len(ring)][2]:
+                                safe = True
+                                break
+
+                        if safe:
+                            continue
+
+                        route = " -> ".join(path)
+                        yield finding(
+                            "WC101",
+                            Severity.WARNING,
+                            m,
+                            imp.line,
+                            f"This `from` import may create a circular import: `{m.name}` -> {route}",
+                            "The dependency cycle is statically visible, but whether it causes an ImportError depends on import order and whether the requested names are bound before the cycle returns.",
+                            f"{m.name}->{route}",
+                        )
+
             target = idx.resolve(imp.module)
             if imp.name is None or imp.is_star:
                 if target is not None:
@@ -368,6 +501,106 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
 
 
+def _script_entries(text: str) -> dict[tuple[str, str], str]:
+    """Read only the three supported script tables, including their dotted-key forms."""
+    data = tomllib.loads(text)
+    entries = {}
+    for table in ("project.scripts", "project.gui-scripts", "tool.poetry.scripts"):
+        values = data
+        for part in table.split("."):
+            values = values.get(part) if isinstance(values, dict) else None
+        if isinstance(values, dict):
+            entries.update({(table, key): value for key, value in values.items() if isinstance(value, str)})
+    return entries
+
+
+def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> int:
+    """Locate a simple entry in its table, not another entry with the same value."""
+    header = ""
+    for number, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if stripped.startswith("["):
+            header = raw
+        if "=" not in raw or stripped.startswith("#") or (value not in raw and "\\" not in raw):
+            continue
+        try:
+            if _script_entries(f"{header}\n{raw}").get(entry) == value:
+                return number
+        except tomllib.TOMLDecodeError:
+            continue
+    return next((n for n, raw in enumerate(lines, 1) if value in raw and not raw.lstrip().startswith("#")), 1)
+
+
+def unresolved_script_entries(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: newly declared simple script entry points must resolve in this project."""
+    idx = ctx.index
+    for path in ctx.changes.changed_files:
+        if PurePosixPath(path).name != "pyproject.toml" or ctx.config.is_excluded(path) or ctx.is_test_data(path):
+            continue
+        if ctx.changes.staged:
+            text = ctx.changes.current_sources.get(path, "")
+        else:
+            try:
+                file = idx.root / path
+                if file.stat().st_size > ctx.config.max_file_bytes:
+                    continue
+                text = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+        try:
+            old = _script_entries(ctx.changes.base_sources.get(path) or "")
+            new = _script_entries(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        lines = text.splitlines()
+        for entry, value in new.items():
+            if old.get(entry) == value:
+                continue
+            module, _, name = (part.strip() for part in value.partition(":"))
+            if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+                continue  # extras, dotted attributes and non-object script entries
+            if not idx.is_project_module(module):
+                continue
+            line = _script_entry_line(lines, entry, value)
+            ignore = _SUPPRESS_RE.search(lines[line - 1]) if lines else None
+            if ignore and _ignored_rules(ignore[1]) & {"*", "WC101"}:
+                continue
+            target = idx.resolve(module)
+            if target is None:
+                parent_name, _, last = module.rpartition(".")
+                parent = idx.resolve(parent_name) if parent_name else None
+                if parent is not None and idx.module_defines(parent, last) is not False:
+                    continue
+                if any(n.startswith(module + ".") for n in idx.modules) or unknowable_module(ctx, module):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line,
+                    f"`{module}` is not a module in this project (script entry point `{entry[1]}`)",
+                    _missing_module_hint(ctx, module, name),
+                    module,
+                )
+            elif idx.module_defines(target, name) is False:
+                if (
+                    defined_in_any_copy(ctx, module, name)
+                    or name in idx.foreign_attr_stores
+                    or (target.is_package and ctx.deps.is_external(module.split(".")[0]))
+                    or module in ctx.deps.maturin_modules
+                ):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line,
+                    f"`{name}` is not defined in `{module}` ({target.path})",
+                    did_you_mean(name, _public_names(target)) or f"Check `{target.path}` for the real name.",
+                    f"{module}.{name}",
+                )
+
+
 def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: a new source-root module must not shadow a standard-library module."""
     for m in ctx.changed_modules(importable_only=True):
@@ -401,10 +634,154 @@ def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+_FLASK_ROUTE_ATTRS = frozenset({"route", "get", "post", "put", "delete", "patch"})
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _flask_url_for_names(tree: ast.AST) -> set[str]:
+    """Return local names bound to `flask.url_for` in a module AST."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "flask":
+            for alias in node.names:
+                if alias.name == "url_for":
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _has_dynamic_flask_routing(tree: ast.AST) -> bool:
+    """Return True if the module uses Flask routing patterns we cannot statically enumerate."""
+    on_functions = {
+        id(dec)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for dec in node.decorator_list
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "view_functions":
+            return True
+        if isinstance(node, ast.Call):
+            # `app.route(p)(view)`, a helper around it, or a class as in Flask-RESTX
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "route" and id(node) not in on_functions:
+                return True
+            if (
+                isinstance(node.func, ast.Call)
+                and isinstance(node.func.func, ast.Attribute)
+                and node.func.func.attr in _FLASK_ROUTE_ATTRS
+            ):
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"add_resource", "endpoint"}:
+                return True
+            if isinstance(node.func, ast.Name) and node.func.id == "Rule":
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "Rule":
+                return True
+    return False
+
+
+def _collect_flask_views(ctx: CheckContext) -> set[str] | None:
+    """Return known Flask endpoint names, or None if unreadable routing is present."""
+    views: set[str] = {"static"}
+    for mod in ctx.index.modules.values():
+        if mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            return None
+        if _has_dynamic_flask_routing(tree):
+            return None
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    if (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and dec.func.attr in _FLASK_ROUTE_ATTRS
+                    ):
+                        ep = next((kw.value for kw in dec.keywords if kw.arg == "endpoint"), None)
+                        ep_name = _const_str(ep) if ep is not None else node.name
+                        if ep_name is None:
+                            return None
+                        views.add(ep_name)
+            elif (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_url_rule"
+            ):
+                ep = next((kw.value for kw in node.keywords if kw.arg == "endpoint"), None)
+                if ep is not None:
+                    ep_name = _const_str(ep)
+                    if ep_name is None:
+                        return None
+                    views.add(ep_name)
+                elif len(node.args) >= 2:
+                    ep_name = _const_str(node.args[1])
+                    if ep_name is None:
+                        return None
+                    views.add(ep_name)
+                else:
+                    return None
+    # Without a single view the app lives somewhere else, e.g. in an installed package.
+    return views if len(views) > 1 else None
+
+
+def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: `flask.url_for("name")` referencing a Flask view that does not exist."""
+    calls: list[tuple[Module, int, str]] = []
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        url_for_names = _flask_url_for_names(tree)
+        if not url_for_names:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not (isinstance(node.func, ast.Name) and node.func.id in url_for_names):
+                continue
+            if not node.args or not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, node.lineno)):
+                continue
+            target = _const_str(node.args[0])
+            if target is not None and "." not in target:
+                calls.append((mod, node.lineno, target))
+    # Reading every module is slow, so only when there is a new call to look up.
+    views = _collect_flask_views(ctx) if calls else None
+    if views is None:
+        return
+    for mod, line, target in calls:
+        if target in views:
+            continue
+        best = close_matches(target, sorted(views))
+        hint = "Did you mean " + ", ".join(f"`{b}`" for b in best) + "?" if best else ""
+        yield finding(
+            "WC101",
+            Severity.ERROR,
+            mod,
+            line,
+            f"`url_for({target!r})` references view `{target}`, which does not exist",
+            hint,
+            target,
+        )
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
+    yield from missing_url_for_views(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
@@ -473,7 +850,20 @@ def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, 
     return f"`{info.name}` ({mod.path}:{info.line}) has no member `{attr}`", hint, f"{cls}.{attr}"
 
 
-_SETUP_PY_BUILD_PACKAGES = frozenset({"setuptools", "pkg_resources", "wheel"})
+# Tools supply their own packages when loading these conventional files.
+_TOOL_FILE_PACKAGES = {
+    "setup.py": frozenset({"setuptools", "pkg_resources", "wheel"}),
+    "noxfile.py": frozenset({"nox"}),
+    "tasks.py": frozenset({"invoke"}),
+    "fabfile.py": frozenset({"fabric"}),
+    "SConstruct": frozenset({"SCons"}),
+    "conanfile.py": frozenset({"conans", "conan"}),
+}
+
+
+def _is_tool_supplied_package(path: str, top: str) -> bool:
+    """Whether the tool running this file supplies the imported package."""
+    return top in _TOOL_FILE_PACKAGES.get(PurePosixPath(path).name, ())
 
 
 def _tops_imported_before(ctx: CheckContext) -> set[str]:
@@ -481,20 +871,18 @@ def _tops_imported_before(ctx: CheckContext) -> set[str]:
     tops: set[str] = set()
     for m in ctx.index.by_path.values():
         changed = m.path in ctx.changes.changed_files
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if imp.level or not imp.module or (changed and ctx.is_new_line(m, imp.line)):
                 continue
             top = imp.module.split(".")[0]
-            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+            if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
             tops.add(top)
     for m in ctx.index.scripts.values():
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         for imp in m.imports:
             if not imp.level and imp.module and m.path not in ctx.changes.changed_files:
                 top = imp.module.split(".")[0]
-                if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
+                if _is_tool_supplied_package(m.path, top):
                     continue
                 tops.add(top)
     return tops
@@ -557,7 +945,6 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
-        is_setup_py = PurePosixPath(m.path).name == "setup.py"
         seen: set[str] = set()
         too_new: set[str] = set()
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
@@ -565,8 +952,8 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
-            if is_setup_py and top in _SETUP_PY_BUILD_PACKAGES:
-                continue  # pip supplies setuptools/wheel for legacy setup.py builds
+            if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
+                continue
             if top in seen or top in optional or ctx.index.is_project_module(imp.module):
                 continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
             if ctx.index.exists_near(m.path, top):
@@ -595,6 +982,16 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
                     message = f"`{top}` was removed from the standard library in Python {version}"
                     hint = f"Use {instead} instead." if instead else "The standard library has no replacement for it."
                 yield finding("WC102", Severity.WARNING if relaxed else Severity.ERROR, m, imp.line, message, hint, top)
+            elif kind == "dev-only" and ctx.is_library(m) and not imp.type_checking:
+                yield finding(
+                    "WC102",
+                    Severity.WARNING,
+                    m,
+                    imp.line,
+                    f"package `{top}` is declared only as a development dependency",
+                    "Move it to the project's runtime dependencies if application code requires it.",
+                    top,
+                )
             elif kind == "installed-undeclared" and declared_any and not imp.type_checking:
                 yield finding(
                     "WC102",
@@ -706,9 +1103,20 @@ def _is_databricks_notebook(ctx: CheckContext, m: Module) -> bool:
     return first_line == "# Databricks notebook source"
 
 
+def _has_snakemake_file(ctx: CheckContext) -> bool:
+    """Whether the project has a Snakefile or a ``*.smk`` file."""
+    index = ctx.index
+    if index.staged_tree is not None:
+        paths = index.staged_tree.blobs
+    else:
+        paths = list_files(index.root, ctx.config)
+    return any(PurePosixPath(p).name == "Snakefile" or p.endswith(".smk") for p in paths)
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
+    has_snakemake_file: bool | None = None
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
@@ -725,6 +1133,11 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             if (use.name, use.line) in m.nameerror_guarded:
                 continue
+            if use.name == "snakemake":
+                if has_snakemake_file is None:
+                    has_snakemake_file = _has_snakemake_file(ctx)
+                if has_snakemake_file:
+                    continue
             reported.add(use.name)
             if isinstance(use, HiddenUse):
                 yield finding(
@@ -768,11 +1181,162 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A method from another language, or from an old Python, and the real one for the same job.
+_BUILTIN_ALIASES: dict[str, dict[str, str]] = {
+    "list": {
+        "push": "`append`",
+        "push_back": "`append`",
+        "add": "`append`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "count_of": "`count`",
+        "removeAt": "`pop`",
+        "remove_at": "`pop`",
+        "contains": "`in`",
+        "includes": "`in`",
+        "isEmpty": "`not items`",
+        "forEach": "a `for` loop",
+    },
+    "dict": {
+        "has_key": "`key in d`",
+        "hasKey": "`key in d`",
+        "containsKey": "`key in d`",
+        "size": "`len()`",
+        "length": "`len()`",
+        "remove": "`pop`",
+        "push": "`d[key] = value`",
+    },
+    "str": {
+        "trim": "`strip`",
+        "trimStart": "`lstrip`",
+        "trimEnd": "`rstrip`",
+        "toUpperCase": "`upper`",
+        "toLowerCase": "`lower`",
+        "startsWith": "`startswith`",
+        "endsWith": "`endswith`",
+        "includes": "`sub in s`",
+        "contains": "`sub in s`",
+        "length": "`len()`",
+        "size": "`len()`",
+        "substr": "a slice",
+        "substring": "a slice",
+    },
+    "tuple": {"size": "`len()`", "length": "`len()`", "push": "`+`", "append": "`+`"},
+    "set": {"size": "`len()`", "length": "`len()`", "push": "`add`", "contains": "`in`"},
+    "int": {"toString": "`str()`", "to_s": "`str()`", "abs": "`abs()`"},
+    "float": {"toString": "`str()`", "to_s": "`str()`"},
+}
+
+
+def builtin_members(ctx: CheckContext) -> Iterator[Finding]:
+    """WC105: a method or attribute that the builtin a name holds does not have.
+
+    The parse keeps every attribute access on a name of a known builtin type; whether the type
+    has that attribute is decided here, so the answer comes from the interpreter that runs the
+    check and not from the one that wrote the parse cache.
+    """
+    for m in ctx.changed_modules():
+        reported: set[tuple[str, str]] = set()
+        for ref in m.typed_attrs:
+            if (ref.base, ref.attr) in reported or not ctx.is_new_line(m, ref.line):
+                continue
+            known = _builtin_attrs(ref.type_name)
+            if ref.attr in known:
+                continue
+            reported.add((ref.base, ref.attr))
+            alias = _BUILTIN_ALIASES.get(ref.type_name, {}).get(ref.attr, "")
+            hint = f"`{ref.type_name}` has no `{ref.attr}`. Use {alias} instead."
+            if not alias:
+                near = did_you_mean(ref.attr, known)
+                hint = (
+                    near
+                    or f"`{ref.type_name}` objects have no `{ref.attr}`. Check the real name in `dir({ref.type_name})`."
+                )
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                ref.line,
+                f"`{ref.base}.{ref.attr}`: `{ref.type_name}` has no `{ref.attr}`",
+                hint,
+                f"{ref.type_name}.{ref.attr}",
+            )
+
+
+@cache
+def _builtin_attrs(type_name: str) -> frozenset[str]:
+    cls = getattr(builtins, type_name, None)
+    return frozenset(name for name in dir(cls) if not name.startswith("__")) if cls is not None else frozenset()
+
+
+def _missing_context_methods(ctx: CheckContext, cls: str, statement: str) -> list[str]:
+    """The methods `statement` needs that a `cls` instance certainly does not have."""
+    idx = ctx.index
+    # `class_has_member` answers True for every dunder. "" is nobody's member, so it answers
+    # False only when the class and its whole ancestry are known.
+    if idx.class_has_member(cls, "") is not False:
+        return []
+    prefix = "a" if statement == "async with" else ""
+    return [
+        name
+        for name in (f"__{prefix}enter__", f"__{prefix}exit__")
+        if name not in idx.foreign_attr_stores and not _defines_dunder(ctx, cls, name)
+    ]
+
+
+def _defines_dunder(ctx: CheckContext, cls: str, name: str) -> bool:
+    idx = ctx.index
+    if idx.lookup_member_owner(cls, name):
+        return True
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is None:
+                return True  # unknown base: assume it has the method
+            if base.kind != "builtin":
+                todo.append(base.fq)
+            elif idx._builtin_has(base.fq, name):
+                return True
+    return False
+
+
+def _not_context_managers(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    """WC105: `with Cart():` where `Cart` is a project class without the context manager methods."""
+    idx = ctx.index
+    for nc in m.name_calls:
+        statement = nc.call.with_statement
+        if not statement or nc.call.expects_error or not ctx.is_new_line(m, nc.call.line):
+            continue
+        ref = idx.resolve_dotted(m, nc.callee)
+        if ref is None or ref.kind != "class":
+            continue
+        missing = _missing_context_methods(ctx, ref.fq, statement)
+        if not missing:
+            continue
+        o_mod, info = idx.class_info(ref.fq)  # type: ignore[misc]
+        names = " and ".join(f"`{name}`" for name in missing)
+        yield finding(
+            "WC105",
+            Severity.ERROR,
+            m,
+            nc.call.line,
+            f"`{statement} {nc.callee}(...)` raises TypeError: `{info.name}` ({o_mod.path}:{info.line}) has no {names}",
+            f"Add {names} to `{info.name}`, or do not use it in `{statement}`.",
+            f"{ref.fq}.{missing[0]}",
+        )
+
+
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
-    Also setterless properties and missing names in `patch.object` or `monkeypatch.setattr`.
+    Also setterless properties, missing names in `patch.object` or `monkeypatch.setattr`, and a
+    method that the builtin a name holds does not have.
     """
+    yield from builtin_members(ctx)
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():
@@ -794,6 +1358,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             if problem is not None:
                 message, hint, missing = problem
                 yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
+
+        yield from _not_context_managers(ctx, m)
 
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:
