@@ -2455,3 +2455,46 @@ def test_a_session_without_a_coverage_report_leaves_the_claim_unbacked(tmp_path)
     )
     *_, coverage = C.read_task(t)
     assert coverage == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "`app/a.py` has 100% test coverage.",
+        "Coverage is 100% for `app/a.py`.",
+        "The new module has 100% line coverage.",
+        "Branch coverage is 80%.",
+        "Diff coverage is 100%.",
+        "Coverage was 80% before and is 95% now.",
+    ],
+)
+def test_a_number_about_one_file_branch_or_the_past_is_not_a_claim(message):
+    # The session's total says nothing about one file, and a past number is not this report.
+    assert [c for c in C.extract_claims(message) if c.kind == "coverage"] == [], message
+
+
+@pytest.mark.parametrize(
+    "command, output, error, total",
+    [
+        ("coverage report", "Name     Stmts   Miss  Cover\nTOTAL     1240     58    95%\n", False, 95.0),
+        ("uv run coverage report", "Name     Stmts   Miss  Cover\nTOTAL     1240     58    95%\n", False, 95.0),
+        ("make coverage", "TOTAL                     1240     58    95%\n", False, 95.0),
+        (
+            "python -m pytest --cov=src -q",
+            "Required test coverage of 90% reached. Total coverage: 95.32%\n",
+            True,  # fail_under stops the run after the summary is written
+            95.32,
+        ),
+    ],
+)
+def test_the_total_is_read_from_any_command(tmp_path, command, output, error, total):
+    t = _transcript(
+        tmp_path,
+        _user("Fix the parser"),
+        _tool("c1", "Bash", {"command": command}),
+        _result("c1", output, error),
+        _say("Test coverage is now 95%."),
+    )
+    *_, coverage = C.read_task(t)
+    assert coverage is not None, command
+    assert [r.percent for r in coverage] == pytest.approx([total]), command
