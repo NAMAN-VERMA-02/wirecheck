@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 
 from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..pyfacts import normalise_data_path
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 
@@ -839,23 +840,16 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
-def _normalise_data_path(raw: str) -> str:
-    path = raw.replace("\\", "/")
-    while path.startswith("./"):
-        path = path[2:]
-    return path
-
-
 def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
-    """WC203 (warning): deleted or renamed non-Python files still referenced by exact repo-relative path."""
+    """WC203 (warning): deleted or renamed non-Python files still read by exact repo-relative path."""
     deleted = ctx.changes.deleted_other
     if not deleted:
         return
-    # Skip paths that still exist in the working tree (e.g. recreated after deletion).
+    # Only paths with a `/` are matched, and paths still present in the working tree are skipped.
     gone = {
-        _normalise_data_path(old): new
+        norm: new
         for old, new in deleted.items()
-        if ctx.changes.staged or not (ctx.index.root / old).exists()
+        if "/" in (norm := normalise_data_path(old)) and (ctx.changes.staged or not (ctx.index.root / old).exists())
     }
     if not gone:
         return
@@ -864,7 +858,7 @@ def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
             continue
         reported: set[tuple[int, str]] = set()
         for ref in m.path_refs:
-            norm = _normalise_data_path(ref.name)
+            norm = normalise_data_path(ref.name)
             if norm not in gone or (ref.line, norm) in reported:
                 continue
             reported.add((ref.line, norm))

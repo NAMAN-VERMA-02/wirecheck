@@ -376,38 +376,294 @@ def test_malformed_bracket_never_silences_all(comment):
     assert "*" not in m.suppressions.get(1, set())
 
 
-def test_path_refs_capture_literals_and_skip_docstrings_and_urls():
+def test_path_refs_capture_only_unguarded_direct_reads():
     from wirecheck.model import NameUse
 
     m = parse(
         r'''
         """Module mentions data/module_doc.json."""
+        import codecs
+        import contextlib
+        import io
+        import os
         from pathlib import Path
 
         PLAIN = "plain text"
         ROOT = "root.json"
         URL = "https://example.com/data/rates.json"
+        LOCKS = {"poetry.lock", "package-lock.json"}
 
 
         class Loader:
             """Class mentions data/class_doc.json."""
 
-            def load(self):
+            def load(self, mode, flag, tmp):
                 """Method mentions data/func_doc.json."""
                 raw = open("data/rates.json").read()
+                explicit = open("data/explicit.json", "r").read()
+                io_read = io.open("data/io_read.json", encoding="utf-8").read()
+                codecs_read = codecs.open("data/codecs_read.json", "rb").read()
+                rw = open("data/rw.json", "r+").read()
                 win = Path(r"data\win_rates.json").read_text()
+                blob = Path("data/blob.bin").read_bytes()
+                p_open = Path("data/p_open.json").open("rb").read()
+                bare = open("config.json").read()
+                _ = tmp / "config.json"
+                _ = Path("conf") / "config.json"
+                open("data/w.json", "w").write("x")
+                open("data/mode_kw.json", mode="wb").write(b"x")
+                open("data/append.json", "a").write("x")
+                open("data/excl.json", "x").write("x")
+                open("data/dyn.json", mode).read()
+                Path("data/wt.json").write_text("x")
+                Path("data/wb.json").write_bytes(b"x")
+                Path("data/pw.json").open("w").write("x")
+                if os.path.exists("data/guarded.json"):
+                    open("data/guarded.json").read()
+                else:
+                    open("data/else_branch.json").read()
+                if os.path.isfile("data/isfile.json"):
+                    Path("data/isfile.json").read_text()
+                if Path("data/p_exists.json").exists():
+                    Path("data/p_exists.json").read_bytes()
+                _ = open("data/ternary.json").read() if Path("data/ternary.json").exists() else ""
+                try:
+                    open("data/caught.json").read()
+                except FileNotFoundError:
+                    pass
+                try:
+                    open("data/broad_caught.json").read()
+                except Exception:
+                    pass
+                with contextlib.suppress(FileNotFoundError):
+                    open("data/suppressed.json").read()
+                if flag:
+                    if not os.path.exists("data/scoped.json"):
+                        return None
+                    open("data/scoped.json").read()
+                open("data/scoped.json").read()
 
                 def inner():
                     """Nested function mentions data/inner_doc.json."""
                     return "data/nested.json"
 
-                return raw, win, inner()
+                return raw, explicit, io_read, codecs_read, rw, win, blob, p_open, bare, inner()
         '''
     )
     assert m.path_refs == [
-        NameUse("root.json", 6),
-        NameUse("data/rates.json", 15),
-        NameUse(r"data\win_rates.json", 16),
-        NameUse("data/nested.json", 20),
+        NameUse("data/rates.json", 20),
+        NameUse("data/explicit.json", 21),
+        NameUse("data/io_read.json", 22),
+        NameUse("data/codecs_read.json", 23),
+        NameUse("data/rw.json", 24),
+        NameUse(r"data\win_rates.json", 25),
+        NameUse("data/blob.bin", 26),
+        NameUse("data/p_open.json", 27),
+        NameUse("data/else_branch.json", 42),
+        NameUse("data/broad_caught.json", 53),
+        NameUse("data/scoped.json", 62),
     ]
     assert {"data", "rates", "json"} <= m.string_refs
+
+
+def test_path_refs_guard_isolation_and_edge_cases():
+    from wirecheck.model import NameUse
+
+    m = parse(
+        """
+        import contextlib
+        import os
+        import pytest
+        import my_mod
+        import my_obj
+
+        def loop_break(items):
+            for _ in items:
+                if not os.path.exists("data/break.json"):
+                    break
+            open("data/break.json").read()
+
+        def loop_continue(items):
+            for _ in items:
+                if not os.path.exists("data/cont.json"):
+                    continue
+                open("data/cont.json").read()
+            open("data/cont.json").read()
+
+        def loop_zero_iters(items):
+            for _ in items:
+                if not os.path.exists("data/zero.json"):
+                    return
+                open("data/zero.json").read()
+            open("data/zero.json").read()
+
+        def try_isolation():
+            try:
+                if not os.path.exists("data/try_guard.json"):
+                    return
+            except ValueError:
+                if not os.path.exists("data/exc_guard.json"):
+                    return
+            else:
+                open("data/try_guard.json").read()
+            finally:
+                open("data/exc_guard.json").read()
+            open("data/try_guard.json").read()
+            open("data/exc_guard.json").read()
+
+        def lambda_isolation(self):
+            try:
+                loader = lambda: open("data/lam_try.json").read()
+            except FileNotFoundError:
+                pass
+            if os.path.exists("data/lam_if.json"):
+                loader2 = lambda: open("data/lam_if.json").read()
+            self.assertRaises(FileNotFoundError, lambda: open("data/lam_ok.json").read())
+            return loader, loader2
+
+        def custom_names_and_termination(logger):
+            if not os.path.exists("data/skip.json"):
+                logger.skip()
+            open("data/skip.json").read()
+            if exists("data/unqual.json"):
+                open("data/unqual.json").read()
+            if os.path.lexists("data/lexists.json"):
+                open("data/lexists.json").read()
+            try:
+                open("data/custom_err.json").read()
+            except my_mod.OSError:
+                pass
+            try:
+                open("data/bare_except.json").read()
+            except:
+                pass
+            with my_obj.suppress(FileNotFoundError):
+                open("data/custom_sup.json").read()
+            with contextlib.suppress(FileNotFoundError), open("data/sup_ok.json") as f:
+                f.read()
+            with open("data/sup_late.json") as f, contextlib.suppress(FileNotFoundError):
+                f.read()
+            if os.path.exists("data/one.json"):
+                open("data/one.json").read()
+                open("data/other.json").read()
+            if os.path.exists("data/norm.json"):
+                open("data/./norm.json").read()
+                open("data//norm.json").read()
+        """
+    )
+    assert m.path_refs == [
+        NameUse("data/break.json", 12),
+        NameUse("data/cont.json", 18),
+        NameUse("data/cont.json", 19),
+        NameUse("data/zero.json", 26),
+        NameUse("data/try_guard.json", 36),
+        NameUse("data/exc_guard.json", 38),
+        NameUse("data/try_guard.json", 39),
+        NameUse("data/exc_guard.json", 40),
+        NameUse("data/lam_try.json", 44),
+        NameUse("data/lam_if.json", 48),
+        NameUse("data/skip.json", 55),
+        NameUse("data/unqual.json", 57),
+        NameUse("data/lexists.json", 59),
+        NameUse("data/custom_err.json", 61),
+        NameUse("data/custom_sup.json", 69),
+        NameUse("data/sup_late.json", 72),
+        NameUse("data/other.json", 76),
+    ]
+
+
+def test_path_refs_reject_custom_path_suppress_and_raises():
+    from wirecheck.model import NameUse
+
+    m = parse(
+        """
+        from contextlib import suppress
+        from pathlib import Path
+        from pytest import raises
+
+        def custom_names(helper, self):
+            with suppress(FileNotFoundError):
+                open("data/ok_sup.json").read()
+            with raises(FileNotFoundError):
+                open("data/ok_raises.json").read()
+            with helper.raises(FileNotFoundError):
+                open("data/fake_raises.json").read()
+            with self.assertRaisesCustom(FileNotFoundError):
+                open("data/fake_assert.json").read()
+            helper.assertRaises(FileNotFoundError, lambda: open("data/fake_call.json").read())
+
+        def shadowed_path():
+            class Path:
+                def exists(self):
+                    return True
+                def read_text(self):
+                    return ""
+            if Path("data/shadow_guard.json").exists():
+                open("data/shadow_guard.json").read()
+            Path("data/shadow_read.json").read_text()
+
+        def unimported_suppress():
+            def suppress(*_):
+                pass
+            with suppress(FileNotFoundError):
+                open("data/fake_sup.json").read()
+        """
+    )
+    assert m.path_refs == [
+        NameUse("data/fake_raises.json", 12),
+        NameUse("data/fake_assert.json", 14),
+        NameUse("data/fake_call.json", 15),
+        NameUse("data/shadow_guard.json", 24),
+        NameUse("data/fake_sup.json", 31),
+    ]
+
+
+def test_path_refs_open_and_os_import_shadowing():
+    from wirecheck.model import NameUse
+
+    m = parse(
+        """
+        import builtins as bi
+        import codecs
+        from codecs import open as c_open
+        import io as my_io
+        import os as my_os
+        import os.path as osp
+        from os.path import exists as ex
+
+        def aliases_work():
+            bi.open("data/bi_alias.json").read()
+            my_io.open("data/io_alias.json").read()
+            c_open(filename="data/codecs_alias.json").read()
+            c_open(filename="data/codecs_write.json", mode="w").write("x")
+            if my_os.path.exists("data/os_alias.json"):
+                open("data/os_alias.json").read()
+            if osp.isfile("data/osp_alias.json"):
+                open("data/osp_alias.json").read()
+            if ex("data/ex_alias.json"):
+                open("data/ex_alias.json").read()
+
+        def shadowed_reads(open, io, codecs, builtins):
+            open("data/shadow_open.json").read()
+            io.open("data/shadow_io.json").read()
+            codecs.open("data/shadow_codecs.json").read()
+            builtins.open("data/shadow_builtins.json").read()
+
+        def shadowed_os(os, fake_os):
+            if os.path.exists("data/shadow_os.json"):
+                my_io.open("data/shadow_os.json").read()
+            if fake_os.path.exists("data/fake_os.json"):
+                my_io.open("data/fake_os.json").read()
+
+        def shadowed_reassigned():
+            codecs = object()
+            codecs.open("data/reassigned_codecs.json").read()
+        """
+    )
+    assert m.path_refs == [
+        NameUse("data/bi_alias.json", 11),
+        NameUse("data/io_alias.json", 12),
+        NameUse("data/codecs_alias.json", 13),
+        NameUse("data/shadow_os.json", 30),
+        NameUse("data/fake_os.json", 32),
+    ]

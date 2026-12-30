@@ -1037,22 +1037,65 @@ def test_wc203_deleted_data_file_still_opened(tmp_path):
     assert "data/rates.json" in f.message and "deletes" in f.message
 
 
-def test_wc203_deleted_root_data_file_is_reported(tmp_path):
+def test_wc203_deleted_root_data_file_and_bare_names_are_ignored(tmp_path):
     repo = (
         Repo(tmp_path)
         .write(
             {
                 "config.json": '{"env": "prod"}\n',
-                "app/cfg.py": 'def load():\n    return open("config.json").read()\n',
+                "package-lock.json": "{}\n",
+                "conf/config.json": '{"env": "dev"}\n',
+                "app/cfg.py": (
+                    "from pathlib import Path\n"
+                    'LOCKS = {"poetry.lock", "package-lock.json"}\n'
+                    "def load(tmp):\n"
+                    '    _ = tmp / "config.json"\n'
+                    '    _ = Path("conf") / "config.json"\n'
+                    '    return open("config.json").read()\n'
+                ),
             }
         )
         .commit()
     )
-    repo.delete("config.json")
-    (f,) = findings_for(repo.check(), "WC203")
-    assert f.severity.value == "warning"
-    assert (f.path, f.line) == ("app/cfg.py", 2)
-    assert "config.json" in f.message
+    repo.delete("config.json").delete("package-lock.json")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_data_file_guarded_and_write_calls_stay_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/r.json": '{"ok": true}\n',
+                "app/use.py": (
+                    "import os\n"
+                    "from pathlib import Path\n"
+                    "def guarded():\n"
+                    '    if os.path.exists("data/r.json"):\n'
+                    '        return open("data/r.json").read()\n'
+                    "    return None\n"
+                    "def early_return():\n"
+                    '    if not Path("data/r.json").exists():\n'
+                    "        return None\n"
+                    '    return Path("data/r.json").read_text()\n'
+                    "def expected():\n"
+                    "    try:\n"
+                    '        return open("data/r.json").read()\n'
+                    "    except FileNotFoundError:\n"
+                    "        return None\n"
+                    "def writes():\n"
+                    '    open("data/r.json", "w").write("x")\n'
+                    '    Path("data/r.json").write_text("x")\n'
+                    "def reads_bytes():\n"
+                    '    return Path("data/r.json").read_bytes()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/r.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 20, "warning")]
 
 
 def test_wc203_deleted_data_file_requires_full_path(tmp_path):
@@ -1187,6 +1230,32 @@ def test_wc203_python_deletion_remains_error(tmp_path):
     repo.delete("app/extra.py")
     (f,) = findings_for(repo.check(), "WC203")
     assert f.severity.value == "error"
+
+
+def test_wc203_data_file_internal_separators_and_absolute_path(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/r.json": '{"ok": true}\n',
+                "app/use.py": (
+                    "def a():\n"
+                    '    return open("data/./r.json").read()\n'
+                    "def b():\n"
+                    '    return open("data//r.json").read()\n'
+                    "def c():\n"
+                    '    return open("/data/r.json").read()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/r.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [
+        ("app/use.py", 2, "warning"),
+        ("app/use.py", 4, "warning"),
+    ]
 
 
 # WC201: dataclasses.replace / _replace ----------------------------------------------
