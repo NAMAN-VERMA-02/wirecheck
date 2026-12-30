@@ -71,7 +71,7 @@ class GitRun:
 
 @dataclass
 class CoverageReport:
-    percent: float
+    percent: float | None  # None: a report in a format we cannot read a total from
     after_last_edit: bool
 
 
@@ -804,7 +804,7 @@ def _read_task(
     checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]] = {}
     check_output: dict[str, str] = {}
     shells: dict[str, int] = {}  # every command of the session, to read a coverage report out of its output
-    coverage: list[tuple[int, float]] = []  # position, percentage
+    coverage: list[tuple[int, float | None]] = []  # position, percentage
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
@@ -819,7 +819,6 @@ def _read_task(
     activity: list[float] = []  # lines where this session edited or ran something that may be a test, in any task
     quiet: dict[str, bool] = {}
     delegated: list[tuple[float, TestRun]] = []
-    coverage: list[tuple[int, float]] = []
     sub_edit = sub_checked_edit = -1.0
 
     def alone(agent: str, start: int, end: int) -> bool:
@@ -979,12 +978,12 @@ def _read_task(
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
                         # A test run can print the total even when fail_under stopped it.
-                        if percent := _coverage_percent(text):
-                            coverage.append((calls[tid][0], percent))
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((calls[tid][0], _coverage_percent(text)))
                     elif tid in shells:  # any other command can print it too: `coverage report`, `make coverage`
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
-                        if percent := _coverage_percent(text):
-                            coverage.append((shells[tid], percent))
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((shells[tid], _coverage_percent(text)))
                     elif (
                         tid in calls
                         and tid in handoffs
@@ -1052,6 +1051,9 @@ def _read_task(
 
 _COVERAGE_TABLE = re.compile(r"^TOTAL\b[^\n]*?(\d{1,3}(?:\.\d+)?)%\s*$", re.MULTILINE)
 _COVERAGE_TOTAL = re.compile(r"(?:total|overall)\s+coverage\b[^%\n]{0,24}?(\d{1,3}(?:\.\d+)?)\s*%", re.I)
+
+# Any coverage number, also from Go, Jest or Tarpaulin, whose totals `_coverage_percent` does not read.
+_COVERAGE_OUTPUT = re.compile(r"^TOTAL\b.*\d\s*%|^All files\s*\||^(?=.*\bcover).*\d\s*%", re.MULTILINE | re.I)
 
 
 def _coverage_percent(output: str) -> float | None:
@@ -1527,11 +1529,14 @@ def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return [Claim("only_files", no, st, verb="only", target=", ".join(deduped))]
 
 
+# Only a clause that is about nothing else gives the total: not "the parser has 100% line coverage" or "increased 5%".
 _COVERAGE_CLAIM = re.compile(
-    r"(?:\b(?:test|code|line)\s+)?\bcoverage\b\s*"
-    r"(?:(?:is|was|are|now|at|of|stands|sits|reached|hit|went|rose|increased|up|to|:)\s*){0,4}"
+    r"(?:^|[,;:.(]|\b(?:and|but|so)\b)[\s*_-]*(?:(?:the|our|total|overall|project|now|we|have)\s+){0,4}"
+    r"(?:(?:(?:test|code|line)\s+)?coverage\s*"
+    r"(?:(?:is|are|now|at|stands|sits|reached|hit|:)\s*|(?:is|went|rose|increased|grew)\s+(?:up\s+)?to\s+){0,4}"
     r"(\d{1,3}(?:\.\d+)?)\s*%"
-    r"|\b(\d{1,3}(?:\.\d+)?)\s*%\s*(?:test|code|line)\s+coverage\b",
+    r"|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:test|code|line)\s+coverage)"
+    r"(?=\s*(?:now|overall|in\s+total)?\s*(?:[.,;!)]|$|\b(?:and|but|so)\b))",
     re.IGNORECASE,
 )
 # A wish, a target or a plan: "coverage should reach 95%", "we aim for 95%".
@@ -2398,11 +2403,14 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "unknown", "there is no session transcript to check it against")
         if not ev.coverage_reports:
             return Verdict(claim, "unbacked", "the session ran no coverage report")
-        last = ev.coverage_reports[-1]
+        readable = [r.percent for r in ev.coverage_reports if r.percent is not None]
+        if not readable:
+            return Verdict(claim, "unknown", "the total of the coverage report could not be read")
+        last = readable[-1]
         decimals = len(claim.target.partition(".")[2])
-        if f"{last.percent:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
-            return Verdict(claim, "backed", f"the last coverage report shows {last.percent:g}%")
-        return Verdict(claim, "contradicted", f"the last coverage report shows {last.percent:g}%, not {claim.target}%")
+        if f"{last:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
+            return Verdict(claim, "backed", f"the last coverage report shows {last:g}%")
+        return Verdict(claim, "contradicted", f"the last coverage report shows {last:g}%, not {claim.target}%")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):

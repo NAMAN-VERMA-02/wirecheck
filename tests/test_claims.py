@@ -2498,3 +2498,55 @@ def test_the_total_is_read_from_any_command(tmp_path, command, output, error, to
     *_, coverage = C.read_task(t)
     assert coverage is not None, command
     assert [r.percent for r in coverage] == pytest.approx([total]), command
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Coverage increased 5%.",
+        "Coverage is up 5%.",
+        "Coverage: 95% -> 97%.",
+        "The parser now has 100% line coverage.",
+        "New lines have 100% line coverage.",
+        "Coverage is 95% for the new endpoint.",
+        "Coverage is 95% on Linux and 90% on Windows.",
+        "The badge shows coverage 95%.",
+    ],
+)
+def test_a_change_or_a_part_is_not_the_total(message):
+    assert [c for c in C.extract_claims(message) if c.kind == "coverage"] == [], message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Coverage: 95%.",
+        "Coverage is now at 95%.",
+        "Coverage increased to 95%.",
+        "Fixed the parser, and total coverage is 95%, above the limit.",
+        "We now have 95% test coverage.",
+    ],
+)
+def test_the_total_in_other_words_is_a_claim(message):
+    assert [c.target for c in C.extract_claims(message) if c.kind == "coverage"] == ["95"], message
+
+
+@pytest.mark.parametrize(
+    "command, output",
+    [
+        ("go test -cover ./...", "ok  \texample.com/x\t0.1s\tcoverage: 95.0% of statements\n"),
+        ("npx jest --coverage", "File      | % Stmts | % Branch |\nAll files |      95 |       90 |\n"),
+        ("cargo tarpaulin", "95.00% coverage, 19/20 lines covered\n"),
+    ],
+)
+def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, output):
+    t = _transcript(
+        tmp_path,
+        _user("Fix the parser"),
+        _tool("c1", "Bash", {"command": command}),
+        _result("c1", output),
+        _say("Test coverage is now 95%."),
+    )
+    *_, coverage = C.read_task(t)
+    (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
+    assert v.status == "unknown"
