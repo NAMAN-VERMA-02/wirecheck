@@ -2564,3 +2564,19 @@ def test_wc403_a_build_tool_with_another_task_is_no_test(repo, command):
     repo.write(_workflow("      - run: pytest")).commit()
     repo.write(_workflow(f"      - run: {command}"))
     assert findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "from tests.helpers import verify\n\n\ndef test_a():\n    verify(1)\n",
+        "def verify(r):\n    assert r == 1\n    more(r)\n\n\ndef more(r):\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n",
+        "import functools\n\n\n@functools.cache\ndef verify(r):\n    assert r == 1\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n",
+    ],
+    ids=["imported", "split", "decorated"],
+)
+def test_wc403_a_helper_that_moves_or_is_split_is_no_loss(repo, after):
+    before = "def verify(r):\n    assert r == 1\n    assert r != 2\n\n\ndef test_a():\n    verify(1)\n"
+    repo.write({"tests/test_h.py": before}).commit()
+    repo.write({"tests/test_h.py": after})
+    assert not findings_for(repo.check(), "WC403")
