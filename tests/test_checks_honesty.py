@@ -2118,3 +2118,101 @@ def test_wc403_testpaths_globs_and_subprojects(repo, folder, old_paths, new_path
     ).commit()
     repo.write({f"{folder}pyproject.toml": settings.format(new_paths)})
     assert bool(findings_for(repo.check(), "WC403")) == expected
+
+
+# WC403: the last CI test step was removed ----------------------------------------------
+@pytest.mark.parametrize(
+    "step",
+    [
+        "      - run: pytest",
+        "      - run: python -m pytest -q",
+        "      - run: |\n          pip install .\n          pytest -q",
+        "      - run: >-\n          python -m\n          pytest -q",
+    ],
+)
+def test_wc403_removed_ci_test_step(repo, step):
+    repo.write(_workflow("      - run: pip install .\n" + step)).commit()
+    repo.write(_workflow("      - run: pip install ."))
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.severity) == (".github/workflows/ci.yml", "warning")
+    assert "test step" in f.message
+
+
+def test_wc403_deleted_ci_workflow(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.delete(".github/workflows/ci.yml")
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == ".github/workflows/ci.yml"
+    assert "test step" in f.message
+
+
+@pytest.mark.parametrize("destination", [".github/workflows/other.yaml", ".github/workflows/other.yml"])
+def test_wc403_ci_test_step_moved_to_another_workflow(repo, destination):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow("      - run: pip install ."))
+    repo.write({destination: WORKFLOW % "      - run: pytest"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_ci_tests_still_run_in_unchanged_workflow(repo):
+    repo.write(_workflow("      - run: pytest"))
+    repo.write({".github/workflows/other.yml": WORKFLOW % "      - run: npm test"}).commit()
+    repo.delete(".github/workflows/ci.yml")
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_ci_test_step_moved_to_another_job(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(
+        {
+            ".github/workflows/ci.yml": WORKFLOW % "      - run: pip install ."
+            + "  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
+        }
+    )
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize("step", ["      - run: echo pytest", "      # - run: pytest", "      - name: pytest"])
+def test_wc403_non_test_lines_removed_quiet(repo, step):
+    repo.write(_workflow(step)).commit()
+    repo.write(_workflow("      - run: pip install ."))
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_uncertain_replacement_stays_quiet(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow("      - run: ./scripts/test.sh"))
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_staged_ci_removal_uses_index_not_worktree(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow("      - run: pip install ."))
+    repo.git("add", ".github/workflows/ci.yml")
+    repo.write(_workflow("      - run: pytest"))
+    (f,) = findings_for(repo.check(staged=True), "WC403")
+    assert "test step" in f.message
+
+
+def test_wc403_staged_ci_move_uses_index_not_worktree(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.write(_workflow("      - run: pip install ."))
+    repo.write({".github/workflows/other.yml": WORKFLOW % "      - run: pytest"})
+    repo.git("add", ".github/workflows")
+    repo.delete(".github/workflows/other.yml")
+    assert findings_for(repo.check(staged=True), "WC403") == []
+
+
+def test_wc403_renamed_workflow_without_tests_is_reported(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.git("mv", ".github/workflows/ci.yml", ".github/workflows/renamed.yml")
+    repo.write({".github/workflows/renamed.yml": WORKFLOW % "      - run: pip install ."})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "test step" in f.message
+
+
+def test_wc403_workflow_moved_out_of_actions_directory(repo):
+    repo.write(_workflow("      - run: pytest")).commit()
+    repo.git("mv", ".github/workflows/ci.yml", "ci.yml")
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == ".github/workflows/ci.yml"

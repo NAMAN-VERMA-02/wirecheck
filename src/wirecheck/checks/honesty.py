@@ -632,6 +632,103 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_RUN_BLOCK = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?$")
+_REUSABLE_WORKFLOW = re.compile(r"^\s*uses:\s*[^#\n]*\.github/workflows/", re.MULTILINE)
+
+
+def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
+    """Recognized or possible test commands in simple YAML run scalars."""
+    from ..claims import _test_command
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = _RUN_PREFIX.match(line)
+        index += 1
+        if match is None:
+            continue
+        no = index
+        command = _strip_recipe_comment(line[match.end() :].strip())
+        if _RUN_BLOCK.fullmatch(command):
+            folded = command.startswith(">")
+            indent = line.index("run:")
+            block = []
+            while index < len(lines):
+                continuation = lines[index]
+                if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
+                    break
+                block.append(continuation.strip())
+                index += 1
+            command = " ".join(map(_strip_recipe_comment, block)) if folded else "\n".join(block)
+        found = _test_command(command)
+        if found is not None:
+            # A shell heredoc or escaped continuation may contain literal, non-executed text.
+            known = found[1] and "<<" not in command and "\\\n" not in command
+            yield no, known
+
+
+def _current_workflows(ctx: CheckContext) -> list[str] | None:
+    """Read all current workflows, including unchanged ones, from the selected tree."""
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        if ctx.changes.staged:
+            tree = gitdiff.StagedTree.load(root, ".github/workflows")
+            paths = [p for p in tree.blobs if gitdiff.is_workflow(p)]
+            return list(tree.read(paths).values())
+        listed = gitdiff._git(
+            root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".github/workflows"
+        )
+        paths = {p.decode("utf-8", "surrogateescape") for p in listed.split(b"\0") if p}
+        texts = []
+        for path in sorted(paths):
+            if not gitdiff.is_workflow(path):
+                continue
+            file = root / path
+            if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
+                return None
+            if file.is_file():
+                texts.append(gitdiff.decode_text(file.read_bytes()))
+        return texts
+    except (OSError, gitdiff.GitError, ValueError):
+        return None
+
+
+def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: the change removes the last statically recognized CI test step."""
+    candidates = []
+    for path, old in sorted(ctx.changes.base_sources.items()):
+        old_path = ctx.changes.renamed_from.get(path, path)
+        if old is None or not gitdiff.is_workflow(old_path) or ctx.config.is_excluded(old_path):
+            continue
+        for no, known in _workflow_test_steps(old):
+            if known and not _is_suppressed_wc403(old, no):
+                candidates.append((path, old_path, no))
+                break
+    if not candidates:
+        return
+
+    current = _current_workflows(ctx)
+    if current is None:
+        return
+    # A test that moved to any other job/workflow is fine. If a script may run
+    # tests, or a reusable workflow does opaque work, stay silent.
+    if any(any(_workflow_test_steps(text)) or _REUSABLE_WORKFLOW.search(text) for text in current):
+        return
+
+    for path, old_path, no in candidates:
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path if gitdiff.is_workflow(path) else old_path,
+            1,
+            "this change removes a CI test step and no workflow appears to run tests anymore",
+            f"Restore the test command from {old_path}:{no}, or move it into another CI workflow.",
+        )
+
+
 _PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
 _PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
 _COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
@@ -917,6 +1014,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
+    yield from removed_ci_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
