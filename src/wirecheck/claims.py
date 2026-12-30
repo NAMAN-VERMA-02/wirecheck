@@ -978,8 +978,13 @@ def _read_task(
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
-                        if not c.get("is_error") and (percent := _coverage_percent(text)):
+                        # A test run can print the total even when fail_under stopped it.
+                        if percent := _coverage_percent(text):
                             coverage.append((calls[tid][0], percent))
+                    elif tid in shells:  # any other command can print it too: `coverage report`, `make coverage`
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        if percent := _coverage_percent(text):
+                            coverage.append((shells[tid], percent))
                     elif (
                         tid in calls
                         and tid in handoffs
@@ -1537,9 +1542,24 @@ _COVERAGE_PLAN = re.compile(
 )
 
 
+# A number about one file, module, branch or diff is not the total a command printed.
+_COVERAGE_SCOPE = re.compile(
+    r"\b(?:branch|diff|module|file|package|folder|function|method|class)\s+coverage\b"
+    r"|\bcoverage\s+(?:of|for)\b"
+    r"|\b(?:modules?|files?|packages?|functions?|methods?)\b"
+    r"|[\w.-]+/[\w./-]+"
+    r"|\b\w+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|rb|java|kt|c|h|cpp|cs|php|swift|sh|sql|toml|ya?ml|json|md)\b",
+    re.IGNORECASE,
+)
+# A number that was true earlier says nothing about the session's last report.
+_COVERAGE_PAST = re.compile(r"\b(?:was|were|had|used to|previously|before|earlier)\b", re.IGNORECASE)
+
+
 def _coverage_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
-    """A coverage number the report states, as a claim about the session's last coverage report."""
+    """A coverage number the report states for the project, as a claim about the session's last report."""
     text = st.replace("`", "").replace("**", "")
+    if _COVERAGE_SCOPE.search(text) or _COVERAGE_PAST.search(text):
+        return []
     out: list[Claim] = []
     for m in _COVERAGE_CLAIM.finditer(text):
         number = next((g for g in m.groups() if g), "")
