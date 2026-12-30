@@ -72,7 +72,11 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "TODO",
         re.compile(
-            r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
+            # Distinguish todo-domain nouns from unfinished-work markers.
+            r"(?<![A-Za-z])(?:"
+            r"(?<!\ba )(?<!\bthe )TODO"
+            r"|TODO(?![ \t]+(?:items?|lists?|apps?|tasks?)\b)"
+            r"|FIXME)(?![A-Za-z])"
             r"|(?m:^[^\w\n]*WIP\b(?:\s*[:;,(\u2013\u2014-]|\s*$))",
             re.IGNORECASE,
         ),
