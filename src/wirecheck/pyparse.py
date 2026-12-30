@@ -39,6 +39,7 @@ _SUPPRESS_RE = re.compile(r"#\s*wirecheck:\s*ignore(?!-file)(?:\s*\[([^\]]*)\]?)
 _RULE_IDS = {key.lower(): rule for rule, name in ALL_RULES.items() for key in (rule, name)}
 # Linter codes that say "this name is undefined on purpose" (pyflakes F821/F822): honoured for WC104.
 _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
+_NO_COVER_RE = re.compile(r"#\s*pragma\s*:\s*no\s+cover\b", re.IGNORECASE)
 
 
 def _names_name_error(node: ast.expr | None) -> bool:
@@ -226,7 +227,7 @@ def _ignored_rules(bracket: str | None) -> set[str]:
 def _scan_comments(
     source: str, first_statement_line: int | None = None
 ) -> tuple[dict[int, set[str]], list[Marker], set[str]]:
-    """Inline suppressions, give-up markers and whole-file ignores, from comments only."""
+    """Inline suppressions, whole-file ignores and markers, from comments only."""
     suppressions: dict[int, set[str]] = {}
     file_suppressions: set[str] = set()
     markers: list[Marker] = []
@@ -246,12 +247,76 @@ def _scan_comments(
                 mapped = {_NOQA_MAP[c.strip().upper()] for c in n.group(1).split(",") if c.strip().upper() in _NOQA_MAP}
                 if mapped:
                     suppressions.setdefault(line, set()).update(mapped)
+            if _NO_COVER_RE.match(tok.string):
+                markers.append(Marker(line, "no-cover", tok.line[: tok.start[1]].strip()))
             text = pyfacts.excerpt(tok.string.lstrip("#"))
             for label in pyfacts.give_up_markers(tok.string):
                 markers.append(Marker(line, "give-up", label, text))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
     return suppressions, markers, file_suppressions
+
+
+def _coverage_guard(test: ast.expr, name: str) -> bool:
+    if name in {"TYPE_CHECKING", "typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"}:
+        return True
+    match test:
+        case (
+            ast.Compare(left=ast.Name(id="__name__"), ops=[ast.Eq()], comparators=[ast.Constant(value="__main__")])
+            | ast.Compare(left=ast.Constant(value="__main__"), ops=[ast.Eq()], comparators=[ast.Name(id="__name__")])
+        ):
+            return True
+    return False
+
+
+def _classify_coverage_markers(tree: ast.Module, markers: list[Marker], imports: list[ImportRef]) -> None:
+    pragmas = [marker for marker in markers if marker.kind == "no-cover"]
+    if not pragmas:
+        return
+    aliases = pyfacts._module_import_aliases(imports)
+
+    def imported_name(node: ast.expr) -> str:
+        root, dot, tail = pyfacts.dotted(node).partition(".")
+        return aliases.get(root, root) + dot + tail
+
+    exempt_decorators = {
+        "abstractmethod",
+        "abc.abstractmethod",
+        "abstractproperty",
+        "abc.abstractproperty",
+        "overload",
+        "typing.overload",
+        "typing_extensions.overload",
+    }
+    protocol_methods = set()
+    allowed = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and any(
+            imported_name(base.value if isinstance(base, ast.Subscript) else base)
+            in {"Protocol", "typing.Protocol", "typing_extensions.Protocol"}
+            for base in node.bases
+        ):
+            protocol_methods.update(
+                method
+                for method in node.body
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and pyfacts.stub_kind(method) == "ellipsis"
+            )
+        elif isinstance(node, ast.If) and _coverage_guard(node.test, imported_name(node.test)):
+            # The pragma may be on the closing line of a multiline guard.
+            allowed.append((node.lineno, max(node.lineno, node.body[0].lineno - 1)))
+        elif isinstance(node, ast.Raise):
+            exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+            if pyfacts.dotted(exc) in {"NotImplementedError", "builtins.NotImplementedError"}:
+                allowed.append((node.lineno, node.end_lineno or node.lineno))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node in protocol_methods or any(imported_name(d) in exempt_decorators for d in node.decorator_list)
+        ):
+            start = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            allowed.append((start, node.end_lineno or node.lineno))
+    for marker in pragmas:
+        if any(start <= marker.line <= end for start, end in allowed):
+            marker.kind = "no-cover-allowed"
 
 
 class _Scope:
@@ -459,8 +524,16 @@ class _Collector(ast.NodeVisitor):
                 call_result=pyfacts.call_result(node),
                 is_generator=pyfacts.is_generator(node),
             )
+            sym = self.mod.symbols[qual]
+            args = node.args
+            sym.parameter_lines = {
+                arg.arg: arg.lineno
+                for arg in [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
+                if arg is not None
+            }
+            if not (sym.stub or node.decorator_list or node.name.startswith("_")):
+                sym.unread_parameters = pyfacts.unread_parameters(node, sym.parameter_lines)
             if self.mod.is_test and node.name.startswith("test"):
-                sym = self.mod.symbols[qual]
                 sym.test_asserts, sym.test_skips, sym.test_exact_asserts, sym.test_weak_asserts = pyfacts.test_facts(
                     node
                 )
@@ -1328,6 +1401,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         first = tree.body[0]
         first_line = min([first.lineno, *(d.lineno for d in getattr(first, "decorator_list", []))])
     mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line)
+    _classify_coverage_markers(tree, comment_markers, mod.imports)
     mod.markers.extend(comment_markers)
     mod.markers.sort(key=lambda mk: mk.line)
     return mod

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Iterator
 from pathlib import PurePosixPath
@@ -342,13 +343,53 @@ def _reported_modules(ctx: CheckContext) -> set[str]:
     return {m.name for m in _new_library_modules(ctx) if _missed_hub(ctx, m) is not None or _unwired_kind(ctx, m)}
 
 
+def _unused_added_parameters(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    base = ctx.base_modules.get(m.path)
+    if base is None:
+        return
+    for sym in m.symbols.values():
+        old = base.symbols.get(sym.qualname)
+        if old is None or old.kind != sym.kind:
+            continue
+        added = [name for name in sym.unread_parameters if name not in old.parameter_lines]
+        if not added:
+            continue
+        if sym.kind == "method":
+            owner = sym.qualname.rsplit(".", 1)[0]
+            idx, cls = ctx.index, f"{m.name}.{owner}"
+            if any((info := idx.class_info(d)) and sym.name in info[1].methods for d in idx.descendants(cls)):
+                continue  # a subclass may read it
+            bases = idx.class_bases(cls)
+            if any(
+                parent is None
+                or (
+                    hasattr(getattr(builtins, parent.fq, None), sym.name)
+                    if parent.kind == "builtin"
+                    else ctx.index.class_has_member(parent.fq, sym.name) is not False
+                )
+                for parent in bases
+            ):
+                continue
+        for name in added:
+            yield finding(
+                "WC301",
+                Severity.INFO,
+                m,
+                sym.parameter_lines[name],
+                f"new parameter `{name}` is never read in `{sym.qualname}`",
+                f"Use `{name}` in `{sym.qualname}` or remove it from the signature at {location(sym)}.",
+                sym.qualname,
+            )
+
+
 def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
-    """WC301: new top-level functions and classes that nothing uses."""
+    """WC301: unused new functions, classes and parameters."""
     cfg = ctx.config
     skip = _reported_modules(ctx)
     for m in ctx.changed_modules():
         if not ctx.is_library(m) or m.name in skip:
             continue
+        yield from _unused_added_parameters(ctx, m)
         for sym in ctx.new_symbols(m):
             if sym.kind not in ("function", "class") or sym.is_dunder or sym.name in _ENTRY_NAMES:
                 continue
