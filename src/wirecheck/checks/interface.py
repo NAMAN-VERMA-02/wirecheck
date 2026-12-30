@@ -1928,7 +1928,7 @@ def bad_typed_dict_keys(ctx: CheckContext) -> Iterator[Finding]:
 
 
 RULES = {
-"WC201": lambda ctx: chain(
+    "WC201": lambda ctx: chain(
         bad_calls(ctx),
         bad_replace_calls(ctx),
         bad_click_options(ctx),
