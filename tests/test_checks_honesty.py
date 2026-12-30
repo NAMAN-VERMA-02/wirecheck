@@ -2068,3 +2068,53 @@ def test_wc403_existing_masked_recipe_is_quiet(repo, new):
 def test_wc403_recipe_inline_comment_is_quiet(repo, path):
     repo.write({path: "test:\n\tpytest  # was pytest || true\n"})
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("old_paths", "new_paths", "test_file", "expected"),
+    [
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/integration/test_api.py", True),
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/unit/test_api.py", False),
+        ('["custom_tests/unit"]', '["custom_tests"]', "custom_tests/unit/test_api.py", False),
+        ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/docs/README.md", False),
+        ('["custom_tests/unit"]', '["custom_tests/unit", "custom_tests/api"]', "custom_tests/unit/test_api.py", False),
+    ],
+)
+def test_wc403_pytest_testpaths_narrowing(repo, old_paths, new_paths, test_file, expected):
+    repo.write(
+        {
+            "pyproject.toml": f"[tool.pytest.ini_options]\ntestpaths = {old_paths}\n",
+            test_file: "def test_example():\n    assert True\n",
+        }
+    ).commit()
+    repo.write(
+        {
+            "pyproject.toml": f"[tool.pytest.ini_options]\ntestpaths = {new_paths}\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert bool(found) == expected
+
+
+@pytest.mark.parametrize(
+    ("folder", "old_paths", "new_paths", "expected"),
+    [
+        ("", '["checks"]', '["checks/*"]', False),
+        ("", '["checks/*"]', '["checks/unit"]', True),
+        ("pkg/", '["checks"]', '["checks/unit"]', True),
+        ("pkg/", '["other"]', '["checks"]', False),
+    ],
+)
+def test_wc403_testpaths_globs_and_subprojects(repo, folder, old_paths, new_paths, expected):
+    settings = "[tool.pytest.ini_options]\ntestpaths = {}\n"
+    test = "def test_example():\n    assert True\n"
+    repo.write(
+        {
+            f"{folder}pyproject.toml": settings.format(old_paths),
+            f"{folder}checks/unit/test_a.py": test,
+            f"{folder}checks/api/test_b.py": test,
+            "other/test_root.py": test,
+        }
+    ).commit()
+    repo.write({f"{folder}pyproject.toml": settings.format(new_paths)})
+    assert bool(findings_for(repo.check(), "WC403")) == expected
