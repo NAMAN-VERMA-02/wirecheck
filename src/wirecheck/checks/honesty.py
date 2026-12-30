@@ -756,14 +756,11 @@ def _current_workflows(ctx: CheckContext) -> list[str] | None:
         return None
 
 
-
 def _workflow_triggers(text: str) -> tuple[int, set[str]] | None:
     """Read simple GitHub Actions event declarations conservatively."""
     lines = text.splitlines()
     declarations = [
-        (i, m.group(1))
-        for i, line in enumerate(lines)
-        if (m := re.fullmatch(r"""(?:on|'on'|"on"):\s*(.*)""", line))
+        (i, m.group(1)) for i, line in enumerate(lines) if (m := re.fullmatch(r"""(?:on|'on'|"on"):\s*(.*)""", line))
     ]
     if len(declarations) != 1:
         return None
@@ -791,7 +788,7 @@ def _workflow_triggers(text: str) -> tuple[int, set[str]] | None:
     events: set[str] = set()
     indent = None
     style = None
-    for line in lines[index + 1:]:
+    for line in lines[index + 1 :]:
         line = _strip_recipe_comment(line).rstrip()
         if not line.strip():
             continue

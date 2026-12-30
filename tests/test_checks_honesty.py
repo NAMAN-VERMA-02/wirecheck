@@ -2600,11 +2600,7 @@ jobs:
       - run: pytest
 """
     repo.write({path: original}).commit()
-    repo.write({
-        path: original.replace(
-            "[push, pull_request]", "workflow_dispatch"
-        )
-    })
+    repo.write({path: original.replace("[push, pull_request]", "workflow_dispatch")})
 
     findings = findings_for(repo.check(), "WC403")
     assert any("no longer runs" in f.message for f in findings)
@@ -2621,11 +2617,7 @@ jobs:
       - run: pytest
 """
     repo.write({path: original}).commit()
-    repo.write({
-        path: original.replace(
-            "[push, pull_request]", "pull_request"
-        )
-    })
+    repo.write({path: original.replace("[push, pull_request]", "pull_request")})
 
     assert not findings_for(repo.check(), "WC403")
 
@@ -2641,11 +2633,7 @@ jobs:
       - run: pytest
 """
     repo.write({path: original}).commit()
-    repo.write({
-        path: original.replace(
-            "workflow_dispatch", "repository_dispatch"
-        )
-    })
+    repo.write({path: original.replace("workflow_dispatch", "repository_dispatch")})
 
     assert not findings_for(repo.check(), "WC403")
 
@@ -2699,14 +2687,9 @@ jobs:
       - run: pytest
 """
     repo.write({path: original}).commit()
-    repo.write({
-        path: original.replace("  push:\n  pull_request:\n", "")
-    })
+    repo.write({path: original.replace("  push:\n  pull_request:\n", "")})
 
-    assert any(
-        "no longer runs" in f.message
-        for f in findings_for(repo.check(), "WC403")
-    )
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(), "WC403"))
 
 
 def test_wc403_workflow_staged_trigger_removal(repo):
@@ -2724,10 +2707,7 @@ jobs:
     repo.git("add", path)
     repo.write({path: original})
 
-    assert any(
-        "no longer runs" in f.message
-        for f in findings_for(repo.check(staged=True), "WC403")
-    )
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(staged=True), "WC403"))
 
 
 def test_wc403_workflow_without_tests(repo):
