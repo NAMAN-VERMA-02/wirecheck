@@ -229,6 +229,24 @@ def param_spec(args: ast.arguments) -> ParamSpec:
     )
 
 
+def unread_parameters(node: FunctionNode, parameters: dict[str, int]) -> list[str]:
+    reads: set[str] = set()
+    for stmt in node.body:
+        for part in ast.walk(stmt):
+            if isinstance(part, ast.Call) and dotted(part.func) in {
+                "locals",
+                "builtins.locals",
+                "vars",
+                "builtins.vars",
+            }:
+                return []
+            if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load | ast.Del):  # `del x`: unused on purpose
+                reads.add(part.id)
+            if isinstance(part, ast.AugAssign) and isinstance(part.target, ast.Name):
+                reads.add(part.target.id)
+    return [name for name in parameters if not name.startswith("_") and name not in reads]
+
+
 def annotation_type(node: ast.expr | None) -> str:
     """The single class an annotation names, as written, or "" when it is not one class."""
     if node is None:
