@@ -386,9 +386,7 @@ def _names_from_requirements(lines: list[str]) -> set[str]:
 
                 parts = [part for part in url_path.split("/") if part]
                 is_archive = (
-                    parsed.hostname in {"github.com", "www.github.com"}
-                    and len(parts) >= 4
-                    and parts[2] == "archive"
+                    parsed.hostname in {"github.com", "www.github.com"} and len(parts) >= 4 and parts[2] == "archive"
                 )
 
                 if is_git or is_archive:
