@@ -369,12 +369,17 @@ def _names_from_requirements(lines: list[str]) -> set[str]:
                 out.add(normalise(m.group(1)))
             continue
 
-        m = re.search(r"#egg=([A-Za-z0-9._-]+)", raw)
+        m = re.search(r"[#&]egg=([A-Za-z0-9._-]+)", raw)
         if m:
             out.add(normalise(m.group(1)))
             continue
 
-        url = line.removeprefix("-e ").removeprefix("--editable ").strip()
+        if m := re.search(r"#(?:\S*&)?subdirectory=([^&\s;]+)", raw):
+            folder = m.group(1).rstrip("/").rsplit("/", 1)[-1]
+            if folder != "src":
+                out.add(normalise(folder))
+        url = re.sub(r"^(?:-e|--editable)[\s=]+", "", line)
+        url = re.split(r"\s;|;\s", url, maxsplit=1)[0].strip()  # an environment marker
         if url.startswith(("git+", "https://", "http://")):
             is_git = url.startswith("git+")
             try:

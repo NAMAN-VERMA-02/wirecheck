@@ -1670,3 +1670,17 @@ def test_wc102_accepts_git_repository_dependency(tmp_path):
 def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
     write(tmp_path, {"requirements.txt": requirement + "\n"})
     assert declared_distributions(tmp_path) == set()
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        'git+https://github.com/acme/paylib.git ; python_version > "3"',
+        "--editable=git+https://github.com/acme/paylib.git",
+        "git+https://github.com/acme/mono.git#subdirectory=libs/paylib",
+        "git+https://github.com/acme/mono.git#subdirectory=libs/x&egg=paylib",
+    ],
+)
+def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert "paylib" in declared_distributions(tmp_path)
