@@ -101,6 +101,8 @@ class Symbol:
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
     is_generator: bool = False  # the body yields and the name is not assigned again
+    parameter_lines: dict[str, int] = field(default_factory=dict)
+    unread_parameters: list[str] = field(default_factory=list)
 
     @property
     def is_dunder(self) -> bool:
@@ -180,7 +182,7 @@ class MemberAccess:
 @dataclass
 class Marker:
     line: int
-    kind: str  # "give-up" | "debugger" | "test-special-case" | "custom-test-env"
+    kind: str  # "give-up" | "debugger" | "test-special-case" | "custom-test-env" | "no-cover" | "no-cover-allowed"
     text: str
     excerpt: str = ""  # the source text the marker was found in, trimmed
 

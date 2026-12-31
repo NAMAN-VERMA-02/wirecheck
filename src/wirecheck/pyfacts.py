@@ -12,7 +12,7 @@ import math
 import posixpath
 import re
 from collections import Counter
-from collections.abc import Container
+from collections.abc import Container, Mapping
 
 from .model import CallSite, ClassInfo, ImportRef, ParamSpec, PatchTarget
 
@@ -73,7 +73,11 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "TODO",
         re.compile(
-            r"(?<![A-Za-z])(?:TODO|FIXME)(?![A-Za-z])"
+            # Distinguish todo-domain nouns from unfinished-work markers.
+            r"(?<![A-Za-z])(?:"
+            r"(?<!\ba )(?<!\bthe )TODO"
+            r"|TODO(?![ \t]+(?:items?|lists?|apps?|tasks?)\b)"
+            r"|FIXME)(?![A-Za-z])"
             r"|(?m:^[^\w\n]*WIP\b(?:\s*[:;,(\u2013\u2014-]|\s*$))",
             re.IGNORECASE,
         ),
@@ -224,6 +228,24 @@ def param_spec(args: ast.arguments) -> ParamSpec:
         vararg=args.vararg is not None,
         varkw=args.kwarg is not None,
     )
+
+
+def unread_parameters(node: FunctionNode, parameters: dict[str, int]) -> list[str]:
+    reads: set[str] = set()
+    for stmt in node.body:
+        for part in ast.walk(stmt):
+            if isinstance(part, ast.Call) and dotted(part.func) in {
+                "locals",
+                "builtins.locals",
+                "vars",
+                "builtins.vars",
+            }:
+                return []
+            if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load | ast.Del):  # `del x`: unused on purpose
+                reads.add(part.id)
+            if isinstance(part, ast.AugAssign) and isinstance(part.target, ast.Name):
+                reads.add(part.target.id)
+    return [name for name in parameters if not name.startswith("_") and name not in reads]
 
 
 def annotation_type(node: ast.expr | None) -> str:
@@ -655,10 +677,14 @@ def _assertion_strength(test: ast.expr) -> str:
     return "weak"
 
 
-def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
+def test_facts(
+    node: FunctionNode, helper_assertions: Mapping[int, tuple[int, int, int]] | None = None
+) -> tuple[int, list[str], int, int]:
     """(meaningful assertions, skip / xfail markers, exact assertions, weak assertions).
 
     A skip in the body that only runs inside an `if` is marked as `if: pytest.skip`.
+    Optional helper facts replace the name-based assertion heuristic at a known call
+    site. Only WC403's one-hop comparison supplies these facts; parsing is unchanged.
     """
     skips = []
     for deco in node.decorator_list:
@@ -691,6 +717,12 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
             if name in ("unittest.SkipTest", "SkipTest"):
                 skips.append(prefix + name)
         elif isinstance(sub, ast.Call):
+            if helper_assertions is not None and id(sub) in helper_assertions:
+                count, strong, weak_count = helper_assertions[id(sub)]
+                asserts += count
+                exact += strong
+                weak += weak_count
+                continue
             name = dotted(sub.func)
             last = name.rsplit(".", 1)[-1]
             if last in ("skip", "skipTest", "xfail"):

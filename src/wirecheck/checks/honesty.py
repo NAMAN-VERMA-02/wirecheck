@@ -5,13 +5,14 @@ from __future__ import annotations
 import ast
 import re
 import shlex
+import symtable
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
 from .. import gitdiff, pyfacts
-from ..model import Finding, Module, Severity, Symbol
+from ..model import Finding, Marker, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
 
@@ -632,6 +633,162 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_RUN_BLOCK = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?$")
+_REUSABLE_WORKFLOW = re.compile(r"^\s*uses:\s*[^#\n]*\.github/workflows/", re.MULTILINE)
+
+
+def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
+    """Recognized or possible test commands in simple YAML run scalars."""
+    from ..claims import _test_command
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = _RUN_PREFIX.match(line)
+        index += 1
+        if match is None:
+            continue
+        no = index
+        command = _strip_recipe_comment(line[match.end() :].strip())
+        if _RUN_BLOCK.fullmatch(command):
+            folded = command.startswith(">")
+            indent = line.index("run:")
+            block = []
+            while index < len(lines):
+                continuation = lines[index]
+                if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
+                    break
+                block.append(continuation.strip())
+                index += 1
+            command = " ".join(map(_strip_recipe_comment, block)) if folded else "\n".join(block)
+        found = _test_command(command)
+        if found is not None:
+            # A shell heredoc or escaped continuation may contain literal, non-executed text.
+            known = found[1] and "<<" not in command and "\\\n" not in command
+            yield no, known
+
+
+_OTHER_CI = (  # files and folders of other CI services
+    ".gitlab-ci.yml",
+    "azure-pipelines.yml",
+    ".azure-pipelines",
+    ".circleci",
+    "Jenkinsfile",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    ".buildkite",
+    ".drone.yml",
+    ".woodpecker.yml",
+    ".woodpecker",
+    "appveyor.yml",
+    ".appveyor.yml",
+    ".cirrus.yml",
+    ".forgejo/workflows",
+    ".gitea/workflows",
+)
+# A build tool without a task, or with a general one, often runs the tests too.
+_BUILD_TOOL = re.compile(
+    r"(?<![\w.-])(?:make|just|task|earthly|bazel|gradlew?|mvnw?|(?:npm|pnpm|yarn|bun)\s+run|yarn|pnpm)"
+    r"(?:\s*$|\s(?:.*[\s+:])?(?:ci|all|build|check|verify|validate|package|install)\b)"
+)
+_TEST_HINT = re.compile(r"(?<![a-z0-9])(?:pytest|unittest|tests?)(?![a-z0-9])", re.IGNORECASE)
+_LOCAL_ACTION = re.compile(r"(?:^|[\s{,])uses:\s*['\"]?\s*\./")
+_DYNAMIC_RUN = re.compile(r"(?:^|[\s{,])run:\s*['\"]?\s*\$\{\{")
+
+
+def _workflow_may_run_tests(text: str) -> bool:
+    if any(_workflow_test_steps(text)) or _REUSABLE_WORKFLOW.search(text):
+        return True
+    for raw in text.splitlines():
+        line = _strip_recipe_comment(raw).strip()
+        # A bare job/key named test is not evidence that anything runs.
+        if not line or line.endswith(":"):
+            continue
+        if _TEST_HINT.search(line) or _LOCAL_ACTION.search(line) or _DYNAMIC_RUN.search(line):
+            return True
+        if _BUILD_TOOL.search(line):
+            return True
+    return False
+
+
+def _is_other_ci(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _OTHER_CI)
+
+
+def _current_workflows(ctx: CheckContext) -> list[str] | None:
+    """Read current workflows; return None if another CI system may run tests."""
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        if ctx.changes.staged:
+            tree = gitdiff.StagedTree.load(root, ".github/workflows", *_OTHER_CI)
+            if any(map(_is_other_ci, tree.blobs)):
+                return None
+            paths = [p for p in tree.blobs if gitdiff.is_workflow(p)]
+            return list(tree.read(paths).values())
+        listed = gitdiff._git(
+            root,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".github/workflows",
+            *_OTHER_CI,
+        )
+        paths = {p.decode("utf-8", "surrogateescape") for p in listed.split(b"\0") if p}
+        texts = []
+        for path in sorted(paths):
+            if not gitdiff.is_workflow(path) and not _is_other_ci(path):
+                continue
+            file = root / path
+            if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
+                return None
+            if file.is_file():
+                if _is_other_ci(path):
+                    return None
+                texts.append(gitdiff.decode_text(file.read_bytes()))
+        return texts
+    except (OSError, gitdiff.GitError, ValueError):
+        return None
+
+
+def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: the change removes the last statically recognized CI test step."""
+    candidates = []
+    for path, old in sorted(ctx.changes.base_sources.items()):
+        old_path = ctx.changes.renamed_from.get(path, path)
+        if old is None or not gitdiff.is_workflow(old_path) or ctx.config.is_excluded(old_path):
+            continue
+        for no, known in _workflow_test_steps(old):
+            if known and not _is_suppressed_wc403(old, no):
+                candidates.append((path, old_path, no))
+                break
+    if not candidates:
+        return
+
+    current = _current_workflows(ctx)
+    if current is None:
+        return
+    # A test that moved to any other job/workflow is fine. If a script may run
+    # tests, or a reusable workflow does opaque work, stay silent.
+    if any(_workflow_may_run_tests(text) for text in current):
+        return
+
+    for path, old_path, no in candidates:
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path if gitdiff.is_workflow(path) else old_path,
+            1,
+            "this change removes a CI test step and no workflow appears to run tests anymore",
+            f"Restore the test command from {old_path}:{no}, or move it into another CI workflow.",
+        )
+
+
 _PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
 _PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
 _COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
@@ -908,16 +1065,215 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_COVERAGE_MARKERS = {"no-cover", "no-cover-allowed"}
+
+
+def _coverage_markers(m: Module) -> Iterator[tuple[Marker, tuple[str, str]]]:
+    for marker in m.markers:
+        if marker.kind in _COVERAGE_MARKERS:
+            owner = next(
+                (
+                    s.qualname
+                    for s in m.symbols.values()
+                    if s.kind in {"function", "method"} and s.line <= marker.line <= s.end_line
+                ),
+                "",
+            )
+            yield marker, (owner, marker.kind)
+
+
+def _new_coverage_exclusions(ctx: CheckContext) -> Iterator[Finding]:
+    """Match unchanged pragmas, edits within the same scope, and lines that moved."""
+    before = {
+        path: Counter((scope, marker.text) for marker, scope in _coverage_markers(base))
+        for path, base in ctx.base_modules.items()
+        if base is not None
+    }
+    moved: Counter[str] = Counter()
+    unmatched: list[tuple[Module, Marker]] = []
+    for m in ctx.changed_modules():
+        remaining = before.pop(m.path, Counter())
+        added = []
+        for marker, scope in _coverage_markers(m):
+            if ctx.is_new_line(m, marker.line):
+                added.append((marker, scope))
+            else:
+                remaining[scope, marker.text] -= 1
+
+        edited = []
+        for marker, scope in added:
+            key = (scope, marker.text)
+            if remaining[key] > 0:
+                remaining[key] -= 1
+            else:
+                edited.append((marker, scope))
+
+        # Match changed lines by count within their function, or at module scope.
+        removed = defaultdict(list)
+        for scope, text in remaining.elements():
+            removed[scope].append(text)
+        for marker, scope in edited:
+            if removed[scope]:
+                removed[scope].pop()
+            else:
+                unmatched.append((m, marker))
+        moved.update(text for lines in removed.values() for text in lines)
+
+    # Deleted files can also be the source of an unchanged line that moved.
+    moved.update(text for marks in before.values() for _, text in marks.elements())
+    for m, marker in unmatched:
+        if moved[marker.text] > 0:
+            moved[marker.text] -= 1
+        elif marker.kind == "no-cover":
+            yield finding(
+                "WC403",
+                Severity.INFO,
+                m,
+                marker.line,
+                "new `# pragma: no cover` excludes code from coverage",
+                "Remove the pragma and add a test that exercises the excluded code.",
+            )
+
+
+def _lost_from_view(helpers: set[str], m: Module, known: set[str]) -> bool:
+    """Whether a helper that counted before still exists but cannot be followed: imported, decorated or a method."""
+    names = {s.name for s in m.symbols.values()} | m.top_bound
+    return any(name in names for name in helpers - known)
+
+
+def _test_assertion_counts(
+    ctx: CheckContext, m: Module, path: str, *, base: bool
+) -> tuple[dict[str, tuple[int, int, int]], dict[str, set[str]], set[str]]:
+    """Count assertions in a test and in unambiguous, directly called module helpers.
+
+    Also gives the helpers that counted for each test, and all helpers that could be read.
+    Resolve names in the same revision as the test, and go two helpers deep at most. Never follow imports, or infer dispatch through an attribute. Use the normal
+    assertion facts so trivial and swallowed checks do not earn extra credit.
+    """
+    tests = _test_symbols(m)
+    counts = {q: (s.test_asserts, s.test_exact_asserts, s.test_weak_asserts) for q, s in tests.items()}
+    if not tests or not any(s.kind == "function" and s.test_asserts < 0 for s in m.top_level()):
+        return counts, {}, set()
+    source = _read_text(ctx, path, base=base)
+    if source is None:
+        return counts, {}, set()
+    try:
+        tree = ast.parse(source)
+        scope = symtable.symtable(source, m.path, "exec")
+    except (SyntaxError, ValueError):
+        return counts, {}, set()
+
+    # A name reassigned at module level, imported, or defined more than once is
+    # not a statically known helper. Function-local shadowing is checked below.
+    rebound = {
+        sub.id
+        for sub in pyfacts._walk_own(tree.body)
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del))
+    }
+    for sub in pyfacts._walk_own(tree.body):
+        if isinstance(sub, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and sub.name:
+            rebound.add(sub.name)
+        elif isinstance(sub, ast.MatchMapping) and sub.rest:
+            rebound.add(sub.rest)
+    helpers = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("test"):
+            continue
+        binding = scope.lookup(node.name)
+        if node.name in rebound or binding.is_imported() or len(binding.get_namespaces()) != 1 or node.decorator_list:
+            continue
+        if pyfacts.is_generator(node):
+            continue  # calling a generator does not execute its body
+        total, _, exact, weak = pyfacts.test_facts(node)
+        helpers[node.name] = (node, (total, exact, weak))
+    if not helpers:
+        return counts, {}, set()
+
+    # A helper that was split up hands its assertions to the next one.
+    for name, (node, _) in list(helpers.items()):
+        inner = {
+            id(sub): helpers[sub.func.id][1]
+            for sub in pyfacts._walk_own(node.body)
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in helpers
+        }
+        if inner:
+            total, _, exact, weak = pyfacts.test_facts(node, inner)
+            helpers[name] = (node, (total, exact, weak))
+
+    used: dict[str, set[str]] = {}
+    # Match each collected function/method by its definition line, including
+    # files with duplicate test names (the parser keeps the last definition).
+    tables = {}
+    pending = list(scope.get_children())
+    while pending:
+        table = pending.pop()
+        if table.get_type() == "function":
+            tables[table.get_lineno(), table.get_name()] = table
+        pending.extend(table.get_children())
+    nodes = {n.lineno: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for qual, sym in tests.items():
+        node = nodes.get(sym.line)
+        table = tables.get((sym.line, sym.name))
+        if node is None or table is None:
+            continue
+        own = list(pyfacts._walk_own(node.body))
+        awaited = {id(sub.value) for sub in own if isinstance(sub, ast.Await)}
+        # Comprehensions can introduce their own bindings or defer execution.
+        # A statically unreachable branch likewise does not call its helper.
+        excluded = set()
+        for sub in own:
+            if isinstance(sub, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                excluded.update(id(child) for child in ast.walk(sub))
+            elif isinstance(sub, ast.If) and isinstance(sub.test, ast.Constant):
+                skipped = sub.orelse if sub.test.value else sub.body
+                excluded.update(id(child) for stmt in skipped for child in ast.walk(stmt))
+            elif isinstance(sub, ast.While) and isinstance(sub.test, ast.Constant) and not sub.test.value:
+                excluded.update(id(child) for stmt in sub.body for child in ast.walk(stmt))
+            elif isinstance(sub, ast.IfExp) and isinstance(sub.test, ast.Constant):
+                excluded.update(id(child) for child in ast.walk(sub.orelse if sub.test.value else sub.body))
+            elif isinstance(sub, ast.BoolOp):
+                for i, value in enumerate(sub.values):
+                    if isinstance(value, ast.Constant) and bool(value.value) == isinstance(sub.op, ast.Or):
+                        excluded.update(id(child) for later in sub.values[i + 1 :] for child in ast.walk(later))
+                        break
+            elif isinstance(sub, ast.AnnAssign):
+                # Local variable annotations are not evaluated at runtime.
+                excluded.update(id(child) for child in ast.walk(sub.annotation))
+        calls = {}
+        for sub in own:
+            if not isinstance(sub, ast.Call) or not isinstance(sub.func, ast.Name) or sub.func.id not in helpers:
+                continue
+            name = sub.func.id
+            if name not in table.get_identifiers():
+                continue
+            binding = table.lookup(name)
+            if not binding.is_global() or binding.is_assigned():
+                continue
+            helper, facts = helpers[name]
+            used.setdefault(qual, set()).add(name)
+            if id(sub) in excluded or (isinstance(helper, ast.AsyncFunctionDef) and id(sub) not in awaited):
+                # Also override the heuristic for a known assert-named helper.
+                calls[id(sub)] = (0, 0, 0)
+            else:
+                calls[id(sub)] = facts
+        if calls:
+            total, _, exact, weak = pyfacts.test_facts(node, calls)
+            counts[qual] = total, exact, weak
+    return counts, used, set(helpers)
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
-    tests that a later test with the same name replaces.
+    tests that a later test with the same name replaces, and new coverage exclusions.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
     """
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
+    yield from removed_ci_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
+    yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
@@ -1016,6 +1372,8 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        before_assertions, helpers_before, _ = _test_assertion_counts(ctx, base, m.path, base=True)
+        after_assertions, _, known_helpers = _test_assertion_counts(ctx, m, m.path, base=False)
         gone = []
         for qual, old in before.items():
             new = after.get(qual)
@@ -1066,22 +1424,23 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     "Fix the code so the test passes instead of skipping it.",
                     qual,
                 )
-            if old.test_asserts > new.test_asserts and (qual not in hiding or new.test_asserts == 0):
-                sev = Severity.ERROR if new.test_asserts == 0 and not source_removed else Severity.WARNING
+            old_count, old_exact, old_weak = before_assertions[qual]
+            new_count, new_exact, new_weak = after_assertions[qual]
+            if _lost_from_view(helpers_before.get(qual, set()), m, known_helpers):
+                old_count, old_exact, old_weak = old.test_asserts, old.test_exact_asserts, old.test_weak_asserts
+                new_count, new_exact, new_weak = new.test_asserts, new.test_exact_asserts, new.test_weak_asserts
+            if old_count > new_count and (qual not in hiding or new_count == 0):
+                sev = Severity.ERROR if new_count == 0 and not source_removed else Severity.WARNING
                 yield finding(
                     "WC403",
                     sev,
                     m,
                     new.line,
-                    f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
+                    f"test `{qual}` lost assertions ({old_count} -> {new_count})",
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
                     qual,
                 )
-            elif (
-                old.test_exact_asserts > new.test_exact_asserts
-                and new.test_weak_asserts > old.test_weak_asserts
-                and new.test_asserts >= old.test_asserts
-            ):
+            elif old_exact > new_exact and new_weak > old_weak and new_count >= old_count:
                 yield finding(
                     "WC403",
                     Severity.WARNING,
