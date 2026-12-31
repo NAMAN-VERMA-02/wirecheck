@@ -1961,6 +1961,37 @@ def test_wc104_reports_snakemake_without_snakefile_or_smk(repo, marker):
     assert f.symbol == "snakemake"
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "jupyter_notebook_config.py",
+        "jupyter_server_config.py",
+        "config/jupyter_lab_config.py",
+        "ipython_config.py",
+        "config/ipython_config.py",
+    ],
+)
+def test_wc104_silent_for_get_config_in_jupyter_and_ipython_config(repo, path):
+    repo.write({path: "c = get_config()\nc.NotebookApp.port = 8888\n"})
+    assert not findings_for(repo.check(), "WC104")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/config.py",
+        "jupyter_config.py",
+        "my_jupyter_notebook_config.py",
+        "custom_ipython_config.py",
+    ],
+)
+def test_wc104_reports_get_config_in_other_files(repo, path):
+    repo.write({path: "c = get_config()\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert f.symbol == "get_config"
+
+
+
 def test_wc105_silent_about_a_name_a_nested_function_rebinds(repo):
     repo.write(
         {
