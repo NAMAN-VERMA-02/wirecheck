@@ -213,6 +213,29 @@ def test_wc201_none_result_method_dispatch(tmp_path, override, should_report):
         assert not found
 
 
+@pytest.mark.parametrize(
+    "use",
+    [
+        "if isinstance(s, dict):\n        return s['a']",
+        "if hasattr(s, 'id'):\n        return s.id",
+        "if bool(s):\n        return s['a']",
+        "match s:\n        case None:\n            return 0\n    return s.id",
+        "import contextlib\n    with contextlib.suppress(AttributeError):\n        return s.id",
+    ],
+)
+def test_wc201_none_result_is_silent_when_the_name_is_checked_or_the_error_expected(repo, use):
+    repo.write({"app/s.py": "def save(o):\n    print(o)\n"}).commit()
+    repo.write({"app/m.py": f"from app.s import save\n\n\ndef f(o):\n    s = save(o)\n    {use}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_none_result_is_silent_in_a_test_that_patches_the_function(repo):
+    repo.write({"app/s.py": "def save(o):\n    print(o)\n"}).commit()
+    test = "import app.s\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr('app.s.save', lambda o: o)\n"
+    repo.write({"tests/test_m.py": test + "    assert app.s.save(1).real\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_method_call_on_typed_receiver(repo):
     repo.write(_append("app/api.py", "def again(repo: Repo):\n    return repo.get('k', 1, 2)\n"))
     (f,) = findings_for(repo.check(), "WC201")
@@ -1862,27 +1885,4 @@ def test_wc201_flask_routes_of_another_app_class_stay_silent(repo, app):
     repo.write(
         {"app/web.py": f"from flask import Flask\n{app}\n\n@app.get('/u/<int:uid>')\ndef user(path):\n    return 'x'\n"}
     )
-    assert not findings_for(repo.check(), "WC201")
-
-
-@pytest.mark.parametrize(
-    "use",
-    [
-        "if isinstance(s, dict):\n        return s['a']",
-        "if hasattr(s, 'id'):\n        return s.id",
-        "if bool(s):\n        return s['a']",
-        "match s:\n        case None:\n            return 0\n    return s.id",
-        "import contextlib\n    with contextlib.suppress(AttributeError):\n        return s.id",
-    ],
-)
-def test_wc201_none_result_is_silent_when_the_name_is_checked_or_the_error_expected(repo, use):
-    repo.write({"app/s.py": "def save(o):\n    print(o)\n"}).commit()
-    repo.write({"app/m.py": f"from app.s import save\n\n\ndef f(o):\n    s = save(o)\n    {use}\n"})
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_none_result_is_silent_in_a_test_that_patches_the_function(repo):
-    repo.write({"app/s.py": "def save(o):\n    print(o)\n"}).commit()
-    test = "import app.s\n\n\ndef test_a(monkeypatch):\n    monkeypatch.setattr('app.s.save', lambda o: o)\n"
-    repo.write({"tests/test_m.py": test + "    assert app.s.save(1).real\n"})
     assert not findings_for(repo.check(), "WC201")
