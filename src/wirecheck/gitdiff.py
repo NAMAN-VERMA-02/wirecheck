@@ -98,6 +98,10 @@ def is_recipe_file(path: str) -> bool:
 _PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc"})
 
 
+def is_linter_config(path: str) -> bool:
+    return path.rsplit("/", 1)[-1] in {"ruff.toml", ".ruff.toml", "mypy.ini", ".mypy.ini", ".flake8"}
+
+
 def is_pytest_settings(path: str) -> bool:
     """Pytest config files read as text by WC403."""
     return path.rsplit("/", 1)[-1] in _PYTEST_SETTINGS_NAMES
@@ -612,12 +616,13 @@ def collect_at_root(
 
     # Contents: the base version of every changed or deleted file, and in staged mode the
     # staged version, read with one batch call each.
+    migrated_configs = {p for p in cs.deleted_other if is_linter_config(p)}
     base_specs = {}
     if base_rev is not None:
         for p, old in old_of.items():
             if old is not None:
                 base_specs[p] = f"{base_rev}:{old}"
-        for p in cs.deleted_files:
+        for p in cs.deleted_files | migrated_configs:
             base_specs[p] = f"{base_rev}:{p}"
     blobs = read_blobs(top, base_specs.values()) if base_specs else {}
     staged_blobs = read_blobs(top, (f":{p}" for p in new_with_content)) if staged else {}
@@ -647,7 +652,7 @@ def collect_at_root(
             continue
         cs.base_sources[p] = src
         cs.added_lines[p] = added.get(p, set())
-    for p in list(cs.deleted_files):
+    for p in cs.deleted_files | migrated_configs:
         spec = base_specs.get(p)
         cs.base_sources[p] = _text(blobs.get(spec)) if spec else None
     return cs

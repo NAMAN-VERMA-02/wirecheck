@@ -2958,3 +2958,136 @@ def test_wc403_removed_trigger_when_something_else_starts_the_tests(tmp_path, tr
     repo = Repo(tmp_path).write({path: workflow("push", "pytest")}).commit("base")
     repo.write({path: workflow(trigger, "pytest"), **{p: workflow(*args) for p, args in extra.items()}})
     assert bool(findings_for(repo.check(), "WC403")) is reported
+
+
+def test_wc403_ruff_new_ignored_rule(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("F821" in f.message for f in findings)
+
+
+def test_wc403_ruff_resorted_ignore_stays_silent(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["F821", "E501"]\n'})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_mypy_ignore_errors_true(repo):
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\n"}).commit("base")
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\nignore_errors = true\n"})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("ignore_errors" in f.message for f in findings)
+
+
+@pytest.mark.parametrize(
+    "old, new, reported",
+    [
+        # the settings of the issue, in a project that had none
+        ("", '[tool.ruff.lint]\nignore = ["F821"]\n', "F821"),
+        ("[tool.ruff]\n", '[tool.ruff]\nextend-ignore = [\n  "F821",\n]\n', "F821"),
+        ('[tool.ruff.lint]\nselect = ["ALL"]\n', '[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["D"]\n', "D"),
+        ('[tool.ruff.lint]\nignore = ["E501"]\n', '[tool.ruff.lint]\nignore = ["E"]\n', "E"),
+        # moved to the new section, or made narrower
+        ('[tool.ruff]\nignore = ["F821"]\n', '[tool.ruff.lint]\nextend-ignore = ["F821"]\n', None),
+        ('[tool.ruff.lint]\nignore = ["E"]\n', '[tool.ruff.lint]\nignore = ["E501"]\n', None),
+        # the rule did not run before
+        (
+            '[tool.ruff.lint]\nselect = ["E"]\n',
+            '[tool.ruff.lint]\nselect = ["E", "D"]\nignore = ["D203"]\n',
+            None,
+        ),
+        ('[tool.ruff.lint]\nselect = ["E"]\n', '[tool.ruff.lint]\nselect = ["E"]\nignore = ["ERA001"]\n', None),
+        ("", '[tool.ruff.lint]\nselect = ["E", "F"]\nignore = ["E501"]\n', None),
+        ("", '[tool.ruff.lint]\nignore = ["F821"]  # wirecheck: ignore[WC403]\n', None),
+        # one module only, and a value of the wrong type
+        ("", '[[tool.mypy.overrides]]\nmodule = "app.gen"\nignore_errors = true\n', None),
+        ("", '[tool]\nruff = 3\nmypy = "x"\n', None),
+    ],
+)
+def test_wc403_switched_off_linter_settings(repo, old, new, reported):
+    project = '[project]\nname = "x"\nversion = "1"\n'
+    repo.write({"pyproject.toml": project + old}).commit("base")
+    repo.write({"pyproject.toml": project + new})
+    found = findings_for(repo.check(), "WC403")
+    assert [f.symbol for f in found] == ([reported] if reported else [])
+    if reported:
+        assert f'"{reported}"' in (project + new).splitlines()[found[0].line - 1]
+
+
+def test_wc403_linter_settings_read_the_staged_file(repo):
+    project = '[project]\nname = "x"\nversion = "1"\n'
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.mypy]\nignore_errors = true\n"}).git("add", "-A")
+    repo.write({"pyproject.toml": project})
+    assert len(findings_for(repo.check(staged=True), "WC403")) == 1
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_linter_settings_moved_from_ruff_toml_or_new_project(repo):
+    lint = '[tool.ruff.lint]\nignore = ["F821"]\n'
+    repo.write({"pyproject.toml": "[project]\nname = 'x'\n", "ruff.toml": 'lint.ignore = ["F821"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write({"pyproject.toml": "[project]\nname = 'x'\n" + lint, "tools/pyproject.toml": lint})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ('select = ["F"]\nignore = ["F821"]', ["F821"]),
+        ('ignore = ["D203"]', []),
+    ],
+)
+def test_wc403_ruff_default_selection(repo, config, expected):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.ruff.lint]\n" + config + "\n"})
+    assert [f.symbol for f in findings_for(repo.check(), "WC403")] == expected
+
+
+def test_wc403_linter_migration_compares_both_tools(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project, "ruff.toml": 'lint.ignore = ["F401"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write(
+        {"pyproject.toml": project + '[tool.ruff.lint]\nignore = ["F401", "F821"]\n[tool.mypy]\nignore_errors = true\n'}
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC403")} == {"F821", "ignore_errors"}
+
+
+def test_wc403_suppression_belongs_to_the_setting_line(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write(
+        {
+            "pyproject.toml": project
+            + """# "F821" ignore_errors = true  # wirecheck: ignore[WC403]
+[tool.ruff.lint]
+ignore = [
+    "F821",
+]
+[tool.mypy]
+ignore_errors = true
+"""
+        }
+    )
+    assert {(f.symbol, f.line) for f in findings_for(repo.check(), "WC403")} == {("F821", 6), ("ignore_errors", 9)}
+
+
+def test_wc403_ruff_existing_config_ignores_deleted_flake8(repo):
+    repo.write(
+        {
+            "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\n',
+            ".flake8": "[flake8]\nignore = F821\n",
+        }
+    ).commit("base")
+    (repo.root / ".flake8").unlink()
+    repo.write(
+        {
+            "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\nignore = ["F821"]\n',
+        }
+    )
+    findings = [f for f in findings_for(repo.check(), "WC403") if f.severity.value == "warning" and "F821" in f.message]
+    assert len(findings) == 1
+    assert findings[0].line == 3
