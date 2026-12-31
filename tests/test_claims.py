@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -976,7 +977,11 @@ def test_type_hint_non_python_is_unknown():
     ("added", "status"),
     [
         (["def save(x: int): return x"], "backed"),
-        (["def first[T](x: T) -> T:"], "backed"),
+        pytest.param(
+            ["def first[T](x: T) -> T:"],
+            "backed",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="Python 3.12 syntax"),
+        ),
         ([") -> bool:"], "unknown"),
         (["    self, x: int, y: int"], "unknown"),
         (["def save(", "def load(x):", "    return x"], "unknown"),
