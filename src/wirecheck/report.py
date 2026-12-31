@@ -412,7 +412,7 @@ def render_markdown(result: Any, max_rows: int = 50) -> str:
         for f in hinted:
             path = _relpath(f.path, root)
             if path != current:
-                out.append(f"**`{path}`**")
+                out.append(f"**`{_md_cell(path)}`**")
                 out.append("")
                 current = path
             out.append(f"- {f.cell_label or f'line {f.line}'}, {f.rule}: {_md_cell(f.hint)}")
