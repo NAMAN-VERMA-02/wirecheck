@@ -64,6 +64,56 @@ def test_wc101_new_script_entry_point(repo, table, target, missing):
     assert "Did you mean" in f.hint
 
 
+def test_wc101_django_settings_wrong_path(repo):
+    repo.write(
+        {
+            "app/billing/__init__.py": "",
+            "app/billing/apps.py": "class BillingConfig:\n    pass\n",
+        }
+    ).commit("billing")
+    repo.write({"app/settings.py": 'INSTALLED_APPS = [\n    "app.bliling",\n]\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/settings.py"
+    assert f.line == 2
+    assert "bliling" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'INSTALLED_APPS = ["app.billing"]\n',
+        'INSTALLED_APPS = ["app.billing.apps.BillingConfig"]\n',
+        'INSTALLED_APPS = ["django.contrib.admin"]\n',
+        'MIDDLEWARE = ["app.billing.apps.BillingConfig"]\n',
+        'ROOT_URLCONF = "app.billing"\n',
+        'WSGI_APPLICATION = "app.billing.apps.BillingConfig"\n',
+        'ROOT_URLCONF = "third_party.urls"\n',
+    ],
+)
+def test_wc101_django_settings_near_misses_stay_silent(repo, code):
+    repo.write(
+        {
+            "app/billing/__init__.py": "",
+            "app/billing/apps.py": "class BillingConfig:\n    pass\n",
+        }
+    ).commit("billing")
+    repo.write({"app/settings.py": code})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_django_settings_added_with_plus(repo):
+    repo.write({"app/billing/__init__.py": ""}).commit("billing")
+    repo.write({"app/dev.py": 'INSTALLED_APPS = []\nINSTALLED_APPS += ["app.bliling"]\n'})
+    assert findings_for(repo.check(), "WC101")
+
+
+def test_wc101_django_app_with_only_templates_and_a_local_name_stay_silent(repo):
+    repo.write({"app/theme/templates/a.html": "x"}).commit("theme")
+    local = 'def f():\n    MIDDLEWARE = ["app.nothing"]\n    return MIDDLEWARE\n'
+    repo.write({"app/settings.py": 'INSTALLED_APPS = ["app.theme"]\n\n\n' + local})
+    assert not findings_for(repo.check(), "WC101")
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -2259,3 +2309,33 @@ def test_wc101_circular_import_silent_when_one_start_works(repo):
 
     repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
     assert findings_for(repo.check(), "WC101")
+
+
+def test_wc101_uvicorn_run_missing_target(repo):
+    repo.write({"app/main.py": "app = object()\n"}).commit("main")
+    repo.write({"app/start.py": 'import uvicorn\n\nuvicorn.run("app.main:ap")\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/start.py"
+    assert f.line == 3
+    assert "`ap` is not defined in `app.main`" in f.message
+    assert "app" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import uvicorn\n\nuvicorn.run("app.main:app")\n',
+        'import uvicorn\n\nuvicorn.run("app.main:create_app()")\n',
+        'import uvicorn\n\nuvicorn.run("app.main:app.asgi")\n',
+        'from uvicorn import run\n\nrun(app="app.main:app")\n',
+        'import uvicorn\n\nuvicorn.run("third_party.main:ap")\n',
+    ],
+)
+def test_wc101_uvicorn_run_near_misses_stay_silent(repo, code):
+    repo.write(
+        {
+            "app/main.py": "app = object()\n\n\ndef create_app():\n    return app\n",
+        }
+    ).commit("main")
+    repo.write({"app/start.py": code})
+    assert not findings_for(repo.check(), "WC101")

@@ -271,6 +271,63 @@ def test_stub_kind(body, kind):
     assert pyfacts.stub_kind(fn(f"def f():\n    {body}\n")) == kind
 
 
+@pytest.mark.parametrize(
+    "src, expected",
+    [
+        ("def f(): print(5)", True),
+        ("def f(): return", True),
+        ("def f(): return None", True),
+        ("def f(): return 0", False),
+        ("def f(): return False", False),
+        ("def f(x):\n    if x: return 5", False),
+        ("def f():\n    if True: raise RuntimeError\n    else: return None", False),
+        ("def f():\n    if False: return None\n    else: raise RuntimeError", False),
+        ("def f(): yield 5", False),
+        ("async def f(): return None", False),
+        ("@decorator\ndef f(): return None", False),
+        ("def f(): pass", False),
+        ("def f():\n    def inner(): return 5", True),
+    ],
+)
+def test_returns_only_none(src, expected):
+    assert pyfacts.returns_only_none(fn(src)) is expected
+
+
+def test_parser_records_none_result():
+    mod = parse("def save(): print(5)\ndef get(): return 5\n")
+    assert mod.symbols["save"].returns_only_none
+    assert not mod.symbols["get"].returns_only_none
+
+
+def test_parser_records_none_result_attribute_use():
+    mod = parse("def save(): print(5)\nsaved = save()\nsaved.id\n")
+    save_call = next(call.call for call in mod.name_calls if call.callee == "save")
+    assert save_call.none_result_uses == [("attribute", 3)]
+
+
+def test_parser_ignores_tested_none_result_names_in_the_same_scope():
+    mod = parse("def save(): print(5)\nsaved = save()\nif saved:\n    saved.id\n")
+    save_call = next(call.call for call in mod.name_calls if call.callee == "save")
+    assert save_call.none_result_uses == []
+
+
+def test_parser_ignores_none_result_uses_only_in_caught_try_body():
+    mod = parse(
+        "def save(): print(5)\n"
+        "saved = save()\n"
+        "try:\n"
+        "    saved.body\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    saved.other\n"
+        "finally:\n"
+        "    saved.last\n"
+    )
+    save_call = next(call.call for call in mod.name_calls if call.callee == "save")
+    assert set(save_call.none_result_uses) == {("attribute", 8), ("attribute", 10)}
+
+
 def test_test_facts_count_assertions_and_skips():
     m = parse(
         """
@@ -305,6 +362,9 @@ def test_test_facts_count_assertions_and_skips():
     [
         ("# TODO: handle errors", "TODO"),
         ("# todo later", "TODO"),
+        ("# TODO: refund", "TODO"),
+        ("# TODO refund", "TODO"),
+        ("# XXX this leaks", "XXX/HACK"),
         ("# In a real implementation this would call the API", "in a real implementation"),
         ("# For simplicity we return a fixed value", "for simplicity"),
         ("# placeholder until the service exists", "placeholder"),
@@ -362,6 +422,9 @@ def test_give_up_markers(text, label):
         "# compute the total",
         "# xxx_prefix is a variable name",
         "# Todoist integration",
+        "# phone format XXX-XXX-XXXX",
+        "# see TODO.md for the plan",
+        "# the TODO list page of the app",
         "# use SQL placeholders for parameters",
         "# the input shows placeholder text",
         "Return functions whose body is only a placeholder.",
@@ -403,6 +466,14 @@ def test_give_up_markers(text, label):
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
     assert pyfacts.give_up_markers(text) == []
+
+
+def test_give_up_matches_skip_examples_before_real_markers():
+    text = "See TODO.md and XXX-XXX-XXXX. TODO: refund. XXX this leaks"
+    assert pyfacts.give_up_matches(text) == [
+        ("TODO", text.index("TODO:")),
+        ("XXX/HACK", text.index("XXX this")),
+    ]
 
 
 def test_markers_from_comments_and_docstrings():
