@@ -1861,6 +1861,10 @@ def test_wc201_typed_dict_near_misses_stay_silent(tmp_path, body):
     [
         'def f(m: Movie):\n    if "x" in m:\n        return m["x"]\n',
         'def f(m: Movie):\n    if "x" not in m:\n        return None\n    return m["x"]\n',
+        'def f(m: Movie):\n    if "x" in m.keys():\n        return m["x"]\n',
+        'def f(m: Movie):\n    if "x" not in m.keys():\n        return None\n    return m["x"]\n',
+        'def f(m: Movie):\n    if m.get("x"):\n        return m["x"]\n',
+        'def f(m: Movie):\n    m.update({"x": 1})\n    return m["x"]\n',
         'def f(m: Movie):\n    return m["x"] if "x" in m else None\n',
         'def f(m: Movie):\n    try:\n        return m["x"]\n    except KeyError:\n        return None\n',
         'import contextlib\n\ndef f(m: Movie):\n    with contextlib.suppress(KeyError):\n        return m["x"]\n',
@@ -1872,6 +1876,10 @@ def test_wc201_typed_dict_near_misses_stay_silent(tmp_path, body):
     ids=[
         "in-check",
         "not-in-early-return",
+        "in-keys-check",
+        "not-in-keys-early-return",
+        "get-check",
+        "update-dict",
         "ternary-in-check",
         "try-except-keyerror",
         "contextlib-suppress-keyerror",
@@ -1933,3 +1941,29 @@ def test_wc201_typed_dict_unrelated_in_check_and_docstring_pass_still_report(tmp
         (13, "`Movie` has no key `titel`"),
         (13, "`Movie` has no key `x`"),
     ]
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        'm.get("title")',
+        'm.update({"title": "Up"})',
+    ],
+    ids=["get-other-key", "update-other-key"],
+)
+def test_wc201_typed_dict_unrelated_get_or_update_still_reports(tmp_path, guard):
+    code = f"""
+        from typing import TypedDict
+
+
+        class Movie(TypedDict):
+            title: str
+
+
+        def f(m: Movie):
+            {guard}
+            return m["titel"]
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.line, f.message) == (10, "`Movie` has no key `titel`")

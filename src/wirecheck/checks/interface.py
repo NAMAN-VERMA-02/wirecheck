@@ -1574,21 +1574,49 @@ def _typed_dict_type_ignored_lines(source: str) -> set[int]:
 
 
 def _membership_guards(body: list[ast.stmt]) -> set[tuple[str, str]]:
-    """(var, key) pairs tested with `"key" in var` or `"key" not in var` in one scope."""
+    """(var, key) pairs probed or populated via `in`, `not in`, `.keys()`, `.get()`, or `.update()` in one scope."""
     guards: set[tuple[str, str]] = set()
     for node in _walk_own(body):
-        if not isinstance(node, ast.Compare):
-            continue
-        left = node.left
-        for op, right in zip(node.ops, node.comparators, strict=True):
+        if isinstance(node, ast.Compare):
+            left = node.left
+            for op, right in zip(node.ops, node.comparators, strict=True):
+                if (
+                    isinstance(op, (ast.In, ast.NotIn))
+                    and isinstance(left, ast.Constant)
+                    and isinstance(left.value, str)
+                ):
+                    if isinstance(right, ast.Name):
+                        guards.add((right.id, left.value))
+                    elif (
+                        isinstance(right, ast.Call)
+                        and isinstance(right.func, ast.Attribute)
+                        and isinstance(right.func.value, ast.Name)
+                        and right.func.attr == "keys"
+                        and not right.args
+                        and not right.keywords
+                    ):
+                        guards.add((right.func.value.id, left.value))
+                left = right
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
             if (
-                isinstance(op, (ast.In, ast.NotIn))
-                and isinstance(left, ast.Constant)
-                and isinstance(left.value, str)
-                and isinstance(right, ast.Name)
+                node.func.attr == "get"
+                and 1 <= len(node.args) <= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
             ):
-                guards.add((right.id, left.value))
-            left = right
+                guards.add((node.func.value.id, node.args[0].value))
+            elif node.func.attr == "update":
+                if node.args and isinstance(node.args[0], ast.Dict):
+                    for key in node.args[0].keys:
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                            guards.add((node.func.value.id, key.value))
+                for kw in node.keywords:
+                    if kw.arg is not None:
+                        guards.add((node.func.value.id, kw.arg))
     return guards
 
 
