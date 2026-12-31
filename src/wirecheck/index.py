@@ -31,6 +31,7 @@ from .model import (
     EarlyUse,
     HiddenUse,
     ImportRef,
+    LenCall,
     Marker,
     MemberAccess,
     Module,
@@ -1041,6 +1042,7 @@ def _module_from_dict(d: dict) -> Module:
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
     d["early_loads"] = [EarlyUse(**h) for h in d.get("early_loads", [])]
     d["typed_attrs"] = [TypedAttr(**a) for a in d.get("typed_attrs", [])]
+    d["len_calls"] = [LenCall(**c) for c in d.get("len_calls", [])]
     d["dynamic_import_calls"] = [DynamicImport(**c) for c in d.get("dynamic_import_calls", [])]
     d["patch_targets"] = [PatchTarget(**p) for p in d.get("patch_targets", [])]
     d["classes"] = {
