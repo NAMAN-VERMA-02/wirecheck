@@ -826,6 +826,9 @@ def _workflow_triggers(text: str) -> tuple[int, set[str]] | None:
 def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a test workflow loses its automatic CI triggers."""
     automatic = {"push", "pull_request"}
+    # Other events, and other workflows, that still start the tests without a person.
+    started = automatic | {"pull_request_target", "merge_group", "workflow_call", "workflow_run"}
+    others: list[str] | None = None
 
     for path, old in sorted(ctx.changes.base_sources.items()):
         old_path = ctx.changes.renamed_from.get(path, path)
@@ -855,7 +858,7 @@ def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
         _, old_events = before
         line_no, new_events = after
 
-        if not old_events & automatic or new_events & automatic:
+        if not old_events & automatic or new_events & started:
             continue
 
         if not any(known for _, known in _workflow_test_steps(old)):
@@ -866,6 +869,16 @@ def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
 
         if _is_suppressed_wc403(current, line_no):
             continue
+
+        if others is None:
+            others = _current_workflows(ctx)
+            if others is None:
+                return  # another CI service may run the tests
+        if any(
+            _workflow_may_run_tests(text) and ((events := _workflow_triggers(text)) is None or events[1] & started)
+            for text in others
+        ):
+            return
 
         yield finding(
             "WC403",

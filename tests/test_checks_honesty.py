@@ -2724,3 +2724,27 @@ jobs:
     repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
 
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("trigger", "extra", "reported"),
+    [
+        ("workflow_dispatch", {}, True),
+        ("workflow_dispatch", {".github/workflows/lint.yml": ("push", "ruff check")}, True),
+        ("workflow_dispatch", {".github/workflows/nightly.yml": ("workflow_dispatch", "pytest")}, True),
+        ("workflow_dispatch", {".github/workflows/tests.yml": ("push", "pytest")}, False),
+        ("workflow_dispatch", {".gitlab-ci.yml": ("push", "pytest")}, False),
+        ("workflow_call", {}, False),
+        ("merge_group", {}, False),
+        ("pull_request_target", {}, False),
+        ("workflow_run", {}, False),
+    ],
+)
+def test_wc403_removed_trigger_when_something_else_starts_the_tests(tmp_path, trigger, extra, reported):
+    def workflow(on, run):
+        return f"on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
+
+    path = ".github/workflows/ci.yml"
+    repo = Repo(tmp_path).write({path: workflow("push", "pytest")}).commit("base")
+    repo.write({path: workflow(trigger, "pytest"), **{p: workflow(*args) for p, args in extra.items()}})
+    assert bool(findings_for(repo.check(), "WC403")) is reported
