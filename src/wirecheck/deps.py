@@ -403,8 +403,10 @@ def _local_req_paths(lines: list[str]) -> list[str]:
     return out
 
 
-def _local_dir_dist_name(pyproject: str | None, setup_cfg: str | None, folder_name: str) -> str:
-    """Distribution name from a local folder's `pyproject.toml` or `setup.cfg`, else its folder name."""
+def _local_dir_dist_name(
+    pyproject: str | None, setup_cfg: str | None, folder_name: str, setup_py: str | None = None
+) -> str:
+    """Distribution name from a local folder's `pyproject.toml`, `setup.cfg` or `setup.py`, else its folder name."""
     if pyproject is not None:
         with contextlib.suppress(tomllib.TOMLDecodeError):
             data = tomllib.loads(pyproject)
@@ -421,6 +423,8 @@ def _local_dir_dist_name(pyproject: str | None, setup_cfg: str | None, folder_na
             name = config.get("metadata", "name", fallback="").strip()
             if name:
                 return normalise(name)
+    if setup_py is not None and (m := re.search(r"\bname\s*=\s*['\"]([A-Za-z0-9._-]+)['\"]", setup_py)):
+        return normalise(m.group(1))
     return normalise(folder_name)
 
 
@@ -445,7 +449,8 @@ def _local_declared_fs(req_files: list[tuple[Path, str]], boundary: Path) -> set
                     continue
                 pyproject = _read_contained_text(candidate / "pyproject.toml", root_resolved)
                 setup_cfg = _read_contained_text(candidate / "setup.cfg", root_resolved)
-                names.add(_local_dir_dist_name(pyproject, setup_cfg, candidate.name))
+                setup_py = _read_contained_text(candidate / "setup.py", root_resolved)
+                names.add(_local_dir_dist_name(pyproject, setup_cfg, candidate.name, setup_py))
     return names
 
 
@@ -467,7 +472,7 @@ def _local_declared_staged(req_files: list[tuple[str, str]], tree: StagedTree) -
             if not any(blob.startswith(prefix) for blob in tree.blobs):
                 continue
             targets.append(dir_path)
-            for manifest in (f"{norm}/pyproject.toml", f"{norm}/setup.cfg"):
+            for manifest in (f"{norm}/pyproject.toml", f"{norm}/setup.cfg", f"{norm}/setup.py"):
                 if manifest in tree.blobs:
                     to_read.append(manifest)
     loaded = tree.read(set(to_read)) if to_read else {}
@@ -475,7 +480,8 @@ def _local_declared_staged(req_files: list[tuple[str, str]], tree: StagedTree) -
         norm = dir_path.as_posix()
         pyproject = loaded.get(f"{norm}/pyproject.toml")
         setup_cfg = loaded.get(f"{norm}/setup.cfg")
-        names.add(_local_dir_dist_name(pyproject, setup_cfg, dir_path.name))
+        setup_py = loaded.get(f"{norm}/setup.py")
+        names.add(_local_dir_dist_name(pyproject, setup_cfg, dir_path.name, setup_py))
     return names
 
 

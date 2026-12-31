@@ -1429,6 +1429,16 @@ def test_wc102_local_folder_in_requirements_passes_check(tmp_path, staged):
     assert f.symbol == "outside_fake"
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_local_folder_named_in_setup_py(tmp_path, staged):
+    setup = 'from setuptools import setup\n\nsetup(name="named_fake_pkg", version="1")\n'
+    files = {"app/__init__.py": "", "requirements.txt": "./libs/folder\n", "libs/folder/setup.py": setup}
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"app/a.py": "import named_fake_pkg\n"})
+    repo.git("add", "-A")
+    assert not findings_for(repo.check(staged=staged), "WC102")
+
+
 @pytest.mark.parametrize(
     "module, dist",
     [
