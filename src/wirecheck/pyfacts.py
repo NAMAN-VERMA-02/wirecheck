@@ -11,7 +11,7 @@ import ast
 import math
 import re
 from collections import Counter
-from collections.abc import Container, Iterator
+from collections.abc import Container, Mapping
 
 from .model import CallSite, ClassInfo, ImportRef, ParamSpec, PatchTarget
 
@@ -227,6 +227,24 @@ def param_spec(args: ast.arguments) -> ParamSpec:
         vararg=args.vararg is not None,
         varkw=args.kwarg is not None,
     )
+
+
+def unread_parameters(node: FunctionNode, parameters: dict[str, int]) -> list[str]:
+    reads: set[str] = set()
+    for stmt in node.body:
+        for part in ast.walk(stmt):
+            if isinstance(part, ast.Call) and dotted(part.func) in {
+                "locals",
+                "builtins.locals",
+                "vars",
+                "builtins.vars",
+            }:
+                return []
+            if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load | ast.Del):  # `del x`: unused on purpose
+                reads.add(part.id)
+            if isinstance(part, ast.AugAssign) and isinstance(part.target, ast.Name):
+                reads.add(part.target.id)
+    return [name for name in parameters if not name.startswith("_") and name not in reads]
 
 
 def annotation_type(node: ast.expr | None) -> str:
@@ -477,25 +495,12 @@ def returns_only_none(node: FunctionNode) -> bool:
     )
 
 
-def _tested_names(expr: ast.expr) -> Iterator[str]:
-    if isinstance(expr, ast.Name):
-        yield expr.id
-    elif isinstance(expr, ast.BoolOp):
-        for value in expr.values:
-            yield from _tested_names(value)
-    elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-        yield from _tested_names(expr.operand)
-    elif isinstance(expr, ast.Compare):
-        for value in [expr.left, *expr.comparators]:
-            if isinstance(value, ast.Name):
-                yield value.id
-
-
 def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
     """`id(call)` -> all (use kind, line) pairs for direct and simply stored calls."""
     bindings: dict[tuple[int, str], list[ast.Call]] = {}
     stores: Counter[tuple[int, str]] = Counter()
-    tested: set[tuple[int, str]] = set()
+    loads: Counter[tuple[int, str]] = Counter()  # every read of a name, and the reads that need a value
+    bases: Counter[tuple[int, str]] = Counter()
     protected: set[int] = set()
     declared_elsewhere: set[str] = set()
     scopes: dict[int, int] = {}
@@ -503,19 +508,27 @@ def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
     while todo:
         node, scope = todo.pop()
         scopes[id(node)] = scope
-        if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Assert)):
-            tested.update((scope, name) for name in _tested_names(node.test))
-        elif isinstance(node, (ast.BoolOp, ast.Compare, ast.UnaryOp)):
-            tested.update((scope, name) for name in _tested_names(node))
-        if isinstance(node, ast.comprehension):
-            for test in node.ifs:
-                tested.update((scope, name) for name in _tested_names(test))
         if isinstance(node, (ast.Try, ast.TryStar)) and any(
             h.type is None or _names_exception(h.type, {"AttributeError", "TypeError", "Exception", "BaseException"})
             for h in node.handlers
         ):
             protected.update(id(sub) for sub in _walk_own(node.body))
+        if isinstance(node, (ast.With, ast.AsyncWith)) and (
+            suppresses_attribute_error(node) or expects_attribute_error(node) or expects_call_error(node)
+        ):
+            protected.update(id(sub) for sub in _walk_own(node.body))
         match node:
+            case ast.Attribute(value=ast.Name(id=name)) | ast.Subscript(value=ast.Name(id=name)):
+                bases[(scope, name)] += 1
+            case (
+                ast.For(iter=ast.Name(id=name))
+                | ast.AsyncFor(iter=ast.Name(id=name))
+                | ast.comprehension(iter=ast.Name(id=name))
+            ):
+                bases[(scope, name)] += 1
+        match node:
+            case ast.Name(id=name, ctx=ast.Load()):
+                loads[(scope, name)] += 1
             case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
                 stores[(scope, name)] += 1
             case ast.arg(arg=name):
@@ -545,7 +558,8 @@ def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
         call: ast.Call | None = expr if isinstance(expr, ast.Call) else None
         if isinstance(expr, ast.Name):
             key = (scope, expr.id)
-            if expr.id not in declared_elsewhere and stores[key] == 1 and key not in tested:
+            # Any other read may be a check: `if s:`, `isinstance(s, dict)`, `match s:`.
+            if expr.id not in declared_elsewhere and stores[key] == 1 and loads[key] == bases[key]:
                 assigned = bindings.get(key, [])
                 if len(assigned) == 1:
                     call = assigned[0]
@@ -797,10 +811,14 @@ def _assertion_strength(test: ast.expr) -> str:
     return "weak"
 
 
-def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
+def test_facts(
+    node: FunctionNode, helper_assertions: Mapping[int, tuple[int, int, int]] | None = None
+) -> tuple[int, list[str], int, int]:
     """(meaningful assertions, skip / xfail markers, exact assertions, weak assertions).
 
     A skip in the body that only runs inside an `if` is marked as `if: pytest.skip`.
+    Optional helper facts replace the name-based assertion heuristic at a known call
+    site. Only WC403's one-hop comparison supplies these facts; parsing is unchanged.
     """
     skips = []
     for deco in node.decorator_list:
@@ -833,6 +851,12 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str], int, int]:
             if name in ("unittest.SkipTest", "SkipTest"):
                 skips.append(prefix + name)
         elif isinstance(sub, ast.Call):
+            if helper_assertions is not None and id(sub) in helper_assertions:
+                count, strong, weak_count = helper_assertions[id(sub)]
+                asserts += count
+                exact += strong
+                weak += weak_count
+                continue
             name = dotted(sub.func)
             last = name.rsplit(".", 1)[-1]
             if last in ("skip", "skipTest", "xfail"):

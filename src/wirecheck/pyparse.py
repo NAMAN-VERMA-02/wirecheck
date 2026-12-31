@@ -529,8 +529,16 @@ class _Collector(ast.NodeVisitor):
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 is_generator=pyfacts.is_generator(node),
             )
+            sym = self.mod.symbols[qual]
+            args = node.args
+            sym.parameter_lines = {
+                arg.arg: arg.lineno
+                for arg in [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
+                if arg is not None
+            }
+            if not (sym.stub or node.decorator_list or node.name.startswith("_")):
+                sym.unread_parameters = pyfacts.unread_parameters(node, sym.parameter_lines)
             if self.mod.is_test and node.name.startswith("test"):
-                sym = self.mod.symbols[qual]
                 sym.test_asserts, sym.test_skips, sym.test_exact_asserts, sym.test_weak_asserts = pyfacts.test_facts(
                     node
                 )

@@ -44,6 +44,71 @@ def repo(tmp_path):
 
 
 # WC301 ------------------------------------------------------------------------------
+def test_wc301_unused_added_parameter(tmp_path):
+    path = "app/core.py"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", path: "def load(url, legacy=False):\n    return get(url)\n"})
+        .commit()
+    )
+    repo.write({path: "def load(url, legacy=False, *,\n         retries=3):\n    return get(url)\n"})
+    (f,) = findings_for(repo.check(), "WC301")
+    assert (f.path, f.line, f.symbol, f.severity.value) == (path, 2, "load", "info")
+    assert "`retries`" in f.message and "legacy" not in f.message
+
+
+@pytest.mark.parametrize(
+    ("prefix", "new_body"),
+    [
+        ("def load", "return get(url, retries)"),
+        ("async def load", "return get(url, **locals())"),
+        ("def load", "retries += 1\n    return get(url)"),
+        ("def load", "return lambda: get(url, retries)"),
+        ("def load", "pass"),
+        ("def load", "..."),
+        ("def load", "raise NotImplementedError"),
+        ("def _load", "return get(url)"),
+        ("@register()\ndef load", "return get(url)"),
+        ("@abstractmethod\ndef load", "return get(url)"),
+    ],
+)
+def test_wc301_added_parameter_near_misses(tmp_path, prefix, new_body):
+    path = "app/core.py"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", path: f"{prefix}(url):\n    return get(url)\n"}).commit()
+    repo.write({path: f"{prefix}(url, retries=3):\n    {new_body}\n"})
+    assert not findings_for(repo.check(), "WC301")
+
+
+def test_wc301_added_variadic_parameters_and_method_overrides(tmp_path):
+    path = "app/core.py"
+    source = """\
+        class Base:
+            def load(self, url):
+                return get(url)
+
+        class Client(Base):
+            def load(self, url):
+                return get(url)
+
+            def save(self, data):
+                return put(data)
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", path: source}).commit()
+    client = source.index("class Client")
+    repo.write(
+        {
+            path: source[:client]
+            + source[client:]
+            .replace("load(self, url)", "load(self, url, retries=3)")
+            .replace("save(self, data)", "save(self, data, /, *extras, _ignored=None, **options)")
+        }
+    )
+    findings = findings_for(repo.check(), "WC301")
+    assert len(findings) == 2
+    assert {f.symbol for f in findings} == {"Client.save"}
+    assert {f.message.split("`")[1] for f in findings} == {"extras", "options"}
+
+
 def test_wc301_new_function_nobody_calls(repo):
     repo.write({"app/core.py": dedent(BASE["app/core.py"]) + "\n\ndef send_invoice(order):\n    return order\n"})
     (f,) = findings_for(repo.check(), "WC301")
@@ -712,3 +777,17 @@ def test_wc303_old_duplicate_route_stays_silent_when_the_function_line_changes(r
     repo.write({"app/web.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n" + routes}).commit("old duplicate")
     repo.write({"app/web.py": (repo.root / "app/web.py").read_text().replace("def show_cart()", "def show_cart(q)")})
     assert not findings_for(repo.check(), "WC303")
+
+
+@pytest.mark.parametrize("body", ["return vars()", "del retries\n    return url"])
+def test_wc301_a_parameter_that_is_used_or_dropped_on_purpose_is_silent(repo, body):
+    repo.write({"app/net.py": "def load(url):\n    return url\n"}).commit()
+    repo.write({"app/net.py": f"def load(url, retries=3):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC301")
+
+
+def test_wc301_a_parameter_that_a_subclass_reads_is_silent(repo):
+    code = "class Base:\n    def go(self, a{0}):\n        return a\n\n\nclass Sub(Base):\n    def go(self, a{0}):\n        return a{1}\n"
+    repo.write({"app/net.py": code.format("", "")}).commit()
+    repo.write({"app/net.py": code.format(", b=1", " + b")})
+    assert not findings_for(repo.check(), "WC301")
