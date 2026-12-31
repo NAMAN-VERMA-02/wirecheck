@@ -53,6 +53,21 @@ _DATABRICKS_NAMES = frozenset(
     }
 )
 
+# Names added to existing standard-library modules, independent of the
+# Python version running wirecheck. See the Python library reference:
+# https://docs.python.org/3.12/library/itertools.html
+# https://docs.python.org/3.12/library/typing.html
+# https://docs.python.org/3.11/library/enum.html
+_NEWER_STDLIB_NAMES = {
+    ("itertools", "batched"): ((3, 12), ""),
+    ("itertools", "pairwise"): ((3, 10), ""),
+    ("typing", "Self"): ((3, 11), "typing_extensions"),
+    ("typing", "override"): ((3, 12), "typing_extensions"),
+    ("typing", "TypeGuard"): ((3, 10), "typing_extensions"),
+    ("typing", "ParamSpec"): ((3, 10), "typing_extensions"),
+    ("enum", "StrEnum"): ((3, 11), ""),
+}
+
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
     "aifc": ("3.13", ""),
@@ -893,12 +908,14 @@ def _older_than(ctx: CheckContext, path: str, needed: tuple[int, int]) -> bool:
     return lowest is not None and lowest < needed
 
 
-def _needed_before(ctx: CheckContext, top: str, needed: tuple[int, int]) -> bool:
+def _needed_before(ctx: CheckContext, top: str, needed: tuple[int, int], name: str | None = None) -> bool:
     """Code outside this change already fails without `top` on the old versions."""
     for m in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
         changed = m.path in ctx.changes.changed_files
         for imp in m.imports:
             if imp.level or imp.module.split(".")[0] != top or (changed and ctx.is_new_line(m, imp.line)):
+                continue
+            if name is not None and (imp.module != top or imp.name != name):
                 continue
             guarded = imp.in_try or imp.type_checking or imp.version_checked or imp.in_function
             if not (guarded or m.is_test) and _older_than(ctx, m.path, needed):
@@ -915,14 +932,17 @@ def _imported_under_a_guard(ctx: CheckContext, m: Module) -> bool:
     )
 
 
-def _too_new_for_project(ctx: CheckContext, m: Module, imp: ImportRef, top: str) -> Finding | None:
-    """A standard library module that the oldest Python in `requires-python` does not have."""
-    needed, backport = _NEWER_STDLIB[top]
+def _too_new_for_project(
+    ctx: CheckContext, m: Module, imp: ImportRef, top: str, name: str | None = None
+) -> Finding | None:
+    """A standard-library module or name missing from the project's oldest Python."""
+    needed, backport = _NEWER_STDLIB[top] if name is None else _NEWER_STDLIB_NAMES[(top, name)]
+    symbol = top if name is None else f"{top}.{name}"
     if imp.version_checked or imp.type_checking or (m.is_test and imp.in_function):
         return None
     if not _older_than(ctx, m.path, needed) or ctx.deps.is_declared(top):
         return None
-    if _imported_under_a_guard(ctx, m) or _needed_before(ctx, top, needed):
+    if _imported_under_a_guard(ctx, m) or _needed_before(ctx, top, needed, name):
         return None
     version = "{}.{}".format(*needed)
     lowest = "{}.{}".format(*ctx.deps.min_python(m.path))
@@ -932,21 +952,23 @@ def _too_new_for_project(ctx: CheckContext, m: Module, imp: ImportRef, top: str)
         Severity.WARNING if imp.in_function or not ctx.is_library(m) else Severity.ERROR,
         m,
         imp.line,
-        f"`{top}` is new in Python {version}, but `requires-python` allows Python {lowest}",
+        f"`{symbol}` is new in Python {version}, but `requires-python` allows Python {lowest}",
         f"Raise `requires-python` to `>={version}`, or import it under `if sys.version_info >= "
         f"({needed[0]}, {needed[1]})` or `try` / `except ImportError`{fallback}.",
-        top,
+        symbol,
     )
 
 
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
-    """WC102: third-party imports that are not installed or not declared."""
+    """WC102: unavailable dependencies and incompatible standard-library imports."""
     deps = ctx.deps
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
         seen: set[str] = set()
         too_new: set[str] = set()
+        seen_names: set[tuple[str, str]] = set()
+        optional_names = {(imp.module, imp.name) for imp in m.imports if imp.in_try and not imp.level}
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
@@ -954,10 +976,20 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             top = imp.module.split(".")[0]
             if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
-            if top in seen or top in optional or ctx.index.is_project_module(imp.module):
-                continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
-            if ctx.index.exists_near(m.path, top):
-                continue  # a module next to (or above) this file, imported by bare name
+            if ctx.index.is_project_module(imp.module) or ctx.index.exists_near(m.path, top):
+                continue  # a local module may supply the name
+            if imp.name is not None:
+                key = (imp.module, imp.name)
+                if (
+                    key in _NEWER_STDLIB_NAMES
+                    and key not in seen_names
+                    and key not in optional_names
+                    and (problem := _too_new_for_project(ctx, m, imp, top, imp.name))
+                ):
+                    seen_names.add(key)
+                    yield problem
+            if top in seen or top in optional:
+                continue  # optional elsewhere in the module
             if top in _NEWER_STDLIB:
                 if top not in too_new and (problem := _too_new_for_project(ctx, m, imp, top)):
                     too_new.add(top)

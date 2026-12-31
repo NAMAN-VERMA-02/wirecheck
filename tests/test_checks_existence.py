@@ -657,6 +657,90 @@ def test_wc101_mock_patch_in_a_package_that_exists_twice(repo):
 
 
 # WC102 ------------------------------------------------------------------------------
+def _stdlib_name_project(tmp_path, requires=">=3.9", files=None):
+    manifest = f'[project]\nname = "app"\nrequires-python = "{requires}"\n'
+    return Repo(tmp_path).write({"pyproject.toml": manifest, "app/__init__.py": "", **(files or {})}).commit()
+
+
+@pytest.mark.parametrize(
+    "module, name, version",
+    [
+        ("itertools", "batched", "3.12"),
+        ("itertools", "pairwise", "3.10"),
+        ("typing", "Self", "3.11"),
+        ("typing", "override", "3.12"),
+        ("typing", "TypeGuard", "3.10"),
+        ("typing", "ParamSpec", "3.10"),
+        ("enum", "StrEnum", "3.11"),
+    ],
+)
+def test_wc102_stdlib_name_too_new(tmp_path, module, name, version):
+    repo = _stdlib_name_project(tmp_path).write({"app/api.py": f"from {module} import {name} as value\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == f"{module}.{name}" and f.line == 1
+    assert f.severity.value == "error"
+    assert version in f.message and f">={version}" in f.hint
+    assert "Python 3.9" in f.message
+
+
+@pytest.mark.parametrize("requires", [">=3.12", "~=3.12", "", "<4"])
+def test_wc102_stdlib_name_allowed(tmp_path, requires):
+    repo = _stdlib_name_project(tmp_path, requires).write({"app/api.py": "from itertools import batched\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "try:\n    from itertools import batched\nexcept ImportError:\n    batched = None\n",
+        "import sys\nif sys.version_info >= (3, 12):\n    from itertools import batched\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from typing import Self\n",
+        "from itertools import chain\n",
+        "import itertools\n",
+    ],
+)
+def test_wc102_stdlib_name_guarded_or_old(tmp_path, code):
+    repo = _stdlib_name_project(tmp_path).write({"app/api.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_stdlib_name_multiple_imports(tmp_path):
+    repo = _stdlib_name_project(tmp_path).write(
+        {"app/api.py": "import typing\nfrom typing import Any, Self, override\nfrom typing import Self as S\n"}
+    )
+    found = findings_for(repo.check(), "WC102")
+    assert [(f.symbol, f.line) for f in found] == [("typing.Self", 2), ("typing.override", 2)]
+
+
+def test_wc102_stdlib_name_unrelated_guard(tmp_path):
+    repo = _stdlib_name_project(tmp_path).write(
+        {
+            "app/api.py": "try:\n    from typing import Self\nexcept ImportError:\n    Self = None\nfrom typing import override\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == "typing.override" and f.line == 5
+
+
+def test_wc102_stdlib_name_existing_module_not_same_name(tmp_path):
+    repo = _stdlib_name_project(tmp_path, files={"app/old.py": "from itertools import chain\n"})
+    repo.write({"app/api.py": "from itertools import batched\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == "itertools.batched"
+
+
+def test_wc102_stdlib_name_preexisting_incompatibility_is_silent(tmp_path):
+    repo = _stdlib_name_project(tmp_path, files={"app/old.py": "from itertools import batched\n"})
+    repo.write({"app/api.py": "from itertools import batched\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_stdlib_name_local_module_is_silent(tmp_path):
+    repo = _stdlib_name_project(tmp_path, files={"typing.py": "Self = object()\n"})
+    repo.write({"app/api.py": "from typing import Self\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_hallucinated_package(repo):
     repo.write({"app/api.py": "import fastjsonxyz_not_real\n"})
     (f,) = findings_for(repo.check(), "WC102")
