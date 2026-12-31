@@ -1656,6 +1656,41 @@ def test_wc203_data_file_internal_separators_and_absolute_path(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize(
+    "files",
+    [
+        {".gitignore": "data/\n"},
+        {"app/make.py": "import shutil\n\n\ndef make():\n    shutil.copy('a.json', 'data/r.json')\n"},
+    ],
+    ids=["ignored by git", "written by the code"],
+)
+def test_wc203_deleted_data_file_that_the_program_makes_is_silent(tmp_path, files, staged):
+    read = "def rates():\n    return open('data/r.json').read()\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/m.py": read, "data/r.json": "{}\n"}).commit()
+    repo.write(files).delete("data/r.json")
+    repo.git("add", "-A")
+    assert not findings_for(repo.check(staged=staged), "WC203")
+
+
+@pytest.mark.parametrize(
+    ("path", "code"),
+    [
+        (
+            "tests/test_a.py",
+            "def test_a(tmp_path, monkeypatch):\n    monkeypatch.chdir(tmp_path)\n    make()\n    {}\n",
+        ),
+        ("tests/test_a.py", "def test_a():\n    with CliRunner().isolated_filesystem():\n        {}\n"),
+        ("svc/app/m.py", "def rates():\n    return {}\n"),
+    ],
+    ids=["chdir", "isolated", "subfolder project"],
+)
+def test_wc203_deleted_data_file_read_from_another_folder_is_silent(tmp_path, path, code):
+    old = {path: code.format("open('data/r.json').read()"), "data/r.json": "{}\n", "svc/data/r.json": "{}\n"}
+    repo = Repo(tmp_path).write(old).commit().delete("data/r.json")
+    assert not findings_for(repo.check(), "WC203")
+
+
 def test_wc203_maintainer_followup_cases(tmp_path):
     repo = (
         Repo(tmp_path)

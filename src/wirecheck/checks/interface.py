@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import re
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import PurePosixPath
 
+from .. import gitdiff
 from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyfacts import normalise_data_path
@@ -1369,6 +1372,28 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A test that uses one of these reads from another folder, or no real file at all.
+_OTHER_FOLDER_OR_FILES = {"chdir", "isolated_filesystem", "mock_open"}
+
+
+def _made_at_run_time(ctx: CheckContext, modules: list[Module], reads: Counter[str]) -> set[str]:
+    """Deleted paths that the program makes itself: git ignores them now, or the code names them outside a read."""
+    made: set[str] = set()
+    with contextlib.suppress(gitdiff.GitError):
+        asked = "\0".join(reads).encode()
+        ignored = gitdiff._git(ctx.index.root, "check-ignore", "--no-index", "-z", "--stdin", check=False, input=asked)
+        made.update(p.decode("utf-8", "replace") for p in ignored.split(b"\0") if p)
+    if (tree := ctx.index.staged_tree) is not None:
+        texts = list(tree.read({m.path for m in modules}, ctx.config.max_file_bytes).values())
+    else:
+        texts = [_read_text(ctx, m.path) or "" for m in modules]
+    for path, count in reads.items():
+        named = re.compile(rf"(?<![\w-]){re.escape(path)}(?![\w-])")
+        if sum(len(named.findall(text)) for text in texts) > count:
+            made.add(path)
+    return made
+
+
 def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
     """WC203 (warning): deleted or renamed non-Python files still read by exact repo-relative path."""
     deleted = ctx.changes.deleted_other
@@ -1380,16 +1405,21 @@ def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
         for old, new in deleted.items()
         if "/" in (norm := normalise_data_path(old)) and (ctx.changes.staged or not (ctx.index.root / old).exists())
     }
-    if not gone:
+    modules = [m for m in ctx.index.every_module() if not m.parse_error]
+    reads = Counter(norm for m in modules for ref in m.path_refs if (norm := normalise_data_path(ref.name)) in gone)
+    if not reads:
         return
-    for m in ctx.index.every_module():
-        if m.parse_error:
+    made = _made_at_run_time(ctx, modules, reads)
+    for m in modules:
+        if m.is_test and m.referenced_names & _OTHER_FOLDER_OR_FILES:
             continue
         reported: set[tuple[int, str]] = set()
         for ref in m.path_refs:
             norm = normalise_data_path(ref.name)
-            if norm not in gone or (ref.line, norm) in reported:
+            if norm not in gone or norm in made or (ref.line, norm) in reported:
                 continue
+            if any((ctx.index.root / folder / norm).exists() for folder in PurePosixPath(m.path).parents[:-1]):
+                continue  # a project in a subfolder, which runs from there
             reported.add((ref.line, norm))
             new_path = gone[norm]
             if new_path:
