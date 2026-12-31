@@ -303,6 +303,7 @@ class Module:
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
+    path_refs: list[NameUse] = field(default_factory=list)  # file-like string literals, excluding docstrings
     dunder_all: list[str] | None = None
     dunder_all_lines: dict[str, int] = field(default_factory=dict)  # name in `__all__` -> its line
     dunder_all_partial: bool = False  # `__all__` also uses `other.__all__`, `__all__.remove(name)` or the like

@@ -70,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 64
+_CACHE_SCHEMA = 66
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -1036,6 +1036,7 @@ def _module_from_dict(d: dict) -> Module:
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
     d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
+    d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
     d["early_loads"] = [EarlyUse(**h) for h in d.get("early_loads", [])]
     d["typed_attrs"] = [TypedAttr(**a) for a in d.get("typed_attrs", [])]

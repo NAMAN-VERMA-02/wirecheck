@@ -330,8 +330,8 @@ def run_check(
         current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},
     )
     has_python_changes = bool(changes.added_lines or changes.deleted_files)
-    # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
-    if not include_contracts and not has_python_changes:
+    # CLI and hooks don't consume the contract map. No Python or deleted data diff means no code rules to run.
+    if not include_contracts and not has_python_changes and not changes.deleted_other:
         result = CheckResult(root, changes.base, conflict_findings, [], 0.0)
         if report is not None or transcript is not None:
             result.claim_verdicts = _check_claims(
@@ -358,7 +358,7 @@ def run_check(
     )
     contracts.hubs = ctx.hubs
     checked = sorted(changes.added_lines)
-    findings = run_checks(ctx, rules) if checked or changes.deleted_files else []
+    findings = run_checks(ctx, rules) if checked or changes.deleted_files or changes.deleted_other else []
     findings.extend(conflict_findings)
     findings.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
     verdicts = None

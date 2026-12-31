@@ -389,3 +389,76 @@ def test_git_optional_locks_not_needed(tmp_path):
     finally:
         os.unlink(lock)
     assert cs.added_lines["a.py"] == {1}
+
+
+def test_deleted_other_tracks_non_python_delete_rename_and_binary(tmp_path):
+    repo = make_repo(tmp_path)
+    write(repo, "data/rates.json", '{"usd": 1}\n' * 10)
+    write(repo, "data/old.json", '{"legacy": true}\n' * 10)
+    (repo / "data/model.bin").write_bytes(b"\x00\x01\x02\x03")
+    write(repo, "app/gone.py", "x = 1\n")
+    commit(repo)
+
+    (repo / "data/rates.json").unlink()
+    (repo / "data/model.bin").unlink()
+    (repo / "app/gone.py").unlink()
+    git(repo, "mv", "data/old.json", "data/new.json")
+
+    cs_py = collect_changes(repo, "HEAD", only_python=True)
+    assert cs_py.deleted_files == {"app/gone.py"}
+    assert cs_py.deleted_other == {
+        "data/rates.json": "",
+        "data/model.bin": "",
+        "data/old.json": "data/new.json",
+    }
+
+    cs_all = collect_changes(repo, "HEAD", only_python=False)
+    assert cs_all.deleted_files == {"app/gone.py", "data/rates.json", "data/model.bin"}
+    assert cs_all.deleted_other == cs_py.deleted_other
+
+    # `paths` filtering restricts `deleted_other` just like Python changes.
+    cs_filtered = collect_changes(repo, "HEAD", paths=["app"])
+    assert cs_filtered.deleted_files == {"app/gone.py"}
+    assert cs_filtered.deleted_other == {}
+    cs_data = collect_changes(repo, "HEAD", paths=["data/old.json"])
+    assert cs_data.deleted_other == {"data/old.json": "data/new.json"}
+
+
+def test_deleted_other_ignores_symlink_replacement_same_path(tmp_path):
+    repo = make_repo(tmp_path)
+    write(repo, "data/rates.json", '{"usd": 1}\n')
+    commit(repo)
+
+    # Replace `data/rates.json` with a symlink at the same path in the Git index (no OS symlink privilege needed).
+    target_sha = (
+        subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+            input=b"other/rates.json",
+            check=True,
+            capture_output=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+    git(repo, "update-index", "--cacheinfo", f"120000,{target_sha},data/rates.json")
+
+    cs = collect_changes(repo, "HEAD", staged=True)
+    assert cs.deleted_other == {}
+
+
+def test_deleted_other_handles_copy_and_rename_to_symlink(tmp_path, monkeypatch):
+    from wirecheck import gitdiff
+
+    repo = make_repo(tmp_path)
+    write(repo, "data/rates.json", '{"usd": 1}\n')
+    commit(repo)
+
+    entries = [
+        gitdiff._Entry("C", "data/rates.json", "data/copy.json", "100644", "100644"),
+        gitdiff._Entry("R", "data/moved.json", "data/link.json", "100644", "120000"),
+    ]
+    monkeypatch.setattr(gitdiff, "_parse_raw_numstat", lambda _out: entries)
+
+    cs = collect_changes(repo, "HEAD")
+    # Copies keep the original path; renames to a symlink remove the old path without a regular replacement.
+    assert cs.deleted_other == {"data/moved.json": ""}

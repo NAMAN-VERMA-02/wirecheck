@@ -340,6 +340,27 @@ def test_is_ignored_avoids_newline_delimited_stdin(tmp_path, monkeypatch):
     assert stdin_data == "pkg/ignored.py\0pkg/other.py"
 
 
+def test_path_refs_cache_parity_and_schema_invalidation(tmp_path):
+    files = {"a.py": 'def load():\n    return open("data/rates.json").read()\n'}
+    first = make(tmp_path, files, use_cache=True)
+    first.save_cache()
+    raw = json.loads(index_mod._cache_path(tmp_path).read_text(encoding="utf-8"))
+    assert raw["schema"] == index_mod._CACHE_SCHEMA
+    for entry in raw["files"].values():
+        assert entry["path_refs"] == [["data/rates.json", 2]]
+
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    assert second.modules["a"].path_refs == first.modules["a"].path_refs
+
+    # An older cache schema must be invalidated and re-parsed.
+    raw["schema"] = index_mod._CACHE_SCHEMA - 1
+    index_mod._cache_path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
+    third = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert third.stats["parsed"] == 1
+    assert third.modules["a"].path_refs == first.modules["a"].path_refs
+
+
 def test_old_cache_schema_is_ignored(tmp_path):
     (tmp_path / "a.py").write_text("VALUE = 42\n")
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import math
+import ntpath
+import posixpath
 import re
 from collections import Counter
 from collections.abc import Container, Mapping
@@ -1569,6 +1571,11 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             bind(node.target.id, "")
         elif isinstance(node, ast.ExceptHandler) and node.name:
             bind(node.name, "")
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                bind(node.name, "")
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bind(node.rest, "")
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bind((alias.asname or alias.name).split(".")[0], "")
@@ -1893,6 +1900,318 @@ def catches_attribute_error(node: ast.Try) -> bool:
 
 _EXPECTS_RE = re.compile(r"suppress$|raises$|assertRaises")
 _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
+_FILE_ERRORS = {"FileNotFoundError", "OSError", "IOError"}
+_FILE_ERROR_QUALIFIED = _FILE_ERRORS | {f"builtins.{name}" for name in _FILE_ERRORS}
+_BROAD_FILE_ERRORS = _FILE_ERRORS | {"Exception", "BaseException"}
+_BROAD_FILE_ERROR_QUALIFIED = _BROAD_FILE_ERRORS | {f"builtins.{name}" for name in _BROAD_FILE_ERRORS}
+_PATH_QUALIFIED_CTORS = {
+    "pathlib.Path",
+    "pathlib.PosixPath",
+    "pathlib.WindowsPath",
+}
+_UNITTEST_ASSERT_RAISES = {"assertRaises", "assertRaisesRegex", "assertRaisesRegexp"}
+_OPEN_QUALIFIED_FUNCS = {"builtins.open", "io.open", "codecs.open"}
+_OPEN_FUNCS = {"open"} | _OPEN_QUALIFIED_FUNCS
+_EXISTS_FUNCS = {
+    "os.path.exists",
+    "os.path.isfile",
+    "os.access",
+}
+_EXISTS_METHODS = {"exists", "is_file"}
+_TERMINATING_CALLS = {
+    "sys.exit",
+    "os._exit",
+    "exit",
+    "quit",
+    "builtins.exit",
+    "builtins.quit",
+    "pytest.skip",
+    "pytest.fail",
+    "pytest.exit",
+}
+
+
+def is_absolute_data_path(path: str) -> bool:
+    return posixpath.isabs(path) or ntpath.isabs(path)
+
+
+def normalise_data_path(raw: str) -> str:
+    """Normalize a literal repo-relative file path without turning absolute paths into relative ones."""
+    path = raw.replace("\\", "/")
+    norm = posixpath.normpath(path)
+    if path.startswith("/"):
+        return "/" + norm.lstrip("/")
+    return "" if norm == "." else norm
+
+
+def _names_file_error(node: ast.expr | None, names: Container[str] = _FILE_ERROR_QUALIFIED) -> bool:
+    """True only for known built-in exception names in `names` (not `my_mod.OSError`)."""
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(dotted(e) in names for e in elts if e is not None)
+
+
+def terminates_scope(stmt: ast.stmt) -> bool:
+    """Explicit control-flow termination that cannot fall through to following statements."""
+    if isinstance(stmt, (ast.Raise, ast.Return)):
+        return True
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and dotted(stmt.value.func) in _TERMINATING_CALLS
+    )
+
+
+def _is_read_mode(mode_node: ast.expr | None) -> bool:
+    if mode_node is None:
+        return True
+    if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+        return False
+    mode = mode_node.value
+    return bool(mode) and not any(c in mode for c in "wax") and ("r" in mode or "U" in mode)
+
+
+def _is_write_mode(mode_node: ast.expr | None) -> bool:
+    if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+        return False
+    mode = mode_node.value
+    return bool(mode) and any(c in mode for c in "wax") and "r" not in mode
+
+
+def _is_repo_path_literal(node: ast.expr | None) -> ast.Constant | None:
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and len(node.value) <= 300
+        and ("/" in node.value or "\\" in node.value)
+        and "://" not in node.value
+    ):
+        return node
+    return None
+
+
+def _imported_dotted(callee: str, imports: list[ImportRef] | tuple[ImportRef, ...]) -> str:
+    """Resolve `callee` using unique top-level non-star imports, or return `""` if unresolved."""
+    if not callee or not imports:
+        return ""
+    aliases = _module_import_aliases(list(imports))
+    parts = callee.split(".")
+    for i in range(len(parts), 0, -1):
+        prefix = ".".join(parts[:i])
+        if prefix in aliases:
+            target = aliases[prefix]
+            rest = ".".join(parts[i:])
+            return f"{target}.{rest}" if rest else target
+    return ""
+
+
+def _resolve_open_callee(
+    callee: str,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None,
+    shadowed: Container[str],
+) -> str:
+    """Return canonical open callee (`open`, `builtins.open`, `io.open`, `codecs.open`) or `""`."""
+    if not callee:
+        return ""
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return ""
+    if imports is None:
+        return callee if callee in _OPEN_FUNCS else ""
+    resolved = _imported_dotted(callee, imports)
+    if resolved:
+        return resolved if resolved in _OPEN_QUALIFIED_FUNCS else ""
+    if callee == "open" and not any(not imp.in_function and not imp.is_star and imp.alias == "open" for imp in imports):
+        return "open"
+    return ""
+
+
+def _resolve_exists_callee(
+    callee: str,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None,
+    shadowed: Container[str],
+) -> str:
+    """Return canonical existence check callee (`os.path.exists`, `os.path.isfile`, `os.access`) or `""`."""
+    if not callee:
+        return ""
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return ""
+    if imports is None:
+        return callee if callee in _EXISTS_FUNCS else ""
+    resolved = _imported_dotted(callee, imports)
+    return resolved if resolved in _EXISTS_FUNCS else ""
+
+
+def _path_ctor_literal(
+    node: ast.expr,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The string literal of `pathlib.Path("a/b")` (or an unshadowed import alias) with one literal arg."""
+    if not isinstance(node, ast.Call) or len(node.args) != 1 or node.keywords:
+        return None
+    callee = dotted(node.func)
+    if not callee:
+        return None
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return None
+    if imports is None:
+        if callee not in _PATH_QUALIFIED_CTORS:
+            return None
+    elif _imported_dotted(callee, imports) not in _PATH_QUALIFIED_CTORS:
+        return None
+    return _is_repo_path_literal(node.args[0])
+
+
+def _open_or_path_literal(
+    node: ast.Call,
+    path_methods: tuple[str, str],
+    mode_ok,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+        return None
+    func = node.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
+        target = _path_ctor_literal(func.value, imports=imports, shadowed=shadowed)
+        if target is not None:
+            if func.attr in path_methods:
+                return target
+            if func.attr == "open":
+                kw = {k.arg: k.value for k in node.keywords}
+                mode_node = node.args[0] if node.args else kw.get("mode")
+                return target if mode_ok(mode_node) else None
+    callee = _resolve_open_callee(dotted(func), imports, shadowed)
+    if callee:
+        kw = {k.arg: k.value for k in node.keywords}
+        file_node = node.args[0] if node.args else kw.get("filename" if callee == "codecs.open" else "file")
+        target = _is_repo_path_literal(file_node)
+        if target is None:
+            return None
+        mode_node = node.args[1] if len(node.args) >= 2 else kw.get("mode")
+        return target if mode_ok(mode_node) else None
+    return None
+
+
+def read_path_literal(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The literal path with a slash going straight into a read (`open`, `read_text`, `read_bytes`)."""
+    return _open_or_path_literal(node, ("read_text", "read_bytes"), _is_read_mode, imports, shadowed)
+
+
+def write_path_literal(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The literal path with a slash created or written (`open(..., 'w'|'a'|'x')`, `write_text`, `write_bytes`)."""
+    return _open_or_path_literal(node, ("write_text", "write_bytes"), _is_write_mode, imports, shadowed)
+
+
+def is_chdir_call(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """True for `monkeypatch.chdir(...)` or `os.chdir(...)` (or an unshadowed import alias)."""
+    callee = dotted(node.func)
+    if not callee:
+        return False
+    if callee == "monkeypatch.chdir":
+        return True
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return False
+    if imports is None:
+        return callee == "os.chdir"
+    return _imported_dotted(callee, imports) == "os.chdir"
+
+
+def _existence_call_path(
+    node: ast.expr,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> str:
+    if not isinstance(node, ast.Call):
+        return ""
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr in _EXISTS_METHODS and isinstance(func.value, ast.Call):
+        target = _path_ctor_literal(func.value, imports=imports, shadowed=shadowed)
+        if target is not None:
+            return normalise_data_path(target.value)
+    if node.args and _resolve_exists_callee(dotted(func), imports, shadowed):
+        target = _is_repo_path_literal(node.args[0])
+        if target is not None:
+            return normalise_data_path(target.value)
+    return ""
+
+
+def file_existence_guards(
+    test: ast.expr,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> tuple[set[str], set[str]]:
+    """(paths proven present when `test` is true, paths proven present when `test` is false)."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        pos, neg = file_existence_guards(test.operand, imports=imports, shadowed=shadowed)
+        return neg, pos
+    if isinstance(test, ast.BoolOp):
+        pos: set[str] = set()
+        neg: set[str] = set()
+        for value in test.values:
+            vp, vn = file_existence_guards(value, imports=imports, shadowed=shadowed)
+            if isinstance(test.op, ast.And):
+                pos |= vp
+            else:
+                neg |= vn
+        return pos, neg
+    path = _existence_call_path(test, imports=imports, shadowed=shadowed)
+    return ({path}, set()) if path else (set(), set())
+
+
+def catches_file_error(node: ast.Try) -> bool:
+    """A `try` whose handlers catch FileNotFoundError, OSError, IOError, Exception, BaseException, or bare `except:`."""
+    return any(h.type is None or _names_file_error(h.type, _BROAD_FILE_ERROR_QUALIFIED) for h in node.handlers)
+
+
+def _is_contextlib_suppress(
+    callee: str,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None,
+    shadowed: Container[str],
+) -> bool:
+    if not callee or callee.partition(".")[0] in shadowed:
+        return False
+    if imports is None:
+        return callee == "contextlib.suppress"
+    return _imported_dotted(callee, imports) == "contextlib.suppress"
+
+
+def item_suppresses_file_error(
+    item: ast.withitem,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """True for `contextlib.suppress(FileNotFoundError | OSError | IOError)` (or unshadowed import alias)."""
+    call = item.context_expr
+    return (
+        isinstance(call, ast.Call)
+        and _is_contextlib_suppress(dotted(call.func), imports, shadowed)
+        and any(_names_file_error(arg) for arg in call.args)
+    )
+
+
+def suppresses_file_error(
+    node: ast.With | ast.AsyncWith,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """`with contextlib.suppress(FileNotFoundError):` and friends."""
+    return any(item_suppresses_file_error(item, imports=imports, shadowed=shadowed) for item in node.items)
 
 
 def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
@@ -1908,6 +2227,42 @@ def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:
     return _expects_raise(node, {"AttributeError", "Exception", "BaseException"})
 
 
+def _is_file_error_raises_call(
+    call: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    callee = dotted(call.func)
+    head = callee.partition(".")[0] if callee else ""
+    if head and head not in shadowed:
+        if imports is None:
+            if callee == "pytest.raises":
+                return True
+        elif _imported_dotted(callee, imports) == "pytest.raises":
+            return True
+    if isinstance(call.func, ast.Attribute) and call.func.attr in _UNITTEST_ASSERT_RAISES:
+        return isinstance(call.func.value, ast.Name) and call.func.value.id in ("self", "cls")
+    return False
+
+
+def expects_file_error(
+    node: ast.With | ast.AsyncWith,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """`with pytest.raises(FileNotFoundError):` / `with self.assertRaises*(OSError):`: the file may be missing."""
+    for item in node.items:
+        call = item.context_expr
+        if (
+            isinstance(call, ast.Call)
+            and call.args
+            and _is_file_error_raises_call(call, imports=imports, shadowed=shadowed)
+            and _names_file_error(call.args[0])
+        ):
+            return True
+    return False
+
+
 def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     for item in node.items:
         call = item.context_expr
@@ -1921,6 +2276,18 @@ def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
         if any(dotted(e).rsplit(".", 1)[-1] in errors for e in elts):
             return True
     return False
+
+
+def is_file_error_assert_raises(node: ast.Call) -> bool:
+    """`self.assertRaises*(FileNotFoundError | OSError, fn, ...)` call form."""
+    if (
+        len(node.args) < 2
+        or not isinstance(node.func, ast.Attribute)
+        or node.func.attr not in _UNITTEST_ASSERT_RAISES
+        or not (isinstance(node.func.value, ast.Name) and node.func.value.id in ("self", "cls"))
+    ):
+        return False
+    return _names_file_error(node.args[0])
 
 
 def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:

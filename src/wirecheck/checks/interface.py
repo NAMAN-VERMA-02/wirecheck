@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import ast
+import builtins
+import io
 import re
+import tokenize
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import PurePosixPath
 
-from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
+from .. import gitdiff
+from ..index import _DICT_BASES, _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
+from ..pyfacts import _expects_raise, _walk_own, annotation_type, dotted, local_types, normalise_data_path
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
-from .wiring import _read_text
+from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
 @dataclass
@@ -1368,6 +1374,74 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A test that uses one of these reads from another folder, or no real file at all.
+_OTHER_FOLDER_OR_FILES = {"chdir", "isolated_filesystem", "mock_open"}
+
+
+# A line that only opens or looks for the file, and the mode or method that writes it.
+_READS_FILE = re.compile(r"\bopen\b|\b(?:exists|isfile|is_file|access|read_text|read_bytes)\(")
+_WRITES_FILE = re.compile(r"""['"][rbt+]*[wax][bt+]*['"]|\bwrite_(?:text|bytes)\(""")
+
+
+def _made_at_run_time(ctx: CheckContext, paths: set[str]) -> set[str]:
+    """Deleted paths that the program makes itself: git ignores them now, or its code writes or passes them on."""
+    made: set[str] = set()
+    asked = "\0".join(sorted(paths)).encode()
+    try:
+        ignored = gitdiff._git(ctx.index.root, "check-ignore", "--no-index", "-z", "--stdin", check=False, input=asked)
+        made.update(p.decode("utf-8", "replace") for p in ignored.split(b"\0") if p)
+    except gitdiff.GitError:
+        pass
+    code = {m.path for m in ctx.index.every_module() if not m.is_test}
+    if (tree := ctx.index.staged_tree) is not None:
+        texts = list(tree.read(code, ctx.config.max_file_bytes).values())
+    else:
+        texts = [_read_text(ctx, path) or "" for path in code]
+    quoted = re.compile(r"""(['"])(?:\./)?(""" + "|".join(map(re.escape, sorted(paths))) + r")\1")
+    for text in texts:
+        for line in text.splitlines() if quoted.search(text) else ():
+            if not _READS_FILE.search(line) or _WRITES_FILE.search(line):
+                made.update(match[2] for match in quoted.finditer(line))
+    return made
+
+
+def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203 (warning): deleted or renamed non-Python files still read by exact repo-relative path."""
+    deleted = ctx.changes.deleted_other
+    if not deleted:
+        return
+    # Only paths with a `/` are matched, and paths still present in the working tree are skipped.
+    gone = {
+        norm: new
+        for old, new in deleted.items()
+        if "/" in (norm := normalise_data_path(old)) and (ctx.changes.staged or not (ctx.index.root / old).exists())
+    }
+    modules = [m for m in ctx.index.every_module() if not m.parse_error]
+    read = {norm for m in modules for ref in m.path_refs if (norm := normalise_data_path(ref.name)) in gone}
+    if not read:
+        return
+    made = _made_at_run_time(ctx, read)
+    for m in modules:
+        if m.is_test and m.referenced_names & _OTHER_FOLDER_OR_FILES:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for ref in m.path_refs:
+            norm = normalise_data_path(ref.name)
+            if norm not in gone or norm in made or (ref.line, norm) in reported:
+                continue
+            if any((ctx.index.root / folder / norm).exists() for folder in PurePosixPath(m.path).parents[:-1]):
+                continue  # a project in a subfolder, which runs from there
+            reported.add((ref.line, norm))
+            new_path = gone[norm]
+            if new_path:
+                msg = f"references `{norm}`, which this change renames to `{new_path}`"
+                hint = f"Update this path to `{new_path}`."
+            else:
+                msg = f"references `{norm}`, which this change deletes"
+                hint = f"Remove or update this reference, or restore `{norm}`."
+            yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
+
+
 def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: calls to methods that the change deleted or renamed."""
     idx = ctx.index
@@ -1422,8 +1496,9 @@ def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
 
 
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
-    """WC203: removed or renamed symbols and modules that other code still uses."""
+    """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
+    yield from _dangling_data_files(ctx)
     yield from _still_started(ctx)
     yield from _dangling_methods(ctx)
     idx = ctx.index
@@ -1689,8 +1764,538 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
+def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    known: dict[str, bool] = {}  # class -> it is certainly no exception
+    for m in ctx.changed_modules():
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or ("raise" not in source and "except" not in source):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)
+            elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                targets = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                for target in targets:
+                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, tree, known)
+
+
+def _bound_names(tree: ast.Module) -> Counter[str]:
+    """How often each name is bound anywhere in the file: definitions, imports, assignments, parameters, ..."""
+    names: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        match node:
+            case ast.ClassDef(name=name) | ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                names[name] += 1
+            case ast.alias(name=name, asname=asname):
+                names[asname or name.split(".")[0]] += 1
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+                names[name] += 1
+            case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
+                names[name] += 1
+            case ast.MatchMapping(rest=str(name)):
+                names[name] += 1
+            case ast.Global(names=declared) | ast.Nonlocal(names=declared):
+                names.update(declared)
+    return names
+
+
+def _check_exception_target(
+    ctx: CheckContext,
+    m: Module,
+    line: int,
+    kind: str,
+    target: ast.AST,
+    tree: ast.Module,
+    known: dict[str, bool],
+) -> Iterator[Finding]:
+    dotted = _dotted(target)
+    if not dotted:
+        return
+    ref = ctx.index.resolve_dotted(m, dotted)
+    if ref is None or ref.kind != "class":
+        return
+    if ref.fq not in known:
+        known[ref.fq] = _is_provably_non_exception(ctx, ref.fq)
+    if not known[ref.fq] or _bound_names(tree)[dotted.split(".")[0]] != 1:
+        return  # a local name, or one with a second definition, may be another class
+    fix_action = "raise an exception instance" if kind == "raise" else "catch an exception class"
+    yield finding(
+        "WC201",
+        Severity.ERROR,
+        m,
+        line,
+        f"`{kind}` uses `{dotted}`, which does not inherit from `BaseException`",
+        f"Make `{dotted}` inherit from `Exception` (or `BaseException`), or {fix_action}.",
+        ref.fq,
+    )
+
+
+def _is_provably_non_exception(ctx: CheckContext, fq: str) -> bool:
+    """True when `fq` and all its bases are plain in-project classes with no `BaseException` ancestor."""
+    idx = ctx.index
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        entry = idx.class_info(current)
+        # `Bad()` may give an exception when the class has its own `__new__`.
+        if entry is None or entry[1].dynamic or "__new__" in entry[1].methods:
+            return False
+        mod, cls_info = entry
+        try:
+            tree = ast.parse(_read_text(ctx, mod.path, encoding="utf-8-sig") or "")
+        except SyntaxError:
+            return False
+        if _bound_names(tree)[cls_info.name] != 1:
+            return False  # defined twice, e.g. in `if` and `else`
+        for raw_base in cls_info.bases:
+            core = raw_base.split("[")[0]
+            obj = getattr(builtins, core, None)
+            if isinstance(obj, type) and issubclass(obj, BaseException) and core not in mod.top_bound:
+                return False
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind == "builtin":
+                obj = getattr(builtins, base.qual, None)
+                if isinstance(obj, type) and issubclass(obj, BaseException):
+                    return False
+                continue
+            if base.kind == "class":
+                stack.append(base.fq)
+    return True
+
+
+_KEY_ERRORS = {"KeyError", "LookupError", "Exception", "BaseException"}
+_TYPED_DICT_MODULES = {"typing", "typing_extensions"}
+_TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*ignore(?:\s*\[([^\]]*)\])?(?![\w-])")
+
+
+def _typed_dict_type_ignored_lines(source: str) -> set[int]:
+    """Lines with a real `# type: ignore` or `# type: ignore[..., typeddict-item, ...]` comment."""
+    lines: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            m = _TYPE_IGNORE_RE.search(tok.string)
+            if not m:
+                continue
+            bracket = m.group(1)
+            if bracket is None or "typeddict-item" in {part.strip() for part in bracket.split(",")}:
+                lines.add(tok.start[0])
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return lines
+
+
+def _membership_guards(body: list[ast.stmt]) -> set[tuple[str, str]]:
+    """(var, key) pairs probed or populated via `in`, `not in`, `.keys()`, `.get()`, or `.update()` in one scope."""
+    guards: set[tuple[str, str]] = set()
+    for node in _walk_own(body):
+        if isinstance(node, ast.Compare):
+            left = node.left
+            for op, right in zip(node.ops, node.comparators, strict=True):
+                if (
+                    isinstance(op, (ast.In, ast.NotIn))
+                    and isinstance(left, ast.Constant)
+                    and isinstance(left.value, str)
+                ):
+                    if isinstance(right, ast.Name):
+                        guards.add((right.id, left.value))
+                    elif (
+                        isinstance(right, ast.Call)
+                        and isinstance(right.func, ast.Attribute)
+                        and isinstance(right.func.value, ast.Name)
+                        and right.func.attr == "keys"
+                        and not right.args
+                        and not right.keywords
+                    ):
+                        guards.add((right.func.value.id, left.value))
+                left = right
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
+            if (
+                node.func.attr == "get"
+                and 1 <= len(node.args) <= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                guards.add((node.func.value.id, node.args[0].value))
+            elif node.func.attr == "update":
+                if node.args and isinstance(node.args[0], ast.Dict):
+                    for key in node.args[0].keys:
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                            guards.add((node.func.value.id, key.value))
+                for kw in node.keywords:
+                    if kw.arg is not None:
+                        guards.add((node.func.value.id, kw.arg))
+    return guards
+
+
+def _module_level_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """Walk module-level statements (including if/try blocks) without entering defs, classes or lambdas."""
+    stack: list[ast.AST] = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+
+
+def _module_typed_dict_bindings(tree: ast.Module) -> dict[str, set[str]]:
+    """Module-level name -> {"typing.TypedDict" | "typing_mod" | "other"}."""
+    bindings: dict[str, set[str]] = {}
+    for node in _module_level_nodes(tree.body):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                if node.level == 0 and node.module in _TYPED_DICT_MODULES and alias.name == "TypedDict":
+                    bindings.setdefault(local, set()).add("typing.TypedDict")
+                else:
+                    bindings.setdefault(local, set()).add("other")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if alias.name in _TYPED_DICT_MODULES:
+                    bindings.setdefault(local, set()).add("typing_mod")
+                else:
+                    bindings.setdefault(local, set()).add("other")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.setdefault(node.id, set()).add("other")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings.setdefault(node.name, set()).add("other")
+    return bindings
+
+
+def _is_real_typed_dict_base(base: ast.expr, bindings: dict[str, set[str]]) -> bool:
+    name = dotted(base)
+    if name == "TypedDict":
+        return bindings.get("TypedDict") == {"typing.TypedDict"}
+    if name in ("typing.TypedDict", "typing_extensions.TypedDict"):
+        mod_name = name.split(".", 1)[0]
+        return bindings.get(mod_name) == {"typing_mod"}
+    return False
+
+
+def _validate_typed_dict_def(tree: ast.Module, cls_name: str, bindings: dict[str, set[str]]) -> bool | None:
+    """Validate a TypedDict or local base class AST.
+
+    Returns True if it has a verified typing/typing_extensions.TypedDict base,
+    False if it is a closed plain base class, or None if it must be silenced.
+    """
+    top_defs = [s for s in tree.body if isinstance(s, ast.ClassDef) and s.name == cls_name]
+    if len(top_defs) != 1:
+        return None
+    cls_def = top_defs[0]
+    # Also reject a second class definition of the same name inside module-level if/try/etc.
+    if any(
+        isinstance(n, ast.ClassDef) and n.name == cls_name and n is not cls_def for n in _module_level_nodes(tree.body)
+    ):
+        return None
+    # Reject any class keyword other than `total` (e.g. `extra_items=`, `closed=`, `**kwargs`).
+    if any(kw.arg != "total" for kw in cls_def.keywords):
+        return None
+    # Reject anything in the body other than plain `name: T` fields, pass, docstrings, or Ellipsis.
+    for stmt in cls_def.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and (isinstance(stmt.value.value, str) or stmt.value.value is Ellipsis)
+        ):
+            continue
+        return None
+    has_typed_dict_base = False
+    for base in cls_def.bases:
+        if dotted(base) in _DICT_BASES:
+            if not _is_real_typed_dict_base(base, bindings):
+                return None
+            has_typed_dict_base = True
+    return has_typed_dict_base
+
+
+def _typed_dict_keys(
+    ctx: CheckContext,
+    class_fq: str,
+    ast_cache: dict[str, tuple[ast.Module, dict[str, set[str]]] | None],
+) -> set[str] | None:
+    """All keys of a project TypedDict across its local bases, or None if not a closed TypedDict."""
+    idx = ctx.index
+    keys: set[str] = set()
+    is_typed_dict = False
+    seen: set[str] = set()
+    stack = [class_fq]
+    while stack:
+        fq = stack.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        entry = idx.class_info(fq)
+        if entry is None:
+            return None
+        mod, info = entry
+        if info.dynamic or "__init__" in info.methods or "__new__" in info.methods:
+            return None
+        if mod.path not in ast_cache:
+            source = _read_text(ctx, mod.path, encoding="utf-8-sig")
+            parsed: tuple[ast.Module, dict[str, set[str]]] | None = None
+            if source:
+                try:
+                    mod_tree = ast.parse(source)
+                    parsed = (mod_tree, _module_typed_dict_bindings(mod_tree))
+                except SyntaxError:
+                    pass
+            ast_cache[mod.path] = parsed
+        mod_data = ast_cache[mod.path]
+        if mod_data is None:
+            return None
+        valid = _validate_typed_dict_def(mod_data[0], info.name, mod_data[1])
+        if valid is None:
+            return None
+        if valid:
+            is_typed_dict = True
+        keys.update(info.fields)
+        for base in idx.class_bases(fq):
+            if base is None:
+                return None  # external or unresolvable base
+            if base.kind == "builtin":
+                if base.fq in _DICT_BASES:
+                    if not valid:
+                        return None
+                    is_typed_dict = True
+                else:
+                    return None
+            else:
+                stack.append(base.fq)
+    return keys if is_typed_dict else None
+
+
+def _lookup_type(
+    name: str,
+    envs: list[tuple[str, dict[str, str], set[str]]],
+    global_rebound: set[str],
+) -> str:
+    """Look up a variable's type annotation following Python's scoping rules (skipping enclosing class bodies)."""
+    allow_class = True
+    for kind, env, nonlocal_rebound in reversed(envs):
+        if kind == "class" and not allow_class:
+            continue
+        if name in env:
+            if kind == "module" and name in global_rebound:
+                return ""
+            if kind == "function" and name in nonlocal_rebound:
+                return ""
+            return env[name]
+        allow_class = False
+    return ""
+
+
+def _shadowed_locally(name: str, envs: list[tuple[str, dict[str, str], set[str]]]) -> bool:
+    """True if a visible non-module scope binds the head of `name`, hiding any module-level type."""
+    head = name.split(".")[0]
+    allow_class = True
+    for kind, env, _ in reversed(envs[1:]):
+        if kind == "class" and not allow_class:
+            continue
+        if head in env:
+            return True
+        allow_class = False
+    return False
+
+
+def _resolve_typed_dict(
+    idx: ProjectIndex,
+    m: Module,
+    type_name: str,
+    envs: list[tuple[str, dict[str, str], set[str]]],
+) -> str | None:
+    if not type_name or _shadowed_locally(type_name, envs):
+        return None
+    return idx.resolve_type(m, type_name)
+
+
+def _typed_dict_finding(m: Module, line: int, cls_fq: str, cls_name: str, bad_key: str, keys: set[str]) -> Finding:
+    hint = f"Keys: {', '.join(f'`{k}`' for k in sorted(keys))}." if keys else f"`{cls_name}` defines no keys."
+    if close := did_you_mean(bad_key, keys):
+        hint = f"{close} {hint}"
+    return finding("WC201", Severity.ERROR, m, line, f"`{cls_name}` has no key `{bad_key}`", hint, cls_fq)
+
+
+def bad_typed_dict_keys(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a constant string key that a project TypedDict does not define."""
+    idx = ctx.index
+    typed_dicts = [
+        fq
+        for fq in idx.classes
+        if any(base is not None and base.kind == "builtin" and base.fq in _DICT_BASES for base in idx.class_bases(fq))
+    ]
+    if not typed_dicts:
+        return
+    class_names = {name.rsplit(".", 1)[-1] for fq in typed_dicts for name in (fq, *idx.descendants(fq))}
+    keys_cache: dict[str, set[str] | None] = {}
+    ast_cache: dict[str, tuple[ast.Module, dict[str, set[str]]] | None] = {}
+
+    def get_keys(cls_fq: str) -> set[str] | None:
+        if cls_fq not in keys_cache:
+            keys_cache[cls_fq] = _typed_dict_keys(ctx, cls_fq, ast_cache)
+        return keys_cache[cls_fq]
+
+    def walk(
+        node: ast.AST,
+        m: Module,
+        envs: list[tuple[str, dict[str, str], set[str]]],
+        guards: set[tuple[str, str]],
+        in_keyerror_guard: bool,
+        global_rebound: set[str],
+        ignored_lines: set[int],
+    ) -> Iterator[Finding]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for deco in node.decorator_list:
+                yield from walk(deco, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    yield from walk(default, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            nonlocals = {
+                n for stmt in node.body for sub in ast.walk(stmt) if isinstance(sub, ast.Nonlocal) for n in sub.names
+            }
+            inner = [*envs, ("function", local_types(node, node.body), nonlocals)]
+            inner_guards = _membership_guards(node.body)
+            for stmt in node.body:
+                yield from walk(stmt, m, inner, inner_guards, False, global_rebound, ignored_lines)
+            return
+        if isinstance(node, ast.ClassDef):
+            for deco in node.decorator_list:
+                yield from walk(deco, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for base in node.bases:
+                yield from walk(base, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for kw in node.keywords:
+                yield from walk(kw.value, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            inner = [*envs, ("class", local_types(None, node.body), set())]
+            inner_guards = _membership_guards(node.body)
+            for stmt in node.body:
+                yield from walk(stmt, m, inner, inner_guards, False, global_rebound, ignored_lines)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    yield from walk(default, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            params = {
+                a.arg: ""
+                for a in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    node.args.vararg,
+                    node.args.kwarg,
+                )
+                if a is not None
+            }
+            inner_guards = _membership_guards([ast.Expr(node.body)])
+            yield from walk(
+                node.body, m, [*envs, ("function", params, set())], inner_guards, False, global_rebound, ignored_lines
+            )
+            return
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            body_guarded = in_keyerror_guard or _catches_key_error(node.handlers)
+            for stmt in node.body:
+                yield from walk(stmt, m, envs, guards, body_guarded, global_rebound, ignored_lines)
+            for handler in node.handlers:
+                yield from walk(handler, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for stmt in (*node.orelse, *node.finalbody):
+                yield from walk(stmt, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                yield from walk(item, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            body_guarded = in_keyerror_guard or _suppresses_key_error(node.items) or _expects_raise(node, _KEY_ERRORS)
+            for stmt in node.body:
+                yield from walk(stmt, m, envs, guards, body_guarded, global_rebound, ignored_lines)
+            return
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and isinstance(node.value, ast.Dict):
+            cls_fq = _resolve_typed_dict(idx, m, annotation_type(node.annotation), envs)
+            if cls_fq is not None and (keys := get_keys(cls_fq)) is not None:
+                cls_name = cls_fq.rsplit(".", 1)[-1]
+                for key in node.value.keys:
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and ctx.is_new_line(m, key.lineno)
+                        and key.lineno not in ignored_lines
+                        and key.value not in keys
+                    ):
+                        yield _typed_dict_finding(m, key.lineno, cls_fq, cls_name, key.value, keys)
+            yield from walk(node.value, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            return
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and not in_keyerror_guard
+            and (node.value.id, node.slice.value) not in guards
+            and node.lineno not in ignored_lines
+            and ctx.is_new_line(m, node.lineno)
+        ):
+            cls_fq = _resolve_typed_dict(idx, m, _lookup_type(node.value.id, envs, global_rebound), envs)
+            if cls_fq is not None and (keys := get_keys(cls_fq)) is not None and node.slice.value not in keys:
+                cls_name = cls_fq.rsplit(".", 1)[-1]
+                yield _typed_dict_finding(m, node.lineno, cls_fq, cls_name, node.slice.value, keys)
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or not any(name in source for name in class_names):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        ast_cache.setdefault(m.path, (tree, _module_typed_dict_bindings(tree)))
+        mod_envs: list[tuple[str, dict[str, str], set[str]]] = [("module", local_types(None, tree.body), set())]
+        mod_guards = _membership_guards(tree.body)
+        global_rebound = {n for sub in ast.walk(tree) if isinstance(sub, ast.Global) for n in sub.names}
+        ignored_lines = _typed_dict_type_ignored_lines(source) if "type:" in source else set()
+        for stmt in tree.body:
+            yield from walk(stmt, m, mod_envs, mod_guards, False, global_rebound, ignored_lines)
+
+
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx), bad_click_options(ctx), bad_flask_routes(ctx)),
+    "WC201": lambda ctx: chain(
+        bad_calls(ctx),
+        bad_replace_calls(ctx),
+        bad_click_options(ctx),
+        bad_flask_routes(ctx),
+        bad_non_exception_raise_or_except(ctx),
+        bad_typed_dict_keys(ctx),
+    ),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }

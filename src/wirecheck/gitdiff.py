@@ -110,6 +110,8 @@ class ChangeSet:
     added_lines: dict[str, set[int]] = field(default_factory=dict)
     new_files: set[str] = field(default_factory=set)
     deleted_files: set[str] = field(default_factory=set)
+    # deleted or renamed-away non-Python regular files: old path -> new path ("" when deleted)
+    deleted_other: dict[str, str] = field(default_factory=dict)
     renamed_from: dict[str, str] = field(default_factory=dict)  # new path -> old path
     base_sources: dict[str, str | None] = field(default_factory=dict)  # path at base (None = absent)
     # staged mode only: path -> staged (index) content; empty means "read the working tree"
@@ -548,6 +550,14 @@ def collect_at_root(
         new_is_file = e.new is not None and e.new_mode not in (_SUBMODULE_MODE, _SYMLINK_MODE, _NULL_MODE)
         if e.status == "U":  # unmerged: a modification of a file that exists on both sides
             old_is_file = new_is_file = e.new is not None
+        if (
+            e.status != "C"
+            and old_is_file
+            and e.old is not None
+            and not e.old.endswith(".py")
+            and (e.new is None or e.new != e.old)
+        ):
+            cs.deleted_other[e.old] = e.new if (new_is_file and e.new != e.old) else ""
         old = e.old if old_is_file and keep(e.old) else None
         new = e.new if new_is_file and keep(e.new) else None
         if (
