@@ -376,6 +376,73 @@ def test_wc201_surplus_positionals_silent(tmp_path, call):
 
 
 # WC202 ------------------------------------------------------------------------------
+_STORE = """\
+from abc import ABC as AbstractBase, abstractmethod as abstract
+
+class Store(AbstractBase):
+    @abstract
+    def load(self): ...
+"""
+_STORE_SAVE = "\n    @abstract\n    def save(self): ...\n"
+
+
+def test_wc202_added_abstract_method_breaks_an_instantiated_subclass(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": _STORE,
+                "app/file.py": "from app.store import Store\n\nclass FileStore(Store):\n    def load(self): ...\n",
+                "app/main.py": "from app.file import FileStore as OpenStore\n\nstore = OpenStore()\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/store.py": _STORE + _STORE_SAVE})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert (f.path, f.line, f.symbol) == ("app/file.py", 3, "app.file.FileStore")
+    assert "`Store.save`" in f.message and "app/main.py:3" in f.message
+    assert "app/store.py:8" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("subclass", "call"),
+    [
+        ("class FileStore(Store):\n    def load(self): ...\n", ""),
+        ("class FileStore(Store):\n    def load(self): ...\n    def save(self): ...\n", "FileStore()"),
+        ("class FileStore(Store):\n    @abstract\n    def load(self): ...\n", "FileStore()"),
+        (
+            "class Writer:\n    def save(self): ...\n\nclass FileStore(Writer, Store):\n    def load(self): ...\n",
+            "FileStore()",
+        ),
+        (
+            "from external import External\n\nclass FileStore(External, Store):\n    def load(self): ...\n",
+            "FileStore()",
+        ),
+    ],
+    ids=["uninstantiated", "implemented", "already abstract", "inherited implementation", "unknown base"],
+)
+def test_wc202_added_abstract_method_near_misses(tmp_path, subclass, call):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": _STORE,
+                "app/file.py": "from abc import abstractmethod as abstract\nfrom app.store import Store\n\n"
+                + subclass
+                + "\n"
+                + call
+                + "\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/store.py": _STORE + _STORE_SAVE})
+    assert not findings_for(repo.check(), "WC202")
+
+
 def test_wc202_signature_change_breaks_existing_caller(repo):
     changed = dedent(BASE["app/users.py"]).replace(
         "def create_user(email, name=None, *, active=True):", "def create_user(email, tenant, *, active=True):"
@@ -1542,4 +1609,129 @@ def test_wc201_silent_when_a_grandparent_has_a_metaclass(repo):
 )
 def test_wc201_silent_when_the_method_may_be_fine(repo, source):
     repo.write({"app/cart.py": source})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("option", "param", "passed"),
+    [
+        ('"--user-name"', "username", "user_name"),
+        ('"-u", "--user-name"', "u", "user_name"),
+        ('"--from", "--since"', "since", "from"),
+        ('"--shout/--no-shout"', "no_shout", "shout"),
+        ('"--name", "who"', "name", "who"),
+        ('"-v"', "verbose", "v"),
+    ],
+)
+def test_wc201_click_option_that_does_not_fit_the_function(repo, option, param, passed):
+    code = f"import click\n\n\n@click.command()\n@click.option({option})\ndef go({param}):\n    return {param}\n"
+    repo.write({"app/cli.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f"click passes `{passed}`" in f.message, f
+
+
+def test_wc201_click_group_command_and_imported_names(repo):
+    code = """
+        from click import group, option
+
+
+        @group()
+        def cli():
+            pass
+
+
+        @cli.command()
+        @option("--user-name")
+        def go(username):
+            return username
+    """
+    repo.write({"app/cli.py": dedent(code)})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "`user_name`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorated",
+    [
+        '@click.command()\n@click.option("--user-name")\ndef go(user_name):\n',
+        '@click.command()\n@click.option("--user-name")\ndef go(**kwargs):\n',
+        '@click.command()\n@click.option("--yes", expose_value=False)\ndef go():\n',
+        '@click.command()\n@click.option("--user-name", cls=Custom)\ndef go(username):\n',
+        '@click.command()\n@inject\n@click.option("--user-name")\ndef go(username):\n',
+        '@click.command(cls=Custom)\n@click.option("--user-name")\ndef go(username):\n',
+        '@click.option("--user-name")\ndef go(username):\n',
+        '@other.command()\n@click.option("--user-name")\ndef go(username):\n',
+    ],
+)
+def test_wc201_click_near_misses_stay_silent(repo, decorated):
+    repo.write({"app/cli.py": f"import click\n\n\n{decorated}    return 1\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+# WC201: Flask routes ------------------------------------------------------------------
+FLASK = "from flask import Blueprint, Flask\n\napp = Flask(__name__)\nbp = Blueprint('b', __name__)\n\n\n"
+
+
+@pytest.mark.parametrize(
+    "route, problem",
+    [
+        ('@app.get("/users/<int:user_id>")\ndef show(uid):\n', "passes `user_id` to `show`"),
+        ('@bp.route("/users/<user_id>")\ndef show(uid=None):\n', "passes `user_id` to `show`"),
+        ('@app.route("/users")\ndef show(uid):\n', "`show` needs `uid`"),
+        ('@app.route("/users")\n@app.route("/users/<uid>")\ndef show(uid):\n', "`show` needs `uid`"),
+    ],
+)
+def test_wc201_flask_route_that_does_not_fit_the_function(repo, route, problem):
+    repo.write({"app/web.py": f"{FLASK}{route}    return ''\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message and "app/web.py" in f.hint, f
+
+
+def test_wc201_flask_parameter_renamed_under_an_old_route(repo):
+    repo.write({"app/web.py": f"{FLASK}@app.get('/users/<user_id>')\ndef show(user_id): return user_id\n"}).commit()
+    repo.write({"app/web.py": f"{FLASK}@app.get('/users/<user_id>')\ndef show(uid): return uid\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "passes `user_id`" in f.message, f
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        '@app.get("/users/<int:user_id>")\ndef show(user_id):\n',
+        '@app.get("/users/<int:user_id>")\ndef show(**kwargs):\n',
+        '@app.route("/users")\n@app.route("/users/<uid>")\ndef show(uid=None):\n',
+        '@bp.get("/posts")\ndef show(user_id):\n',
+        '@app.get("/users", defaults={"uid": 1})\ndef show(uid):\n',
+        '@app.get("/users", subdomain="<uid>")\ndef show(uid):\n',
+        '@app.get(PREFIX + "/users")\ndef show(uid):\n',
+        '@app.get("/users/<user_id>")\n@load_user\ndef show(user):\n',
+        "@app.before_request\ndef show(uid):\n",
+    ],
+)
+def test_wc201_flask_near_misses_stay_silent(repo, route):
+    repo.write({"app/web.py": f"{FLASK}{route}    return ''\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_flask_silent_without_flask_or_with_a_url_value_preprocessor(repo):
+    route = '@app.get("/users/<user_id>")\ndef show(uid):\n    return uid\n'
+    repo.write({"app/web.py": f"from other import app\n\n\n{route}"})
+    assert not findings_for(repo.check(), "WC201")
+    repo.write(
+        {"app/web.py": FLASK + route, "app/hooks.py": "from app.web import app\n\napp.url_value_preprocessor(print)\n"}
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "app",
+    [
+        "from flask_openapi3 import OpenAPI\napp = OpenAPI(__name__)",
+        "class App(Flask):\n    pass\napp = App(__name__)",
+    ],
+)
+def test_wc201_flask_routes_of_another_app_class_stay_silent(repo, app):
+    repo.write(
+        {"app/web.py": f"from flask import Flask\n{app}\n\n@app.get('/u/<int:uid>')\ndef user(path):\n    return 'x'\n"}
+    )
     assert not findings_for(repo.check(), "WC201")

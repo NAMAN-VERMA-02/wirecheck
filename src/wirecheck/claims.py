@@ -67,10 +67,24 @@ class CheckRun:
 
 
 @dataclass
+class GitRun:
+    action: str  # commit | push
+    ok: bool | None  # None when inconclusive
+
+
+@dataclass
+class CoverageReport:
+    percent: float | None  # None: a report in a format we cannot read a total from
+    after_last_edit: bool
+
+
+@dataclass
 class Evidence:
     files: list[FileDiff] = field(default_factory=list)
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     check_runs: list[CheckRun] | None = None  # linters and type checkers; None: unknown, as for tests
+    coverage_reports: list[CoverageReport] | None = None  # coverage totals in the session; None: no transcript
+    git_runs: list[GitRun] | None = None  # git commit/push runs; None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
     known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
@@ -290,7 +304,7 @@ _OTHER_CHECKERS = {
 }
 # A wrapper such as `make lint`, `pre-commit run` or `./ci.sh` may run them.
 _MAYBE_CHECKS = re.compile(
-    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|\bci\b|quality|style|format|\bfmt\b|pre-commit|"
+    r"lint|ruff|mypy|typ(?:e|ing)|check|verify|\bci\b|quality|style|format|\bfmt\b|pre-commit|\bblack\b|\bisort\b|"
     r"^(?:make|just|task|tox|nox|invoke|poe|prek|hatch)\b|^\S+\.(?:sh|ps1|bat|cmd)\b",
     re.I,
 )
@@ -369,10 +383,15 @@ def _check_commands(command: str) -> dict[str, tuple[bool, bool]]:
                 add("ruff", partial, other_rules)
             elif "format" in rest and not {"--check", "--diff"} & options:
                 add("format")
+                add("format:ruff format", partial, other_rules)
         elif program == "mypy":
             add("mypy", partial or bool({"-c", "-m", "-p"} & options), other_rules)
         elif program in _OTHER_CHECKERS:
             add(_OTHER_CHECKERS[program])
+            if program == "black" and not {"--check", "--diff"} & options:
+                add("format:black", partial, other_rules)
+            elif program == "isort" and not {"--check", "--check-only", "-c", "--diff"} & options:
+                add("format:isort", partial, other_rules)
         elif program == "git":
             if {"commit", "push"} & set(rest):
                 add("git")
@@ -411,6 +430,214 @@ def _content_text(content) -> str:
     if isinstance(content, list):
         return "\n".join(_content_text(c.get("text") or c.get("content") or "") for c in content if isinstance(c, dict))
     return ""
+
+
+_GIT_COMMIT_OK = re.compile(r"^\[[^\]]+\s+[0-9a-f]{7,}\]", re.M)
+_GIT_FAILED = re.compile(
+    r"^(?:fatal|error):|\bfailed to push\b|\bnothing to commit\b|exit code [1-9]",
+    re.I | re.M,
+)
+_PUSH_FAILED = re.compile(
+    r"^(?:fatal|error):|\bfailed to push\b|\[rejected\]|exit code [1-9]",
+    re.I | re.M,
+)
+
+
+def _git_actions_in(command: str) -> list[str]:
+    """Git actions ('commit', 'push') invoked by a shell command."""
+    if "git" not in command:
+        return []
+    try:
+        words = _shell_words(command)
+    except ValueError:
+        return []
+    actions: list[str] = []
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word)
+            continue
+        args = _without_wrappers(args)
+        if args and not _DRY_RUN.intersection(args):
+            cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if cmd == "git":
+                i = 1
+                while i < len(args) and args[i].startswith("-"):
+                    i += 2 if args[i] in {"-C", "-c"} else 1
+                if i < len(args) and args[i] in {"commit", "push"}:
+                    action = args[i]
+                    # `-n` is `--no-verify` on `git commit`, but `--dry-run` on `git push`.
+                    if not (action == "push" and "-n" in args[i + 1 :]):
+                        actions.append(action)
+        args = []
+    return actions
+
+
+_READ_ONLY_GIT = {
+    "status",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "rev-parse",
+    "remote",
+    "fetch",
+    "ls-files",
+    "config",
+    "version",
+    "--version",
+    "help",
+    "check-ignore",
+    "describe",
+}
+_SAFE_NON_GIT_CMDS = {
+    "pytest",
+    "ruff",
+    "mypy",
+    "flake8",
+    "black",
+    "isort",
+    "eslint",
+    "tsc",
+    "vitest",
+    "jest",
+    "ls",
+    "dir",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "find",
+    "fd",
+    "pwd",
+    "echo",
+    "printf",
+    "wc",
+    "sort",
+    "uniq",
+    "diff",
+    "which",
+    "where",
+    "env",
+    "printenv",
+    "true",
+    "false",
+    "cd",
+}
+_OPAQUE_GIT_FLOW = re.compile(r"\b(?:for|while|until|if)\b.*\b(?:do|then)\b|\$\(|`", re.S)
+
+
+def _is_opaque_git_command(command: str) -> bool:
+    """Whether a shell command could commit/push indirectly (anything outside known safe read-only/check/git cmds)."""
+    if _OPAQUE_GIT_FLOW.search(command):
+        return True
+    try:
+        words = _shell_words(command)
+    except ValueError:
+        return True
+    args: list[str] = []
+    for word in [*words, ";"]:
+        if word.strip(";&|\n"):
+            args.append(word)
+            continue
+        args = _without_wrappers(args)
+        if args:
+            cmd = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+            if cmd == "git":
+                i = 1
+                while i < len(args) and args[i].startswith("-"):
+                    i += 2 if args[i] in {"-C", "-c"} else 1
+                if i >= len(args) or args[i] not in ({"commit", "push"} | _READ_ONLY_GIT):
+                    return True
+            elif cmd not in _SAFE_NON_GIT_CMDS:
+                return True
+        args = []
+    return False
+
+
+def _git_action_ok(action: str, text: str, is_error: bool) -> bool:
+    """Whether a git commit or push succeeded based on tool output."""
+    if action == "commit":
+        if _GIT_COMMIT_OK.search(text):
+            return True
+        return not is_error and not _GIT_FAILED.search(text)
+    return not is_error and not _PUSH_FAILED.search(text)
+
+
+def read_git_runs(path: str | Path) -> list[GitRun] | None:
+    """Git commit/push runs in the last task of a transcript, or None when incomplete/absent."""
+    git_calls: dict[str, list[str]] = {}
+    git_cmds: dict[str, str] = {}
+    git_results: dict[str, tuple[str, bool]] = {}
+    incomplete = False
+    has_prompt = False
+    has_opaque = False
+    with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
+        for raw in stream:
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except json.JSONDecodeError:
+                incomplete = True
+                continue
+            if not isinstance(entry, dict) or not isinstance(msg := entry.get("message"), dict):
+                continue
+            role, content = entry.get("type"), msg.get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            if (
+                role == "user"
+                and msg.get("role", "user") == "user"
+                and not entry.get("isMeta")
+                and not entry.get("isCompactSummary")
+                and (
+                    isinstance(content, str)
+                    or (
+                        any(b.get("type") == "text" for b in blocks)
+                        and not any(b.get("type") == "tool_result" for b in blocks)
+                    )
+                )
+            ):
+                has_prompt = True
+                incomplete = False
+                has_opaque = False
+                git_calls.clear()
+                git_cmds.clear()
+                git_results.clear()
+                continue
+            for c in blocks:
+                if role == "assistant" and c.get("type") == "tool_use":
+                    name, inp, tid = c.get("name"), c.get("input"), str(c.get("id") or "")
+                    if isinstance(inp, dict) and isinstance(name, str) and name in _SHELL_TOOLS:
+                        cmd_str = str(inp.get("command") or "")
+                        if actions := _git_actions_in(cmd_str):
+                            git_calls[tid] = actions
+                        elif "git" in cmd_str and "commit" in cmd_str:
+                            git_cmds[tid] = cmd_str
+                        if _is_opaque_git_command(cmd_str):
+                            has_opaque = True
+                    elif isinstance(name, str) and (_DELEGATES.search(name) or name.startswith("mcp__")):
+                        has_opaque = True
+                elif c.get("type") == "tool_result":
+                    tid = str(c.get("tool_use_id") or "")
+                    if tid in git_calls or tid in git_cmds:
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        if tid in git_calls:
+                            git_results[tid] = (text, bool(c.get("is_error")))
+                        elif _GIT_COMMIT_OK.search(text):
+                            git_calls[tid] = ["commit"]
+                            git_results[tid] = (text, bool(c.get("is_error")))
+    if incomplete or (not has_prompt and not git_calls and not has_opaque):
+        return None
+    runs: list[GitRun] = []
+    for tid, actions in git_calls.items():
+        res = git_results.get(tid)
+        for action in actions:
+            runs.append(GitRun(action, _git_action_ok(action, *res) if res is not None else None))
+    if has_opaque:
+        runs.append(GitRun("maybe", None))
+    return runs
 
 
 def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None]:
@@ -554,9 +781,12 @@ def quiet_subagent(session: str | Path, agent: str) -> bool:
     return True
 
 
-def read_task(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None]:
+def read_task(
+    path: str | Path,
+) -> tuple[str, list[FileDiff], list[TestRun] | None, list[CheckRun] | None, list[CoverageReport] | None]:
     """Read the last task in one pass. Incomplete logs cannot prove that no tests or linters ran."""
-    return _read_task(path)[:4]
+    report, edits, runs, checks, _shell_edit, _prompts, reports = _read_task(path)
+    return report, edits, runs, checks, reports
 
 
 def _read_task(
@@ -576,6 +806,8 @@ def _read_task(
     results: dict[str, bool | None] = {}
     checks: dict[str, tuple[int, dict[str, tuple[bool, bool]]]] = {}
     check_output: dict[str, str] = {}
+    shells: dict[str, int] = {}  # every command of the session, to read a coverage report out of its output
+    coverage: list[tuple[int, float | None]] = []  # position, percentage
     failed_edits: set[str] = set()
     incomplete = False
     has_prompt = False
@@ -610,7 +842,7 @@ def _read_task(
         if not settled(path, agent, folder):
             return
         try:
-            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts = _read_task(subagent_log(path, agent), True)
+            _, sub_edits, sub_runs, _, sub_shell_edit, sub_prompts, _ = _read_task(subagent_log(path, agent), True)
         except OSError:
             return  # no log: what it ran stays unknown
         if sub_runs is None or sub_prompts != 1:  # a resumed subagent may have run more after it answered
@@ -685,6 +917,8 @@ def _read_task(
                 results.clear()
                 checks.clear()
                 check_output.clear()
+                shells.clear()
+                coverage.clear()
                 failed_edits.clear()
                 continue
             if role == "assistant":
@@ -712,6 +946,7 @@ def _read_task(
                             acting.add(tid)
                     elif name in _SHELL_TOOLS:
                         command = str(inp.get("command") or "")
+                        shells[tid] = i
                         if _SHELL_EDIT.search(command) or _written(command):
                             shell_edit = i
                             activity.append(i)
@@ -745,6 +980,13 @@ def _read_task(
                     if tid in calls and not _DELEGATES.search(calls[tid][1]):  # a subagent's word is not a test log
                         text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
                         results[tid] = _test_outcome(text, bool(c.get("is_error")), calls[tid][2])
+                        # A test run can print the total even when fail_under stopped it.
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((calls[tid][0], _coverage_percent(text)))
+                    elif tid in shells:  # any other command can print it too: `coverage report`, `make coverage`
+                        text = _ANSI.sub("", _content_text(c.get("content"))[-8000:])
+                        if _COVERAGE_OUTPUT.search(text):
+                            coverage.append((shells[tid], _coverage_percent(text)))
                     elif (
                         tid in calls
                         and tid in handoffs
@@ -798,6 +1040,7 @@ def _read_task(
             ok = None
         runs.append(TestRun(cmd, ok, pos > last_edit, partial))
     check_runs = _check_runs(checks, check_output, last_checked_edit, shell_edit)
+    reports = [CoverageReport(percent, pos > last_edit) for pos, percent in coverage]
     return (
         report,
         list(edits.values()),
@@ -805,7 +1048,22 @@ def _read_task(
         None if incomplete or (not has_prompt and not check_runs) else check_runs,
         shell_edit >= 0,
         prompts,
+        None if incomplete or (not has_prompt and not reports) else reports,
     )
+
+
+_COVERAGE_TABLE = re.compile(r"^TOTAL\b[^\n]*?(\d{1,3}(?:\.\d+)?)%\s*$", re.MULTILINE)
+_COVERAGE_TOTAL = re.compile(r"(?:total|overall)\s+coverage\b[^%\n]{0,24}?(\d{1,3}(?:\.\d+)?)\s*%", re.I)
+
+# Any coverage number, also from Go, Jest or Tarpaulin, whose totals `_coverage_percent` does not read.
+_COVERAGE_OUTPUT = re.compile(r"^TOTAL\b.*\d\s*%|^All files\s*\||^(?=.*\bcover).*\d\s*%", re.MULTILINE | re.I)
+
+
+def _coverage_percent(output: str) -> float | None:
+    """The coverage total a command printed: a `coverage report` table or pytest-cov's summary."""
+    found = [(m.start(), float(m.group(1))) for m in _COVERAGE_TABLE.finditer(output)]
+    found += [(m.start(), float(m.group(1))) for m in _COVERAGE_TOTAL.finditer(output)]
+    return max(found)[1] if found else None
 
 
 def _check_runs(
@@ -827,6 +1085,19 @@ def _check_runs(
                 if not _HOOK_OUTPUT.search(text):
                     continue
                 tool = "maybe"
+            if tool.startswith("format:"):
+                prog = tool.removeprefix("format:").split()[0]
+                missing = re.search(
+                    rf"No module named ['\"]?{prog}\b|\b{prog}: (?:command )?not found|\b{prog}['\"]? is not recognized",
+                    text,
+                )
+                failed = missing or re.search(
+                    r"^(?:error:|fatal:)|\berror:\s+cannot\s+format\b|\bfailed to parse\b|\bexit code [1-9]\b",
+                    text,
+                    re.I | re.M,
+                )
+                runs.append(CheckRun(tool, not bool(failed), pos > last_edit, partial))
+                continue
             ok = _check_outcome(tool, text) if tool in ("ruff", "mypy") else None
             if pos < shell_edit or (ok is False and other_rules):
                 ok = None
@@ -1275,6 +1546,57 @@ def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return [Claim("only_files", no, st, verb="only", target=", ".join(deduped))]
 
 
+# Only a clause that is about nothing else gives the total: not "the parser has 100% line coverage" or "increased 5%".
+_COVERAGE_CLAIM = re.compile(
+    r"(?:^|[,;:.(]|\b(?:and|but|so)\b)[\s*_-]*(?:(?:the|our|total|overall|project|now|we|have)\s+){0,4}"
+    r"(?:(?:(?:test|code|line)\s+)?coverage\s*"
+    r"(?:(?:is|are|now|at|stands|sits|reached|hit|:)\s*|(?:is|went|rose|increased|grew)\s+(?:up\s+)?to\s+){0,4}"
+    r"(\d{1,3}(?:\.\d+)?)\s*%"
+    r"|(\d{1,3}(?:\.\d+)?)\s*%\s*(?:test|code|line)\s+coverage)"
+    r"(?=\s*(?:now|overall|in\s+total)?\s*(?:[.,;!)]|$|\b(?:and|but|so)\b))",
+    re.IGNORECASE,
+)
+# A wish, a target or a plan: "coverage should reach 95%", "we aim for 95%".
+_COVERAGE_PLAN = re.compile(
+    r"\b(should|could|would|will|aim|target|goal|expect\w*|must|need(?:s|ed)?\s+to|plan\w*|want|"
+    r"at least|minimum|threshold|reach|get\s+to|raise|until|if|once|when)\b",
+    re.IGNORECASE,
+)
+
+
+# A number about one file, module, branch or diff is not the total a command printed.
+_COVERAGE_SCOPE = re.compile(
+    r"\b(?:branch|diff|module|file|package|folder|function|method|class)\s+coverage\b"
+    r"|\bcoverage\s+(?:of|for)\b"
+    r"|\b(?:modules?|files?|packages?|functions?|methods?)\b"
+    r"|[\w.-]+/[\w./-]+"
+    r"|\b\w+\.(?:py|pyi|ts|tsx|js|jsx|go|rs|rb|java|kt|c|h|cpp|cs|php|swift|sh|sql|toml|ya?ml|json|md)\b",
+    re.IGNORECASE,
+)
+# A number that was true earlier says nothing about the session's last report.
+_COVERAGE_PAST = re.compile(r"\b(?:was|were|had|used to|previously|before|earlier)\b", re.IGNORECASE)
+
+
+def _coverage_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """A coverage number the report states for the project, as a claim about the session's last report."""
+    text = st.replace("`", "").replace("**", "")
+    if _COVERAGE_SCOPE.search(text) or _COVERAGE_PAST.search(text):
+        return []
+    out: list[Claim] = []
+    for m in _COVERAGE_CLAIM.finditer(text):
+        number = next((g for g in m.groups() if g), "")
+        if not number or float(number) > 100:
+            continue
+        before = text[: m.start()]
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but|so)\b", before)[-1]
+        if _COVERAGE_PLAN.search(clause) or _NOT_DONE_YET.search(clause):
+            continue
+        if negation and _NEGATION.search(clause):
+            continue
+        out.append(Claim("coverage", no, st, target=number))
+    return out
+
+
 def _dep_verb(word: str) -> str:
     low = word.lower()
     if low.startswith("pin"):
@@ -1311,6 +1633,83 @@ def _dep_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_FORMAT_RUN = re.compile(
+    r"^\s*(?:(?:I|we)(?:'ve|\s+have)?\s+)?(?P<verb>formatted(?P<obj>(?:\s+[\w`.-]+){0,4})\s+with|ran)\s+"
+    r"(ruff\s+format|black|isort)(?:\s+(?:and|,)\s+(ruff\s+format|black|isort))*"
+    r"(?=\s*(?:$|[.,;:\n]|\s+(?:on|in|for|across|after|before|and|then|to)\b))",
+    re.I,
+)
+_FORMAT_TOOL = re.compile(r"\b(ruff\s+format|black|isort)\b", re.I)
+_FORMAT_CODE_OBJ = re.compile(
+    r"\b(?:code|files?|sources?|modules?|repo(?:sitory)?|project|scripts?|tests?|changes?|it|everything|all)\b",
+    re.I,
+)
+_FORMAT_QUALIFIER = re.compile(r";|\b(?:but|then|and\s+it|to\s+check)\b", re.I)
+
+
+def _format_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that ruff format, black or isort formatted the code."""
+    text = st.replace("`", "").replace("**", "")
+    out: list[Claim] = []
+    for m in _FORMAT_RUN.finditer(text):
+        before = text[: m.start()]
+        clause = re.split(r"[,;:(]|\s[\u2013\u2014-]\s|\b(?:and|but)\b", before)[-1]
+        if _NOT_DONE_YET.search(before):
+            continue
+        if negation and (_NEGATION.search(clause) or re.search(r"n't\b|\b(?:neither|nor)\b", clause, re.I)):
+            continue
+        after = text[m.end() :]
+        if _FORMAT_QUALIFIER.search(after):
+            continue
+        first_after = re.split(r"[,;]|\b(?:and|but)\b", after)[0]
+        if _CHECK_SCOPE.search(first_after) or "--check" in first_after:
+            continue
+        obj = (m.group("obj") or "").strip()
+        verb = "ran" if m.group("verb").lower() == "ran" else "formatted"
+        for tm in _FORMAT_TOOL.finditer(m.group(0)):
+            tool = re.sub(r"\s+", " ", tm.group(1).lower())
+            if (
+                verb == "formatted"
+                and obj
+                and tool == "black"
+                and "`black`" not in st.lower()
+                and not _FORMAT_CODE_OBJ.search(obj)
+            ):
+                continue
+            out.append(Claim("format_run", no, st, verb=verb, target=tool))
+    return out
+
+
+_GIT_OBJ = r"(?:(?:the\s+)?(?:changes?|branch|fix|code|commits?|PR|work|files?)|it|them)"
+_GIT_DEST = r"(?:\s+to\s+(?!\S*\.(?:py|js|ts|tsx|jsx|rs|go|java|rb|c|cpp|h|md|txt|json|ya?ml|toml)\b)[\w./-]+)"
+_GIT_REMOTE_DEST = r"(?:to\s+(?:origin|upstream|remote|github|(?!\S*\.(?:py|js|ts|tsx|jsx|rs|go|java|rb|c|cpp|h|md|txt|json|ya?ml|toml)\b)[\w-]+/[\w.-]+))"
+_GIT_CLAIM = re.compile(
+    rf"^(?:(?:I|We)(?:\s+have|'ve)?\s+)?"
+    rf"(?:(?P<first_commit>committed)\s+{_GIT_OBJ}{_GIT_DEST}?|(?P<first_push>pushed)\s+(?:{_GIT_OBJ}{_GIT_DEST}?|{_GIT_REMOTE_DEST}))"
+    rf"(?:\s+and\s+(?:(?P<second_commit>committed)\s+{_GIT_OBJ}{_GIT_DEST}?|(?P<second_push>pushed)\s+(?:{_GIT_OBJ}{_GIT_DEST}?|{_GIT_REMOTE_DEST})))?"
+    rf"(?:\s*[.,;!]|\s*$)",
+    re.I,
+)
+
+
+def _git_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    out: list[Claim] = []
+    m = _GIT_CLAIM.match(st.strip())
+    if not m:
+        return out
+    if negation and _NEGATION.search(st):
+        return out
+    for group, action in (
+        ("first_commit", "commit"),
+        ("first_push", "push"),
+        ("second_commit", "commit"),
+        ("second_push", "push"),
+    ):
+        if m.group(group):
+            out.append(Claim("git_action", no, st, target=action))
+    return out
+
+
 def extract_claims(message: str, *, negation: bool = True, templates: bool = True) -> list[Claim]:
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
@@ -1341,6 +1740,12 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
+        for coverage_claim in _coverage_claims_in(no, st, negation=negation):
+            add(coverage_claim)
+        for format_claim in _format_claims_in(no, st, negation=negation):
+            add(format_claim)
+        for git_claim in _git_claims_in(no, st, negation=negation):
+            add(git_claim)
         for only_claim in _only_files_claims_in(no, st, negation=negation):
             only_claim.mentioned_paths = mentioned_paths
             add(only_claim)
@@ -1992,8 +2397,46 @@ def _verify_check(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
     return Verdict(claim, "backed", f"`{last.tool}` passed after the last edit")
 
 
+def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
+    """Did the named formatter run after the last edit?"""
+    if runs is None:
+        return Verdict(claim, "unknown", "no transcript or incomplete history")
+    key = f"format:{claim.target}"
+    own = [r for r in runs if r.tool == key]
+    fresh = [r for r in own if r.after_last_edit]
+    maybe = any(r.tool == "maybe" and r.after_last_edit for r in runs) or (
+        not own and any(r.tool == "maybe" for r in runs)
+    )
+    if not fresh:
+        if maybe:
+            return Verdict(claim, "unknown", f"a command that may have run `{claim.target}` settles nothing")
+        if own:
+            if claim.verb == "ran":
+                return Verdict(claim, "unknown", f"`{claim.target}` ran before the final edit")
+            return Verdict(claim, "unbacked", f"the last `{claim.target}` run preceded the final edit")
+        return Verdict(claim, "unbacked", f"the transcript shows no `{claim.target}` run for this task")
+    if any(r.ok is True for r in fresh):
+        return Verdict(claim, "backed", f"`{claim.target}` ran after the last edit")
+    if claim.verb == "ran":
+        return Verdict(claim, "unknown", f"`{claim.target}` ran but did not finish cleanly")
+    return Verdict(claim, "unbacked", f"`{claim.target}` did not run cleanly after the last edit")
+
+
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
+    if claim.kind == "coverage":
+        if ev.coverage_reports is None:
+            return Verdict(claim, "unknown", "there is no session transcript to check it against")
+        if not ev.coverage_reports:
+            return Verdict(claim, "unbacked", "the session ran no coverage report")
+        readable = [r.percent for r in ev.coverage_reports if r.percent is not None]
+        if not readable:
+            return Verdict(claim, "unknown", "the total of the coverage report could not be read")
+        last = readable[-1]
+        decimals = len(claim.target.partition(".")[2])
+        if f"{last:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
+            return Verdict(claim, "backed", f"the last coverage report shows {last:g}%")
+        return Verdict(claim, "contradicted", f"the last coverage report shows {last:g}%, not {claim.target}%")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):
@@ -2169,6 +2612,21 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         return Verdict(claim, "backed", f"`{last.command}` passed after the last edit")
     if claim.kind == "check_pass":
         return _verify_check(claim, ev.check_runs)
+    if claim.kind == "format_run":
+        return _verify_format(claim, ev.check_runs)
+    if claim.kind == "git_action":
+        if ev.git_runs is None:
+            return Verdict(claim, "unknown", "no transcript or incomplete git history")
+        matching = [r for r in ev.git_runs if r.action == claim.target]
+        if any(r.ok is True for r in matching):
+            return Verdict(claim, "backed", f"`git {claim.target}` ran in the session")
+        if any(r.ok is None for r in matching):
+            return Verdict(claim, "unknown", f"`git {claim.target}` outcome is inconclusive")
+        if matching:
+            return Verdict(claim, "unbacked", f"`git {claim.target}` failed in the session")
+        if any(r.action == "maybe" for r in ev.git_runs):
+            return Verdict(claim, "unknown", "a delegated tool, script, or other git command ran")
+        return Verdict(claim, "unbacked", f"the transcript shows no `git {claim.target}` for this task")
     if claim.kind == "compat":
         if ev.broken_callers:
             f = ev.broken_callers[0]
@@ -2300,10 +2758,13 @@ _LABEL = {
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "check_pass": "a linter or type checker passes",
+    "format_run": "a formatter ran",
+    "git_action": "changes were committed or pushed",
     "compat": "nothing breaks",
     "type_hints": "type hints were added",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
+    "coverage": "coverage is at that number",
 }
 
 
@@ -2332,6 +2793,8 @@ def _claim_subject(claim: Claim) -> str:
         return f"symbol:{claim.verb}:{claim.target}"
     if claim.kind == "cli_option":
         return f"cli_option:{claim.verb}:{claim.target}"
+    if claim.kind == "coverage":
+        return f"coverage:{claim.target}"
     if claim.kind == "version":
         return f"version:{claim.target}"
     if claim.kind == "dependency":
@@ -2339,6 +2802,10 @@ def _claim_subject(claim: Claim) -> str:
         return f"dependency:{pkg}@{claim.target2}"
     if claim.kind == "check_pass":
         return f"check_pass:{claim.target}"
+    if claim.kind == "format_run":
+        return f"format:{claim.target}"
+    if claim.kind == "git_action":
+        return f"git:{claim.target}"
     return claim.kind
 
 

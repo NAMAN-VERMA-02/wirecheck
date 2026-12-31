@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -10,8 +11,9 @@ from pathlib import PurePosixPath
 
 from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
-from ..pyparse import _SUPPRESS_RE, _ignored_rules
+from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
+from .wiring import _read_text
 
 
 @dataclass
@@ -183,6 +185,243 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
                 if close:
                     hint = f"{close} {hint}"
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
+
+
+# Click decorators that do not add a parameter we would have to work out.
+_CLICK_PLAIN = {"argument", "confirmation_option", "help_option", "pass_context", "pass_obj", "version_option"}
+
+
+def _click_names(tree: ast.Module) -> dict[str, str]:
+    """Local name -> what it is in click ("" for the module itself)."""
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.update({a.asname or a.name: "" for a in node.names if a.name == "click"})
+        elif isinstance(node, ast.ImportFrom) and node.module == "click" and not node.level:
+            out.update({a.asname or a.name: a.name for a in node.names})
+    return out
+
+
+def _click_member(node: ast.expr, names: dict[str, str]) -> str:
+    """ "option" for `click.option(...)` or an imported `option(...)`; "" when it is not click's."""
+    func = node.func if isinstance(node, ast.Call) else node
+    if isinstance(func, ast.Name):
+        return names.get(func.id, "")
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and names.get(func.value.id) == "":
+        return func.attr
+    return ""
+
+
+def _click_parameter(call: ast.Call) -> str | None:
+    """The keyword click passes for this option, following `click.Option`; None when unknown or not passed."""
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    if None in keywords or "cls" in keywords:
+        return None
+    expose = keywords.get("expose_value")
+    if expose is not None and not (isinstance(expose, ast.Constant) and expose.value is True):
+        return None
+    decls: list[str] = []
+    for arg in call.args:
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        decls.append(arg.value)
+    for decl in decls:
+        if decl.isidentifier():
+            return decl
+    flags: list[tuple[int, str]] = []  # (prefix length, name)
+    for decl in decls:
+        first = decl.split(";" if decl.startswith("/") else "/", 1)[0].rstrip()
+        if not first or first[0].isalnum():
+            return None
+        width = 2 if first[1:2] == first[0] else 1
+        flags.append((width, first[width:]))
+    if not flags:
+        return None
+    # The longest prefix wins, then the first one written: `--from --since` gives `from`.
+    name = max(flags, key=lambda flag: flag[0])[1].replace("-", "_").lower()
+    return name if name.isidentifier() else None
+
+
+def bad_click_options(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a click option whose name the command function does not accept, so every call fails."""
+    if ctx.index.resolve("click") is not None:
+        return  # a project module called `click`
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or "click" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        names = _click_names(tree)
+        if not names:
+            continue
+        functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
+        groups: set[str] = set()
+        for node in sorted(functions, key=lambda n: n.lineno):
+            options: list[ast.Call] = []
+            kind = ""
+            for deco in node.decorator_list:
+                member = _click_member(deco, names)
+                func = deco.func if isinstance(deco, ast.Call) else deco
+                if (
+                    not member
+                    and isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in groups
+                    and func.attr in ("command", "group")
+                ):
+                    member = func.attr
+                if member in ("command", "group"):
+                    if isinstance(deco, ast.Call) and any(kw.arg in (None, "cls") for kw in deco.keywords):
+                        break
+                    kind = member
+                elif member == "option" and isinstance(deco, ast.Call):
+                    options.append(deco)
+                elif member not in _CLICK_PLAIN:
+                    break  # an unknown decorator may add or remove arguments
+            else:
+                if kind == "group":
+                    groups.add(node.name)
+                if not kind or node.args.kwarg is not None:
+                    continue
+                accepted = [a.arg for a in (*node.args.args, *node.args.kwonlyargs)]
+                signature = range(node.lineno, node.body[0].lineno)
+                for option in options:
+                    name = _click_parameter(option)
+                    lines = [*range(option.lineno, (option.end_lineno or option.lineno) + 1), *signature]
+                    if name is None or name in accepted or not any(ctx.is_new_line(m, n) for n in lines):
+                        continue
+                    close = did_you_mean(name, accepted)
+                    hint = f"Add a `{name}` parameter to `{node.name}`, or name it in the option."
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        option.lineno,
+                        f"click passes `{name}` to `{node.name}`, which has no such parameter",
+                        f"{close} {hint}" if close else hint,
+                        f"{m.name}.{node.name}",
+                    )
+
+
+_ROUTE_METHODS = {"route", "get", "post", "put", "delete", "patch"}
+_PATH_NAME = re.compile(r"<(?:[^<>]*:)?(\w+)>")
+
+
+def _flask_apps(tree: ast.Module) -> tuple[set[str], set[str]] | None:
+    """(names assigned from `Flask(...)`, names from another call but `Blueprint(...)`); None without a Flask import."""
+    imports_flask, constructors, blueprints = False, set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "flask":
+                    imports_flask = True
+                    constructors.add(f"{alias.asname or alias.name}.Flask")
+                    blueprints.add(f"{alias.asname or alias.name}.Blueprint")
+        elif isinstance(node, ast.ImportFrom) and node.module == "flask" and not node.level:
+            imports_flask = True
+            constructors.update(a.asname or a.name for a in node.names if a.name == "Flask")
+            blueprints.update(a.asname or a.name for a in node.names if a.name == "Blueprint")
+    if not imports_flask:
+        return None
+    made = [
+        (target.id, _dotted(node.value.func))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Call)
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    ]
+    # flask_openapi3 and similar classes pass the path values in their own way.
+    others = {name for name, call in made if call not in constructors | blueprints}
+    return {name for name, call in made if call in constructors}, others
+
+
+def _routes(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.Call, str, str]]:
+    """(decorator, receiver, path) for each route; empty when the arguments cannot be worked out."""
+    routes = []
+    for deco in node.decorator_list:
+        if not (
+            isinstance(deco, ast.Call)
+            and isinstance(deco.func, ast.Attribute)
+            and isinstance(deco.func.value, ast.Name)
+            and deco.func.attr in _ROUTE_METHODS
+        ):
+            return []  # another decorator may add or take arguments
+        keywords = {kw.arg: kw.value for kw in deco.keywords}
+        path = deco.args[0] if deco.args else keywords.get("rule")
+        if keywords.keys() & {None, "defaults", "host", "subdomain"}:
+            return []
+        if not (isinstance(path, ast.Constant) and isinstance(path.value, str) and path.value.startswith("/")):
+            return []
+        routes.append((deco, deco.func.value.id, path.value))
+    return routes
+
+
+def bad_flask_routes(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a Flask route whose path and function parameters do not have the same names."""
+    idx = ctx.index
+    if idx.resolve("flask") is not None:
+        return  # a project module called `flask`
+    if idx.referencing_modules("url_value_preprocessor") or idx.referencing_modules("app_url_value_preprocessor"):
+        return  # a hook that rewrites the arguments
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or "flask" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        found = _flask_apps(tree)
+        if found is None:
+            continue
+        apps, others = found
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) or node.args.kwarg is not None:
+                continue
+            args = node.args
+            accepted = [a.arg for a in (*args.args, *args.kwonlyargs)]
+            positional = [*args.posonlyargs, *args.args]
+            required = [a.arg for a in positional[: len(positional) - len(args.defaults)]]
+            required += [a.arg for a, default in zip(args.kwonlyargs, args.kw_defaults, strict=True) if default is None]
+            signature = range(node.lineno, max(node.body[0].lineno, node.lineno + 1))
+            for deco, receiver, path in _routes(node):
+                lines = [*range(deco.lineno, (deco.end_lineno or deco.lineno) + 1), *signature]
+                if receiver in others or not any(ctx.is_new_line(m, n) for n in lines):
+                    continue
+                passed = _PATH_NAME.findall(path)
+                problems = [
+                    (name, f"the route `{path}` passes `{name}` to `{node.name}`, which has no such parameter")
+                    for name in passed
+                    if name not in accepted
+                ]
+                if not problems and receiver in apps:  # a blueprint prefix can fill the other parameters
+                    problems = [
+                        (name, f"`{node.name}` needs `{name}`, which the route `{path}` does not pass")
+                        for name in required
+                        if name not in passed
+                    ]
+                for name, message in problems:
+                    hint = (
+                        f"Use the same names in the path and in `{node.name}({', '.join(accepted)})` "
+                        f"at {m.path}:{node.lineno}."
+                    )
+                    close = did_you_mean(name, accepted if name in passed else passed)
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        deco.lineno,
+                        message,
+                        f"{close} {hint}" if close else hint,
+                        f"{m.name}.{node.name}",
+                    )
 
 
 def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
@@ -495,7 +734,7 @@ def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
     return out
 
 
-def _before_property_change(ctx: CheckContext) -> ProjectIndex:
+def _before_index(ctx: CheckContext) -> ProjectIndex:
     """Resolve old receivers against the old classes/imports, reusing the modules already parsed."""
     idx = ctx.index
     before = ProjectIndex(root=idx.root, config=idx.config, source_roots=idx.source_roots)
@@ -520,7 +759,7 @@ def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
     names = {fq.rsplit(".", 1)[-1] for fq in changed}
     owners: dict[tuple[str, str], str | None] = {}
     old_owners: dict[tuple[str, str], str | None] = {}
-    before = _before_property_change(ctx)
+    before = _before_index(ctx)
 
     def old_owner(module: Module, typ: str, name: str) -> str | None:
         cls = before.resolve_type(module, typ)
@@ -745,12 +984,160 @@ def _lost_context_manager_uses(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _abstract_methods(m: Module, cls: str) -> dict[str, Symbol]:
+    return {
+        sym.name: sym
+        for name in m.classes[cls].methods
+        if (sym := m.symbols.get(f"{cls}.{name}")) is not None
+        and any(
+            _names(m, decorator, target)
+            for decorator in sym.decorators
+            for target in ("abc.abstractmethod", "abc.abstractproperty")
+        )
+    }
+
+
+@dataclass
+class _AbstractContract:
+    has_abc: bool
+    linearization: list[str]
+    required: dict[str, Symbol]
+
+
+def _abstract_contract(
+    idx: ProjectIndex, cls: str, cache: dict[str, _AbstractContract | None]
+) -> _AbstractContract | None:
+    """Find the outstanding abstract methods under a statically known ABC hierarchy."""
+    if cls in cache:
+        return cache[cls]
+    cache[cls] = None  # an inheritance cycle has no usable contract
+    entry = idx.class_info(cls)
+    if entry is None:
+        return None
+    m, info = entry
+    if info.dynamic or "__new__" in info.methods or "__abstractmethods__" in info.class_attrs:
+        return None
+
+    has_abc = False
+    parents: list[str] = []
+    contracts: list[_AbstractContract] = []
+    for written in info.bases:
+        base = written.split("[", 1)[0]
+        if _names(m, base, "abc.ABC"):
+            has_abc = True
+            continue
+        if base == "object" and base not in m.top_bound:
+            continue
+        ref = idx.resolve_dotted(m, base)
+        if ref is None or ref.kind != "class":
+            return None
+        parent = _abstract_contract(idx, ref.fq, cache)
+        if parent is None:
+            return None
+        parents.append(ref.fq)
+        contracts.append(parent)
+        has_abc |= parent.has_abc
+
+    # C3 lookup keeps a base's implementation ahead of its own ancestors, including diamonds.
+    remaining = [parent.linearization.copy() for parent in contracts] + [parents]
+    mro = [cls]
+    while remaining := [row for row in remaining if row]:
+        head = next((row[0] for row in remaining if all(row[0] not in other[1:] for other in remaining)), None)
+        if head is None:
+            return None
+        mro.append(head)
+        for row in remaining:
+            if row[0] == head:
+                row.pop(0)
+
+    required = _abstract_methods(m, info.name) if has_abc else {}
+    inherited = {name for parent in contracts for name in parent.required}
+    for name in inherited - required.keys():
+        for ancestor in mro:
+            owner_mod, owner = idx.classes[ancestor]
+            if name in owner.class_attrs:
+                break
+            if name in owner.methods:
+                if abstract := _abstract_methods(owner_mod, owner.name).get(name):
+                    required[name] = abstract
+                break
+    contract = _AbstractContract(has_abc, mro, required)
+    cache[cls] = contract
+    return contract
+
+
+def _broken_abstract_constructors(ctx: CheckContext) -> Iterator[Finding]:
+    """Report instantiated subclasses made abstract by a changed base class."""
+    added: set[str] = set()
+    descendants: set[str] = set()
+    idx = ctx.index
+    cache: dict[str, _AbstractContract | None] = {}
+    for m in ctx.changed_modules(importable_only=True):
+        base = ctx.base_modules.get(m.path)
+        if base is None:
+            continue
+        for name in m.classes.keys() & base.classes.keys():
+            new_methods = _abstract_methods(m, name)
+            if not new_methods:
+                continue
+            owner = f"{m.name}.{name}"
+            contract = _abstract_contract(idx, owner, cache)
+            if contract is None or not contract.has_abc:
+                continue
+            methods = new_methods.keys() - _abstract_methods(base, name).keys()
+            if methods:
+                added.update(f"{owner}.{method}" for method in methods)
+                descendants.update(idx.descendants(owner))
+    if not added:
+        return
+
+    before = _before_index(ctx)
+    old_cache: dict[str, _AbstractContract | None] = {}
+    checked: set[str] = set()
+    for caller in idx.every_module():
+        if caller.parse_error:
+            continue
+        for nc in caller.name_calls:
+            if nc.call.expects_error:
+                continue
+            ref = idx.resolve_dotted(caller, nc.callee)
+            if ref is None or ref.kind != "class" or ref.fq not in descendants or ref.fq in checked:
+                continue
+            checked.add(ref.fq)
+            current = _abstract_contract(idx, ref.fq, cache)
+            if current is None or not current.required:
+                continue
+            missing = [
+                sym
+                for sym in current.required.values()
+                if (fq := f"{sym.module}.{sym.qualname}") in added and fq.rsplit(".", 1)[0] != ref.fq
+            ]
+            if len(missing) != len(current.required):
+                continue
+            old = _abstract_contract(before, ref.fq, old_cache)
+            if old is None or old.required:
+                continue
+            m, info = idx.classes[ref.fq]
+            for method in sorted(missing, key=lambda sym: sym.name):
+                yield finding(
+                    "WC202",
+                    Severity.ERROR,
+                    m,
+                    info.line,
+                    f"`{info.name}` is instantiated at {caller.path}:{nc.call.line} but lacks "
+                    f"the new abstract method `{method.qualname}`",
+                    f"Implement `{method.name}` on `{info.name}` to satisfy {method.path}:{method.line}.",
+                    ref.fq,
+                )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
     """WC202: callers broken by a new signature, to or from async, a property/method change or a lost context manager."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
     yield from _async_callers(ctx)
     yield from _lost_context_manager_uses(ctx)
+    yield from _broken_abstract_constructors(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
@@ -1161,7 +1548,7 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
 
 
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx)),
+    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx), bad_click_options(ctx), bad_flask_routes(ctx)),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }
