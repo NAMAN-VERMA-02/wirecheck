@@ -29,6 +29,7 @@
 - WC201 reports a Flask route whose path and function parameters do not have the same names (#435).
 - WC201 reports a click option whose name the command function does not accept (#434).
 - WC105 reports `with` or `async with` on a project class that does not have the context manager methods (#316).
+- WC105 reports `len()` on a project class that defines no `__len__` (#317).
 - Claims: a partial test run behind `docker compose run` and `conda run` no longer counts as a full run (#276).
 - WC201 reports a method that takes no parameter at all, so calling it on an instance raises
   `TypeError` (#429).
