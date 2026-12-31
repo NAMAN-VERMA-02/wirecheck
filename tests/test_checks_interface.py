@@ -375,6 +375,71 @@ def test_wc201_surplus_positionals_silent(tmp_path, call):
     assert not findings_for(repo.check(), "WC201")
 
 
+def test_wc201_raise_and_except_non_exception_class(repo):
+    repo.write(
+        {
+            "app/api.py": dedent(BASE["app/api.py"])
+            + dedent("""
+            class PaymentError:
+                def __init__(self, msg):
+                    self.msg = msg
+
+
+            def charge():
+                raise PaymentError("empty")
+
+
+            def handle():
+                try:
+                    return 1
+                except Plain:
+                    return 0
+        """),
+        }
+    )
+    got = findings_for(repo.check(), "WC201")
+    assert any("`raise` uses `PaymentError`" in f.message for f in got)
+    assert any("`except` uses `Plain`" in f.message for f in got)
+
+
+def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
+    repo.write(
+        {
+            "app/api.py": dedent(BASE["app/api.py"])
+            + dedent("""
+            from ext import ExternalError
+
+
+            class AppError(Exception):
+                pass
+
+
+            class SubError(AppError):
+                pass
+
+
+            class UnknownBaseError(ExternalError):
+                pass
+
+
+            def ok():
+                try:
+                    raise SubError("boom")
+                except (AppError, ValueError):
+                    return 0
+
+
+            def ok_external():
+                try:
+                    raise UnknownBaseError("ext")
+                except UnknownBaseError:
+                    return 0
+        """),
+        }
+    )
+    assert findings_for(repo.check(), "WC201") == []
+
+
 # WC202 ------------------------------------------------------------------------------
 _STORE = """\
 from abc import ABC as AbstractBase, abstractmethod as abstract

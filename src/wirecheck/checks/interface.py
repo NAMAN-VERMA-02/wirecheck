@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -1547,8 +1548,128 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
+def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    for m in ctx.changed_modules():
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or ("raise" not in source and "except" not in source):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        for node, locals_in_scope in _walk_with_locals(tree):
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, locals_in_scope)
+            elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                targets = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                for target in targets:
+                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, locals_in_scope)
+
+
+def _walk_with_locals(tree: ast.Module) -> Iterator[tuple[ast.AST, frozenset[str]]]:
+    """Yield `(node, local_names)` for statements in `tree`, tracking enclosing function locals."""
+
+    def visit(node: ast.AST, locals_in_scope: frozenset[str]) -> Iterator[tuple[ast.AST, frozenset[str]]]:
+        yield node, locals_in_scope
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_locals = set(locals_in_scope)
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+                *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
+            ):
+                fn_locals.add(arg.arg)
+            for child in node.body:
+                for sub in ast.walk(child):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        fn_locals.add(sub.id)
+            next_locals = frozenset(fn_locals)
+            for child in node.body:
+                yield from visit(child, next_locals)
+            return
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child, locals_in_scope)
+
+    yield from visit(tree, frozenset())
+
+
+def _check_exception_target(
+    ctx: CheckContext,
+    m: Module,
+    line: int,
+    kind: str,
+    target: ast.AST,
+    locals_in_scope: frozenset[str],
+) -> Iterator[Finding]:
+    if isinstance(target, ast.Name) and target.id in locals_in_scope:
+        return
+    dotted = _dotted(target)
+    if dotted is None:
+        return
+    ref = ctx.index.resolve_dotted(m, dotted)
+    if ref is None or ref.kind != "class":
+        return
+    if not _is_provably_non_exception(ctx.index, ref.fq):
+        return
+    fix_action = "raise an exception instance" if kind == "raise" else "catch an exception class"
+    yield finding(
+        "WC201",
+        Severity.ERROR,
+        m,
+        line,
+        f"`{kind}` uses `{dotted}`, which does not inherit from `BaseException`",
+        f"Make `{dotted}` inherit from `Exception` (or `BaseException`), or {fix_action}.",
+        ref.fq,
+    )
+
+
+def _is_provably_non_exception(idx: ProjectIndex, fq: str) -> bool:
+    """True when `fq` and all its bases are plain in-project classes with no `BaseException` ancestor."""
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        entry = idx.class_info(current)
+        if entry is None or entry[1].dynamic:
+            return False
+        mod, cls_info = entry
+        for raw_base in cls_info.bases:
+            core = raw_base.split("[")[0]
+            obj = getattr(builtins, core, None)
+            if isinstance(obj, type) and issubclass(obj, BaseException) and core not in mod.top_bound:
+                return False
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind == "builtin":
+                obj = getattr(builtins, base.qual, None)
+                if isinstance(obj, type) and issubclass(obj, BaseException):
+                    return False
+                continue
+            if base.kind == "class":
+                stack.append(base.fq)
+    return True
+
+
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx), bad_click_options(ctx), bad_flask_routes(ctx)),
+    "WC201": lambda ctx: chain(
+        bad_calls(ctx),
+        bad_replace_calls(ctx),
+        bad_click_options(ctx),
+        bad_flask_routes(ctx),
+        bad_non_exception_raise_or_except(ctx),
+    ),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }
