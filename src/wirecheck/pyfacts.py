@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import math
+import ntpath
 import posixpath
 import re
 from collections import Counter
@@ -1760,6 +1761,8 @@ _EXPECTS_RE = re.compile(r"suppress$|raises$|assertRaises")
 _CALL_ERRORS = {"TypeError", "Exception", "BaseException"}
 _FILE_ERRORS = {"FileNotFoundError", "OSError", "IOError"}
 _FILE_ERROR_QUALIFIED = _FILE_ERRORS | {f"builtins.{name}" for name in _FILE_ERRORS}
+_BROAD_FILE_ERRORS = _FILE_ERRORS | {"Exception", "BaseException"}
+_BROAD_FILE_ERROR_QUALIFIED = _BROAD_FILE_ERRORS | {f"builtins.{name}" for name in _BROAD_FILE_ERRORS}
 _PATH_QUALIFIED_CTORS = {
     "pathlib.Path",
     "pathlib.PosixPath",
@@ -1787,6 +1790,10 @@ _TERMINATING_CALLS = {
 }
 
 
+def is_absolute_data_path(path: str) -> bool:
+    return posixpath.isabs(path) or ntpath.isabs(path)
+
+
 def normalise_data_path(raw: str) -> str:
     """Normalize a literal repo-relative file path without turning absolute paths into relative ones."""
     path = raw.replace("\\", "/")
@@ -1796,10 +1803,10 @@ def normalise_data_path(raw: str) -> str:
     return "" if norm == "." else norm
 
 
-def _names_file_error(node: ast.expr | None) -> bool:
-    """True only for built-in FileNotFoundError, OSError, or IOError (not `my_mod.OSError`)."""
+def _names_file_error(node: ast.expr | None, names: Container[str] = _FILE_ERROR_QUALIFIED) -> bool:
+    """True only for known built-in exception names in `names` (not `my_mod.OSError`)."""
     elts = node.elts if isinstance(node, ast.Tuple) else [node]
-    return any(dotted(e) in _FILE_ERROR_QUALIFIED for e in elts if e is not None)
+    return any(dotted(e) in names for e in elts if e is not None)
 
 
 def terminates_scope(stmt: ast.stmt) -> bool:
@@ -1820,6 +1827,13 @@ def _is_read_mode(mode_node: ast.expr | None) -> bool:
         return False
     mode = mode_node.value
     return bool(mode) and not any(c in mode for c in "wax") and ("r" in mode or "U" in mode)
+
+
+def _is_write_mode(mode_node: ast.expr | None) -> bool:
+    if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+        return False
+    mode = mode_node.value
+    return bool(mode) and any(c in mode for c in "wax") and "r" not in mode
 
 
 def _is_repo_path_literal(node: ast.expr | None) -> ast.Constant | None:
@@ -1909,24 +1923,25 @@ def _path_ctor_literal(
     return _is_repo_path_literal(node.args[0])
 
 
-def read_path_literal(
+def _open_or_path_literal(
     node: ast.Call,
+    path_methods: tuple[str, str],
+    mode_ok,
     imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
     shadowed: Container[str] = (),
 ) -> ast.Constant | None:
-    """The literal path with a slash going straight into a read (`open`, `read_text`, `read_bytes`)."""
     if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
         return None
     func = node.func
     if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
         target = _path_ctor_literal(func.value, imports=imports, shadowed=shadowed)
         if target is not None:
-            if func.attr in ("read_text", "read_bytes"):
+            if func.attr in path_methods:
                 return target
             if func.attr == "open":
                 kw = {k.arg: k.value for k in node.keywords}
                 mode_node = node.args[0] if node.args else kw.get("mode")
-                return target if _is_read_mode(mode_node) else None
+                return target if mode_ok(mode_node) else None
     callee = _resolve_open_callee(dotted(func), imports, shadowed)
     if callee:
         kw = {k.arg: k.value for k in node.keywords}
@@ -1935,8 +1950,45 @@ def read_path_literal(
         if target is None:
             return None
         mode_node = node.args[1] if len(node.args) >= 2 else kw.get("mode")
-        return target if _is_read_mode(mode_node) else None
+        return target if mode_ok(mode_node) else None
     return None
+
+
+def read_path_literal(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The literal path with a slash going straight into a read (`open`, `read_text`, `read_bytes`)."""
+    return _open_or_path_literal(node, ("read_text", "read_bytes"), _is_read_mode, imports, shadowed)
+
+
+def write_path_literal(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> ast.Constant | None:
+    """The literal path with a slash created or written (`open(..., 'w'|'a'|'x')`, `write_text`, `write_bytes`)."""
+    return _open_or_path_literal(node, ("write_text", "write_bytes"), _is_write_mode, imports, shadowed)
+
+
+def is_chdir_call(
+    node: ast.Call,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """True for `monkeypatch.chdir(...)` or `os.chdir(...)` (or an unshadowed import alias)."""
+    callee = dotted(node.func)
+    if not callee:
+        return False
+    if callee == "monkeypatch.chdir":
+        return True
+    head = callee.partition(".")[0]
+    if head in shadowed:
+        return False
+    if imports is None:
+        return callee == "os.chdir"
+    return _imported_dotted(callee, imports) == "os.chdir"
 
 
 def _existence_call_path(
@@ -1982,8 +2034,8 @@ def file_existence_guards(
 
 
 def catches_file_error(node: ast.Try) -> bool:
-    """A `try` whose handlers catch FileNotFoundError, OSError, IOError, or a bare `except:`."""
-    return any(h.type is None or _names_file_error(h.type) for h in node.handlers)
+    """A `try` whose handlers catch FileNotFoundError, OSError, IOError, Exception, BaseException, or bare `except:`."""
+    return any(h.type is None or _names_file_error(h.type, _BROAD_FILE_ERROR_QUALIFIED) for h in node.handlers)
 
 
 def _is_contextlib_suppress(

@@ -1325,6 +1325,44 @@ def test_wc203_data_file_internal_separators_and_absolute_path(tmp_path):
     ]
 
 
+def test_wc203_maintainer_followup_cases(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/r.json": '{"ok": true}\n',
+                "app/use.py": (
+                    "import os\n"
+                    "def caught_broad():\n"
+                    "    try:\n"
+                    '        return open("data/r.json").read()\n'
+                    "    except Exception:\n"
+                    "        return None\n"
+                    "def bool_guard():\n"
+                    '    return os.path.exists("data/r.json") and open("data/r.json").read()\n'
+                    "def write_then_read():\n"
+                    '    with open("data/r.json", "w") as h:\n'
+                    '        h.write("x")\n'
+                    '    return open("data/r.json").read()\n'
+                    "def unguarded():\n"
+                    '    return open("data/r.json").read()\n'
+                ),
+                "tests/test_tmp.py": (
+                    "def test_in_tmp(monkeypatch, tmp_path):\n"
+                    "    monkeypatch.chdir(tmp_path)\n"
+                    '    (tmp_path / "data").mkdir()\n'
+                    '    (tmp_path / "data/r.json").write_text("x")\n'
+                    '    return open("data/r.json").read()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/r.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 14, "warning")]
+
+
 # WC201: dataclasses.replace / _replace ----------------------------------------------
 def _replace_use(imports: str, body: str) -> dict:
     return _append("app/api.py", f"{imports}\n\n\ndef bump(p: Point):\n    return {body}\n")

@@ -460,7 +460,6 @@ def test_path_refs_capture_only_unguarded_direct_reads():
         NameUse("data/blob.bin", 26),
         NameUse("data/p_open.json", 27),
         NameUse("data/else_branch.json", 42),
-        NameUse("data/broad_caught.json", 53),
         NameUse("data/scoped.json", 62),
     ]
     assert {"data", "rates", "json"} <= m.string_refs
@@ -666,4 +665,162 @@ def test_path_refs_open_and_os_import_shadowing():
         NameUse("data/codecs_alias.json", 13),
         NameUse("data/shadow_os.json", 30),
         NameUse("data/fake_os.json", 32),
+    ]
+
+
+def test_path_refs_boolop_writes_broad_except_and_chdir():
+    from wirecheck.model import NameUse
+
+    m = parse(
+        """
+        import os
+        from pathlib import Path
+        import pytest
+
+        def broad_except_vs_raises():
+            try:
+                open("data/exc.json").read()
+            except Exception:
+                pass
+            try:
+                open("data/base_exc.json").read()
+            except BaseException:
+                pass
+            with pytest.raises(Exception):
+                open("data/raises_exc.json").read()
+            with pytest.raises(BaseException):
+                open("data/raises_base_exc.json").read()
+
+        def short_circuit():
+            _ = os.path.exists("data/and_ok.json") and open("data/and_ok.json").read()
+            _ = not os.path.exists("data/or_ok.json") or open("data/or_ok.json").read()
+            _ = os.path.exists("data/or_bad.json") or open("data/or_bad.json").read()
+            _ = not os.path.exists("data/and_bad.json") and open("data/and_bad.json").read()
+            _ = os.path.exists("data/and_ok.json") and open("data/and_other.json").read()
+            open("data/and_ok.json").read()
+
+        def write_then_read(flag, items):
+            with open("data/written.json", "w") as h:
+                h.write("x")
+            open("data/written.json").read()
+            Path("data/wt.json").write_text("x")
+            Path("data/wt.json").read_text()
+            if flag:
+                open("data/cond_w.json", "w").write("x")
+            open("data/cond_w.json").read()
+            for _ in items:
+                open("data/loop_w.json", "w").write("x")
+            open("data/loop_w.json").read()
+            try:
+                open("data/try_w.json", "w").write("x")
+            except OSError:
+                pass
+            open("data/try_w.json").read()
+
+        def reader_other_scope():
+            open("data/written.json").read()
+
+        def test_chdir_cases(monkeypatch, tmp_path, flag):
+            open("data/before_chdir.json").read()
+            monkeypatch.chdir(tmp_path)
+            open("data/after_chdir.json").read()
+
+        def after_chdir_other_fn():
+            open("data/after_chdir.json").read()
+
+        def conditional_chdir(flag, tmp_path):
+            if flag:
+                os.chdir(tmp_path)
+            open("data/after_cond_chdir.json").read()
+
+        def shadowed_os_chdir(os, tmp_path):
+            os.chdir(tmp_path)
+            open("data/shadow_chdir.json").read()
+        """
+    )
+    assert m.path_refs == [
+        NameUse("data/raises_exc.json", 16),
+        NameUse("data/raises_base_exc.json", 18),
+        NameUse("data/or_bad.json", 23),
+        NameUse("data/and_bad.json", 24),
+        NameUse("data/and_other.json", 25),
+        NameUse("data/and_ok.json", 26),
+        NameUse("data/cond_w.json", 36),
+        NameUse("data/loop_w.json", 39),
+        NameUse("data/try_w.json", 44),
+        NameUse("data/written.json", 47),
+        NameUse("data/before_chdir.json", 50),
+        NameUse("data/after_chdir.json", 55),
+        NameUse("data/shadow_chdir.json", 64),
+    ]
+
+
+def test_path_refs_cwd_changed_persistence_and_branches():
+    from wirecheck.model import NameUse
+
+    m = parse(
+        """
+        import contextlib
+        import os
+
+        def if_branch(flag, tmp_path):
+            if flag:
+                os.chdir(tmp_path)
+                open("data/in_if.json").read()
+            else:
+                open("data/in_else.json").read()
+            open("data/after_if.json").read()
+            open("/data/abs.json").read()
+
+        def ifexp_branch(flag, tmp_path):
+            _ = (os.chdir(tmp_path) or open("data/ifexp_body.json").read()) if flag else open("data/ifexp_else.json").read()
+            open("data/ifexp_after.json").read()
+
+        def loop_chdir(items, tmp_path):
+            for _ in items:
+                os.chdir(tmp_path)
+            else:
+                open("data/loop_else.json").read()
+            open("data/after_loop.json").read()
+
+        def try_chdir(tmp_path):
+            try:
+                os.chdir(tmp_path)
+            except OSError:
+                open("data/in_try_exc.json").read()
+            open("data/after_try.json").read()
+
+        def try_handler_mutual_exclusion(tmp_path):
+            try:
+                risky()
+            except ValueError:
+                os.chdir(tmp_path)
+            except KeyError:
+                open("data/other_handler.json").read()
+            else:
+                open("data/try_else.json").read()
+            finally:
+                open("data/try_finally.json").read()
+            open("data/after_handler_try.json").read()
+
+        def with_and_boolop_chdir(flag, tmp_path):
+            with contextlib.suppress(OSError):
+                os.chdir(tmp_path)
+            open("data/after_with.json").read()
+
+        def boolop_chdir(flag, tmp_path):
+            _ = flag and os.chdir(tmp_path)
+            open("data/after_boolop.json").read()
+
+        def independent_fn():
+            open("data/independent.json").read()
+        """
+    )
+    assert m.path_refs == [
+        NameUse("data/in_else.json", 10),
+        NameUse("/data/abs.json", 12),
+        NameUse("data/ifexp_else.json", 15),
+        NameUse("data/other_handler.json", 38),
+        NameUse("data/try_else.json", 40),
+        NameUse("data/independent.json", 55),
     ]

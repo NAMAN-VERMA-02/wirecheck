@@ -837,12 +837,32 @@ def test_normalise_data_path_collapses_internal_and_preserves_absolute(raw, expe
     assert pyfacts.normalise_data_path(raw) == expected
 
 
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("/data/r.json", True),
+        (r"C:\data\r.json", True),
+        (r"data\r.json", False),
+        ("data/r.json", False),
+        ("./data/r.json", False),
+    ],
+)
+def test_is_absolute_data_path(path, expected):
+    assert pyfacts.is_absolute_data_path(path) is expected
+
+
 def test_file_error_and_suppress_helpers_are_narrow():
     bare_try = ast.parse("try:\n    pass\nexcept:\n    pass\n").body[0]
     custom_try = ast.parse("try:\n    pass\nexcept my_mod.OSError:\n    pass\n").body[0]
+    custom_exc_try = ast.parse("try:\n    pass\nexcept my_mod.Exception:\n    pass\n").body[0]
+    exc_try = ast.parse("try:\n    pass\nexcept Exception:\n    pass\n").body[0]
+    base_exc_try = ast.parse("try:\n    pass\nexcept builtins.BaseException:\n    pass\n").body[0]
     builtin_try = ast.parse("try:\n    pass\nexcept builtins.FileNotFoundError:\n    pass\n").body[0]
     assert isinstance(bare_try, ast.Try) and pyfacts.catches_file_error(bare_try)
     assert isinstance(custom_try, ast.Try) and not pyfacts.catches_file_error(custom_try)
+    assert isinstance(custom_exc_try, ast.Try) and not pyfacts.catches_file_error(custom_exc_try)
+    assert isinstance(exc_try, ast.Try) and pyfacts.catches_file_error(exc_try)
+    assert isinstance(base_exc_try, ast.Try) and pyfacts.catches_file_error(base_exc_try)
     assert isinstance(builtin_try, ast.Try) and pyfacts.catches_file_error(builtin_try)
 
     custom_with = ast.parse("with my_obj.suppress(FileNotFoundError):\n    pass\n").body[0]
@@ -858,7 +878,11 @@ def test_file_error_and_suppress_helpers_are_narrow():
     assert not pyfacts.suppresses_file_error(direct_with, imports=ctx_import, shadowed={"suppress"})
 
     custom_raises = ast.parse("with pytest.raises(my_mod.OSError):\n    pass\n").body[0]
+    broad_raises = ast.parse("with pytest.raises(Exception):\n    pass\n").body[0]
+    base_raises = ast.parse("with pytest.raises(BaseException):\n    pass\n").body[0]
     assert isinstance(custom_raises, ast.With) and not pyfacts.expects_file_error(custom_raises)
+    assert isinstance(broad_raises, ast.With) and not pyfacts.expects_file_error(broad_raises)
+    assert isinstance(base_raises, ast.With) and not pyfacts.expects_file_error(base_raises)
 
     for bad_raises in (
         "with custom.raises(FileNotFoundError):\n    pass\n",
@@ -1040,6 +1064,44 @@ def test_file_existence_guards_os_imports_and_shadowing():
     assert pyfacts.file_existence_guards(expr('my_os.access("data/r.json", my_os.R_OK)'), imports=[]) == (
         set(),
         set(),
+    )
+
+
+def test_write_path_literal_and_chdir_helpers():
+    def call(src: str) -> ast.Call:
+        node = ast.parse(src, mode="eval").body
+        assert isinstance(node, ast.Call)
+        return node
+
+    path_import = [ImportRef("pathlib", "Path", "Path", 1)]
+    codecs_import = [ImportRef("codecs", None, "codecs", 1)]
+    assert pyfacts.write_path_literal(call('open("data/r.json", "w")'), imports=[]) is not None
+    assert pyfacts.write_path_literal(call('open("data/r.json", "a")'), imports=[]) is not None
+    assert pyfacts.write_path_literal(call('open("data/r.json", "x")'), imports=[]) is not None
+    assert pyfacts.write_path_literal(call('open("data/r.json", mode="wb")'), imports=[]) is not None
+    assert pyfacts.write_path_literal(call('open("data/r.json", "w+")'), imports=[]) is not None
+    assert pyfacts.write_path_literal(call('open("data/r.json", "r")'), imports=[]) is None
+    assert pyfacts.write_path_literal(call('open("data/r.json", "r+")'), imports=[]) is None
+    assert pyfacts.write_path_literal(call('open("data/r.json")'), imports=[]) is None
+    assert pyfacts.write_path_literal(call('open("data/r.json", mode)'), imports=[]) is None
+    assert pyfacts.write_path_literal(call('open("data/r.json", "w")'), imports=[], shadowed={"open"}) is None
+    assert pyfacts.write_path_literal(call('Path("data/r.json").write_text("x")'), imports=path_import) is not None
+    assert pyfacts.write_path_literal(call('Path("data/r.json").write_bytes(b"x")'), imports=path_import) is not None
+    assert pyfacts.write_path_literal(call('Path("data/r.json").open("w")'), imports=path_import) is not None
+    assert pyfacts.write_path_literal(call('Path("data/r.json").open("r")'), imports=path_import) is None
+    assert pyfacts.write_path_literal(call('Path("data/r.json").write_text("x")'), imports=[]) is None
+    assert (
+        pyfacts.write_path_literal(call('codecs.open(filename="data/r.json", mode="w")'), imports=codecs_import)
+        is not None
+    )
+
+    assert pyfacts.is_chdir_call(call("monkeypatch.chdir(tmp_path)"), imports=[], shadowed={"monkeypatch"})
+    assert pyfacts.is_chdir_call(call("os.chdir(tmp_path)"), imports=[ImportRef("os", None, "os", 1)])
+    assert pyfacts.is_chdir_call(call("my_os.chdir(tmp_path)"), imports=[ImportRef("os", None, "my_os", 1)])
+    assert pyfacts.is_chdir_call(call("chdir(tmp_path)"), imports=[ImportRef("os", "chdir", "chdir", 1)])
+    assert not pyfacts.is_chdir_call(call("os.chdir(tmp_path)"), imports=[])
+    assert not pyfacts.is_chdir_call(
+        call("os.chdir(tmp_path)"), imports=[ImportRef("os", None, "os", 1)], shadowed={"os"}
     )
 
 
