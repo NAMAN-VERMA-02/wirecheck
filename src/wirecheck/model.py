@@ -183,6 +183,16 @@ class MemberAccess:
 
 
 @dataclass
+class LenCall:
+    """`len(x)` where the class of `x` is known locally."""
+
+    receiver: str  # as written, e.g. "cart" or "self.cart"
+    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class.
+    type_expr: str
+    line: int
+
+
+@dataclass
 class Marker:
     line: int
     kind: str  # "give-up" | "debugger" | "test-special-case" | "custom-test-env" | "no-cover" | "no-cover-allowed"
@@ -323,6 +333,7 @@ class Module:
     lines: int = 0
     classes: dict[str, ClassInfo] = field(default_factory=dict)
     name_calls: list[NameCall] = field(default_factory=list)
+    len_calls: list[LenCall] = field(default_factory=list)  # `len(x)` where the class of `x` is known
     member_accesses: list[MemberAccess] = field(default_factory=list)
     member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
     markers: list[Marker] = field(default_factory=list)
