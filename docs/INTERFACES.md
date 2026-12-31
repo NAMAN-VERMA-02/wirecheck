@@ -19,7 +19,7 @@ class CheckResult:
     root: Path
     base: str | None            # resolved base revision, None = everything new
     findings: list[Finding]     # sorted by (path, line, rule)
-    files_checked: list[str]    # repo-relative paths of changed .py files
+    files_checked: list[str]    # repo-relative paths of changed .py and .ipynb files
     duration_s: float
     stats: dict                 # free-form counters (modules indexed, cache hits, ...)
     contracts: Conventions      # mined contracts used for this run
@@ -80,4 +80,4 @@ def claude_post_tool_payload(result: CheckResult) -> dict | None: ...
 ```
 
 ## Finding (model.py, exists)
-`Finding(rule, severity, path, line, message, hint, symbol)`; `Severity.ERROR|WARNING|INFO` with `.rank`.
+`Finding(rule, severity, path, line, message, hint, symbol)`, in a notebook also `cell` and `cell_line`; `Severity.ERROR|WARNING|INFO` with `.rank`.

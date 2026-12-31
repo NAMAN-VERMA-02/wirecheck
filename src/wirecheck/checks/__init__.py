@@ -18,6 +18,7 @@ from ..deps import DependencyOracle
 from ..gitdiff import ChangeSet
 from ..index import ProjectIndex
 from ..model import Finding, Module, ParamSpec, Severity, Symbol
+from ..notebook import Notebook
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..history import History
@@ -32,6 +33,7 @@ class CheckContext:
     contracts: Conventions
     deps: DependencyOracle
     base_modules: dict[str, Module | None] = field(default_factory=dict)
+    notebooks: dict[str, Notebook] = field(default_factory=dict)  # the changed ones, by path
     hubs: dict[str, Hub] = field(default_factory=dict)
     history_loader: Callable[[], History | None] | None = None
     touched: set[str] | None = None  # every path the change touches, any file type
@@ -64,6 +66,12 @@ class CheckContext:
             if m.importable or not importable_only:
                 yield m
 
+    def changed_notebooks(self) -> Iterator[Module]:
+        """Changed notebooks as modules, for the rules that make sense there."""
+        for path, nb in self.notebooks.items():
+            if not nb.module.parse_error and not self.is_test_data(path):
+                yield nb.module
+
     def is_test_data(self, path: str) -> bool:
         """Input for a test, such as the cases of a formatter: Python in form, but not code of the project."""
         folder, _, _ = path.rpartition("/")
@@ -74,7 +82,8 @@ class CheckContext:
         return self.index.module_at(f"{folder}/__init__.py") is None
 
     def is_new_line(self, m: Module, line: int) -> bool:
-        return self.changes.is_new_line(m.path, line)
+        nb = self.notebooks.get(m.path)
+        return line in nb.new_lines if nb is not None else self.changes.is_new_line(m.path, line)
 
     def new_symbols(self, m: Module) -> list[Symbol]:
         """Symbols whose qualified name did not exist in the base version of their file."""
@@ -174,6 +183,8 @@ def build_base_modules(index: ProjectIndex, changes: ChangeSet) -> dict[str, Mod
     from ..index import module_name_or_script
 
     for path in set(changes.changed_files) | set(changes.deleted_files):
+        if not path.endswith(".py"):
+            continue
         src = changes.base_sources.get(path)
         if src is None:
             out[path] = None
@@ -217,7 +228,8 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
         if key in seen:
             continue
         seen.add(key)
-        mod = ctx.index.module_at(f.path)
+        nb = ctx.notebooks.get(f.path)
+        mod = nb.module if nb is not None else ctx.index.module_at(f.path)
         if mod is not None:
             sup = mod.suppressions.get(f.line, set())
             if "*" in sup or f.rule in sup or "*" in mod.file_suppressions or f.rule in mod.file_suppressions:
@@ -226,4 +238,8 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
             f.severity = cfg.severity[f.rule]
         out.append(f)
     out.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
+    for f in out:
+        if f.path in ctx.notebooks:  # so far a line of the joined code
+            at = ctx.notebooks[f.path].lines[f.line - 1]
+            f.line, f.cell, f.cell_line = at.file_line, at.cell, at.line
     return out

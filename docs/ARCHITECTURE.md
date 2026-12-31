@@ -126,6 +126,17 @@ One `ast` pass per file. Records:
 * CLI and hook checks can skip building this index when the Git diff contains no Python
   changes or deletions. Report verification still runs on the cross-language diff.
 
+### B2. Notebooks (`notebook.py`)
+* A changed `.ipynb` file becomes one module: its code cells joined, with a map from each line to the cell, the line in
+  the cell and the line in the JSON file. Findings and ignore comments work on that map.
+* Magics and shell lines are taken out. A cell in another language (`%%bash`) or one that does not parse is skipped alone.
+* Added lines come from comparing the code of the base version with the code now. Git's added lines count JSON, where
+  a line gets a comma when another one follows, and `nbstripout` makes git count a different file than the one on disk.
+* A notebook that writes a `.py` file (`%%writefile`) or runs `git clone` is not judged: its imports may find that code.
+* Cells run in any order, so names belong to the whole notebook. `is_sure(name)` tells whether an imported name can only
+  mean that import. WC103 skips the others.
+* Only rules that ask for `changed_notebooks()` see notebooks, for now WC101 and WC103. They are not part of the index.
+
 ### C. Configuration (`config.py`)
 `[tool.wirecheck]` or `.wirecheck.toml`: source roots, extra entry points, rule selection
 and severities, thresholds, `fail_on`.
@@ -141,7 +152,7 @@ and severities, thresholds, `fail_on`.
 
 ### E. Dependency oracle (`deps.py`)
 Standard library, project packages, declared dependencies (PEP 621, Poetry, PDM, uv,
-dependency groups, requirements files, setup.cfg, setup.py, Pipfile, conda), installed
+dependency groups, requirements files, setup.cfg, setup.py, Pipfile, conda, Pixi), installed
 distributions, and an import-name ↔ distribution alias table.
 
 ### F. Contract miner (`conventions.py`)
@@ -150,7 +161,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 * registration hubs (a module that imports at least 80% of its sibling modules),
 * co-change rules from history,
 * test pairing (`x.py` ↔ `test_x.py`),
-* logging vs `print`, bare `except`, import style, naming per kind, docstrings, type hints.
+* logging vs `print`, bare `except`, ignored errors, import style, naming per kind, docstrings, type hints.
 
 `wirecheck contracts` prints all of them with their evidence.
 
@@ -161,18 +172,18 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 | Rule | Default | Fires when |
 | --- | --- | --- |
 | WC100 syntax-error | error | a changed file does not parse (info when it did not parse before the change either) |
-| WC101 unresolved-import | error | `from project.mod import X` where `X` does not exist; `import project.missing` |
+| WC101 unresolved-import | error | `from project.mod import X` where `X` does not exist; `import project.missing`; `mock.patch("project.mod.X")` |
 | WC102 unknown-package | error | a third-party import that is not stdlib, not declared, not installed (warning if installed but undeclared) |
 | WC103 unresolved-module-attribute | error | `mod.X` where `mod` is a project module without `X` |
 | WC104 undefined-name | error | a name used in new code that no visible scope binds and that is not a builtin |
-| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute, or `obj.x = ...` on a property with no setter |
+| WC105 unknown-member | error | `self.x`, `obj.x` or `self.dep.x` where the receiver's project class (with its project bases) has no such method or attribute, `super().x` where the only base class has none, or `obj.x = ...` on a property with no setter |
 
 **Interface (WC2xx)**
 
 | Rule | Default | Fires when |
 | --- | --- | --- |
 | WC201 bad-call | error | a new call to a project function, method or class passes an unknown keyword, too many positional arguments, or misses a required one |
-| WC202 broken-caller | error | a changed signature makes an existing, unchanged call site invalid |
+| WC202 broken-caller | error | a changed signature, or a change to or from `async def`, makes an existing, unchanged call site invalid |
 | WC203 dangling-reference | error | a symbol removed or renamed by the change is still imported or called somewhere else, or listed in the `__all__` of its module |
 
 **Wiring (WC3xx)**
@@ -191,9 +202,9 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 
 | Rule | Default | Fires when |
 | --- | --- | --- |
-| WC401 placeholder-implementation | error | a new non-abstract function whose body is only `pass`, `...`, a docstring, or `raise NotImplementedError`, or an existing one the change gutted to such a body |
+| WC401 placeholder-implementation | error | a new non-abstract function whose body is only `pass`, `...`, a docstring, or `raise NotImplementedError`, or an existing one the change gutted to such a body; a real body (5 or more statements) that became a single `return` of a constant is a warning |
 | WC402 give-up-marker | warning | new comments or strings such as `TODO`, `FIXME`, "in a real implementation", "for simplicity", "placeholder", "mock data" |
-| WC403 test-weakened | error | the change adds a skip or xfail (also via `pytestmark`), removes assertions from a test, or deletes a test function |
+| WC403 test-weakened | error | the change adds a skip or xfail (also via `pytestmark`), removes assertions from a test, or deletes a test function; a new test without an assertion is info, one that hides a test with the same name is a warning |
 | WC404 test-special-casing | error | new library code that branches on being under test (`PYTEST_CURRENT_TEST`, `"pytest" in sys.modules`, …) |
 
 **Style (WC5xx, optional)**
@@ -202,7 +213,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 | --- | --- | --- |
 | WC501 naming-drift | warning | a new name breaks the mined naming style for its kind |
 | WC502 print-in-logging-codebase | warning | new `print()` in library code of a project that logs |
-| WC503 bare-except-drift | warning | new bare `except:` where the project avoids them |
+| WC503 bare-except-drift | warning | new bare `except:`, or broad `except` that does nothing, where the project avoids them |
 | WC504 import-style-drift | info | relative vs absolute import against the project's habit |
 | WC505 missing-test | warning | a new module without its paired test where the project pairs them |
 | WC506 docstring-drift | off | new public function without a docstring where the project documents |
@@ -218,8 +229,8 @@ With Git available, only the final diff supplies evidence for changed code.
 
 | Rule | Default | Fires when |
 | --- | --- | --- |
-| WC601 unbacked-claim | warning | the expected change is absent or the most recent test run predates an edit |
-| WC602 contradicted-claim | error | the report conflicts with a test result, a task with no recognized test run, a broken caller or a new package in a requirements file |
+| WC601 unbacked-claim | warning | the expected change is absent or the most recent test, ruff or mypy run predates an edit |
+| WC602 contradicted-claim | error | the report conflicts with a test, ruff or mypy result, a task with no recognized run of them, a broken caller or a new package in a requirements file |
 
 `CheckResult.claim_verdicts` carries the evidence for each claim. Text, Markdown and
 JSON expose those verdicts independently of the findings that set the exit code.

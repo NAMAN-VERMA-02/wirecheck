@@ -44,6 +44,71 @@ def repo(tmp_path):
 
 
 # WC301 ------------------------------------------------------------------------------
+def test_wc301_unused_added_parameter(tmp_path):
+    path = "app/core.py"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", path: "def load(url, legacy=False):\n    return get(url)\n"})
+        .commit()
+    )
+    repo.write({path: "def load(url, legacy=False, *,\n         retries=3):\n    return get(url)\n"})
+    (f,) = findings_for(repo.check(), "WC301")
+    assert (f.path, f.line, f.symbol, f.severity.value) == (path, 2, "load", "info")
+    assert "`retries`" in f.message and "legacy" not in f.message
+
+
+@pytest.mark.parametrize(
+    ("prefix", "new_body"),
+    [
+        ("def load", "return get(url, retries)"),
+        ("async def load", "return get(url, **locals())"),
+        ("def load", "retries += 1\n    return get(url)"),
+        ("def load", "return lambda: get(url, retries)"),
+        ("def load", "pass"),
+        ("def load", "..."),
+        ("def load", "raise NotImplementedError"),
+        ("def _load", "return get(url)"),
+        ("@register()\ndef load", "return get(url)"),
+        ("@abstractmethod\ndef load", "return get(url)"),
+    ],
+)
+def test_wc301_added_parameter_near_misses(tmp_path, prefix, new_body):
+    path = "app/core.py"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", path: f"{prefix}(url):\n    return get(url)\n"}).commit()
+    repo.write({path: f"{prefix}(url, retries=3):\n    {new_body}\n"})
+    assert not findings_for(repo.check(), "WC301")
+
+
+def test_wc301_added_variadic_parameters_and_method_overrides(tmp_path):
+    path = "app/core.py"
+    source = """\
+        class Base:
+            def load(self, url):
+                return get(url)
+
+        class Client(Base):
+            def load(self, url):
+                return get(url)
+
+            def save(self, data):
+                return put(data)
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", path: source}).commit()
+    client = source.index("class Client")
+    repo.write(
+        {
+            path: source[:client]
+            + source[client:]
+            .replace("load(self, url)", "load(self, url, retries=3)")
+            .replace("save(self, data)", "save(self, data, /, *extras, _ignored=None, **options)")
+        }
+    )
+    findings = findings_for(repo.check(), "WC301")
+    assert len(findings) == 2
+    assert {f.symbol for f in findings} == {"Client.save"}
+    assert {f.message.split("`")[1] for f in findings} == {"extras", "options"}
+
+
 def test_wc301_new_function_nobody_calls(repo):
     repo.write({"app/core.py": dedent(BASE["app/core.py"]) + "\n\ndef send_invoice(order):\n    return order\n"})
     (f,) = findings_for(repo.check(), "WC301")
@@ -239,6 +304,27 @@ def test_wc302_silent_when_named_as_slash_handler_in_yaml_or_json(repo, config_p
     assert not findings_for(res, "WC301")
 
 
+@pytest.mark.parametrize(
+    "config_path, config_body",
+    [
+        ("deploy/app-worker.service", "[Service]\nExecStart=/usr/bin/python -m app.worker\n"),
+        ("deploy/app-worker.timer", "[Timer]\nUnit=app-worker.service\nExecStart=/usr/bin/python -m app.worker\n"),
+        ("crontab", "*/5 * * * * /usr/bin/python -m app.worker\n"),
+    ],
+)
+def test_wc302_silent_when_a_unit_or_crontab_starts_the_module(repo, config_path, config_body):
+    repo.write(
+        {
+            config_path: config_body,
+            "app/worker.py": "def run():\n    return 1\n",
+            "app/orphan.py": "def lost():\n    return 2\n",
+        }
+    )
+    reported = {f.path for f in findings_for(repo.check(), "WC302")}
+    assert "app/worker.py" not in reported
+    assert "app/orphan.py" in reported
+
+
 def test_wc302_still_reports_when_yaml_only_has_docs_path_or_url(repo):
     from wirecheck.config import load_config
     from wirecheck.index import build_index
@@ -279,6 +365,92 @@ def test_wc303_silent_once_registered(repo):
     assert not findings_for(repo.check(), "WC303")
 
 
+def test_wc303_silent_for_route_different_methods_and_kwargs(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.route("/c", methods=["GET"])
+                def get_c():
+                    return "get"
+
+                @app.route("/c", methods=["POST"])
+                def post_c():
+                    return "post"
+
+                @app.get("/h", host="a.example.com")
+                def h_a():
+                    return "a"
+
+                @app.get("/h", host="b.example.com")
+                def h_b():
+                    return "b"
+
+                @app.get("/v")
+                @version(1)
+                def v1():
+                    return "1"
+
+                @app.get("/v")
+                @version(2)
+                def v2():
+                    return "2"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_silent_for_branches_factories_reassignment_and_non_router(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                if True:
+                    @app.get("/branch")
+                    def branch_a():
+                        return "a"
+                else:
+                    @app.get("/branch")
+                    def branch_b():
+                        return "b"
+
+                def factory_one():
+                    app = FastAPI()
+                    @app.get("/f")
+                    def f1():
+                        return 1
+
+                def factory_two():
+                    app = FastAPI()
+                    @app.get("/f")
+                    def f2():
+                        return 2
+
+                app = FastAPI()
+                @app.get("/reassigned")
+                def r1():
+                    return 1
+
+                app = FastAPI()
+                @app.get("/reassigned")
+                def r2():
+                    return 2
+
+                cli = CustomCli()
+                @cli.get("/cmd")
+                def c1():
+                    return 1
+
+                @cli.get("/cmd")
+                def c2():
+                    return 2
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
 # WC304 ------------------------------------------------------------------------------
 def test_wc304_co_change_partner_missed(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": "A = 0\n", "app/schema.py": "S = 0\n"})
@@ -302,6 +474,158 @@ def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
         short.write({"m.py": f"A = {i}\n", "s.py": f"S = {i}\n"}).commit(f"c{i}")
     short.write({"m.py": "A = 9\n"})
     assert not findings_for(short.check(), "WC304")
+
+
+@pytest.mark.parametrize("template_name", [".env.example", ".env.sample", ".env.template"])
+def test_wc304_new_env_var_missing_from_env_template(tmp_path, template_name):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                template_name: "DATABASE_URL=postgres://localhost/app\n",
+                "app/__init__.py": "",
+                "app/billing.py": "import os\n\ndef db_url():\n    return os.environ['DATABASE_URL']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/billing.py": (
+                "import os\n\n"
+                "def db_url():\n"
+                "    return os.environ['DATABASE_URL']\n\n"
+                "def stripe_key():\n"
+                "    return os.environ['STRIPE_KEY']\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC304")
+    assert f.path == "app/billing.py"
+    assert f.line == 7
+    assert f.symbol == "STRIPE_KEY"
+    assert "STRIPE_KEY" in f.message and template_name in f.message
+    assert template_name in f.hint
+
+
+def test_wc304_detects_from_os_import_environ(tmp_path):
+    repo = Repo(tmp_path).write({".env.example": "APP_ENV=dev\n", "app/__init__.py": "", "app/cfg.py": ""}).commit()
+    repo.write({"app/cfg.py": "from os import environ as env\n\nSECRET = env['API_SECRET']\n"})
+    (f,) = findings_for(repo.check(), "WC304")
+    assert f.symbol == "API_SECRET" and f.line == 3
+
+
+def test_wc304_env_var_near_misses_stay_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                ".env.example": "DATABASE_URL=postgres://localhost/app\nexport REDIS_URL=redis://localhost\n# OPTIONAL_TOKEN=\n",
+                "app/__init__.py": "",
+                "app/cfg.py": "import os\n\nLEGACY = os.environ['LEGACY_UNDOCUMENTED']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/cfg.py": (
+                "import contextlib\n"
+                "import os\n\n"
+                "LEGACY = os.environ['LEGACY_UNDOCUMENTED']\n"
+                "DB = os.environ['DATABASE_URL']\n"
+                "REDIS = os.environ['REDIS_URL']\n"
+                "OPT = os.environ['OPTIONAL_TOKEN']\n"
+                "SOFT1 = os.environ.get('MISSING_SOFT')\n"
+                "SOFT2 = os.getenv('MISSING_GETENV')\n"
+                "HOME = os.environ['HOME']\n"
+                "PATH = os.environ['PATH']\n"
+                "CI = os.environ['CI']\n"
+                "GH = os.environ['GITHUB_ACTIONS']\n"
+                "if 'GUARDED_KEY' in os.environ:\n"
+                "    G1 = os.environ['GUARDED_KEY']\n"
+                "G2 = os.environ['INLINE_GUARD'] if 'INLINE_GUARD' in os.environ else ''\n"
+                "OK = 'AND_GUARD' in os.environ and os.environ['AND_GUARD']\n"
+                "if os.environ.get('GET_GUARD'):\n"
+                "    G_GET = os.environ['GET_GUARD']\n"
+                "with contextlib.suppress(KeyError):\n"
+                "    G_SUPPRESS = os.environ['SUPPRESS_GUARD']\n"
+                "def early_return():\n"
+                "    if 'EARLY_GUARD' not in os.environ:\n"
+                "        return None\n"
+                "    return os.environ['EARLY_GUARD']\n"
+                "try:\n"
+                "    G3 = os.environ['TRY_GUARD']\n"
+                "except KeyError:\n"
+                "    G3 = ''\n"
+                "os.environ['MODE'] = 'x'\n"
+                "MODE = os.environ['MODE']\n"
+                "os.environ.setdefault('MODE2', 'y')\n"
+                "MODE2 = os.environ['MODE2']\n"
+                "os.environ['WRITTEN_KEY'] = '1'\n"
+                "del os.environ['WRITTEN_KEY']\n"
+                "def dyn(name):\n"
+                "    return os.environ[name]\n"
+            ),
+            "tests/test_cfg.py": "import os\n\ndef test_env():\n    return os.environ['TEST_ONLY_SECRET']\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_env_template_with_utf8_bom(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write({".env.example": "\ufeffFIRST_KEY=abc\nSECOND_KEY=xyz\n", "app/__init__.py": "", "app/cfg.py": ""})
+        .commit()
+    )
+    repo.write({"app/cfg.py": "import os\n\nKEY = os.environ['FIRST_KEY']\n"})
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_silent_when_set_via_update_or_ior(tmp_path):
+    repo = Repo(tmp_path).write({".env.example": "APP_ENV=dev\n", "app/__init__.py": "", "app/cfg.py": ""}).commit()
+    repo.write(
+        {
+            "app/cfg.py": (
+                "import os\n\n"
+                "os.environ.update({'UPD_DICT': '1'})\n"
+                "A = os.environ['UPD_DICT']\n"
+                "os.environ.update(UPD_KW='2')\n"
+                "B = os.environ['UPD_KW']\n"
+                "os.environ |= {'IOR_KEY': '3'}\n"
+                "C = os.environ['IOR_KEY']\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_silent_when_env_read_moved_across_files(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                ".env.example": "APP_ENV=dev\n",
+                "app/__init__.py": "",
+                "app/old.py": "import os\n\nLEGACY = os.environ['MOVED_KEY']\n",
+                "app/new.py": "import os\n",
+            }
+        )
+        .commit()
+    )
+    repo.write(
+        {
+            "app/old.py": "import os\n",
+            "app/new.py": "import os\n\nLEGACY = os.environ['MOVED_KEY']\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_silent_without_env_template_file(repo):
+    repo.write({"app/core.py": "import os\n\nKEY = os.environ['STRIPE_KEY']\n"})
+    assert not findings_for(repo.check(), "WC304")
 
 
 # WC305 ------------------------------------------------------------------------------
@@ -346,6 +670,28 @@ def sum_prices(rows):
     assert "app.core.total" in f.hint and "app/core.py" in f.message
 
 
+def test_wc306_two_new_helpers(repo):
+    helper = """
+        def slug(text):
+            text = text.strip()
+            words = text.lower().split()
+            return "-".join(words)
+    """
+    repo.write({"app/b.py": helper, "app/a.py": helper})
+    (f,) = findings_for(repo.check(), "WC306")
+    assert f.path == "app/b.py" and "app/a.py:1" in f.message and "app.a.slug" in f.hint
+
+
+def test_wc306_new_helpers_with_different_logic(repo):
+    repo.write(
+        {
+            "app/a.py": "def clean(s):\n    s = s.strip()\n    s = s.lower()\n    return s\n",
+            "app/b.py": "def clean(s):\n    s = s.strip()\n    s = s.upper()\n    return s\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC306")
+
+
 def test_wc307_reinvented_helper(repo):
     repo.write(
         {
@@ -377,3 +723,71 @@ def test_wc303_silent_for_private_or_directly_used_helper(repo):
         }
     )
     assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_duplicate_route_same_method_and_path(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/cart")
+                def cart():
+                    return "cart"
+
+                @app.get("/cart")
+                def show_cart():
+                    return "show_cart"
+            """),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "show_cart" in f.message and "cart" in f.message
+
+
+def test_wc303_silent_for_different_methods_or_non_string_path(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                CART_PATH = "/cart"
+
+                @app.get("/cart")
+                def get_cart():
+                    return "get"
+
+                @app.post("/cart")
+                def post_cart():
+                    return "post"
+
+                @app.get(CART_PATH)
+                def dynamic_cart():
+                    return "dyn"
+
+                @app.get(CART_PATH)
+                def dynamic_cart_2():
+                    return "dyn2"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_old_duplicate_route_stays_silent_when_the_function_line_changes(repo):
+    routes = '@app.get("/cart")\ndef cart(): ...\n\n\n@app.get("/cart")\ndef show_cart(): ...\n'
+    repo.write({"app/web.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n" + routes}).commit("old duplicate")
+    repo.write({"app/web.py": (repo.root / "app/web.py").read_text().replace("def show_cart()", "def show_cart(q)")})
+    assert not findings_for(repo.check(), "WC303")
+
+
+@pytest.mark.parametrize("body", ["return vars()", "del retries\n    return url"])
+def test_wc301_a_parameter_that_is_used_or_dropped_on_purpose_is_silent(repo, body):
+    repo.write({"app/net.py": "def load(url):\n    return url\n"}).commit()
+    repo.write({"app/net.py": f"def load(url, retries=3):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC301")
+
+
+def test_wc301_a_parameter_that_a_subclass_reads_is_silent(repo):
+    code = "class Base:\n    def go(self, a{0}):\n        return a\n\n\nclass Sub(Base):\n    def go(self, a{0}):\n        return a{1}\n"
+    repo.write({"app/net.py": code.format("", "")}).commit()
+    repo.write({"app/net.py": code.format(", b=1", " + b")})
+    assert not findings_for(repo.check(), "WC301")

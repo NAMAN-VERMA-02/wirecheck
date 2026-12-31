@@ -128,6 +128,16 @@ def test_cache_round_trip_preserves_every_fact(tmp_path):
         assert second.modules[name] == mod
 
 
+def test_cache_round_trip_preserves_none_result_uses(tmp_path):
+    source = "def save(): print(5)\nsaved = save()\nsaved.id\n"
+    first = make(tmp_path, {"m.py": source}, use_cache=True)
+    first.save_cache()
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    (call,) = [nc.call for nc in second.modules["m"].name_calls if nc.callee == "save"]
+    assert second.stats["parsed"] == 0
+    assert call.none_result_uses == [("attribute", 3)]
+
+
 def test_cache_keeps_modules_not_serialized_copies(tmp_path):
     first = make(tmp_path, FILES, use_cache=True)
     assert first._parse_used
@@ -328,3 +338,50 @@ def test_is_ignored_avoids_newline_delimited_stdin(tmp_path, monkeypatch):
     assert "-z" in cmd
     assert "\n" not in stdin_data
     assert stdin_data == "pkg/ignored.py\0pkg/other.py"
+
+
+def test_path_refs_cache_parity_and_schema_invalidation(tmp_path):
+    files = {"a.py": 'def load():\n    return open("data/rates.json").read()\n'}
+    first = make(tmp_path, files, use_cache=True)
+    first.save_cache()
+    raw = json.loads(index_mod._cache_path(tmp_path).read_text(encoding="utf-8"))
+    assert raw["schema"] == index_mod._CACHE_SCHEMA
+    for entry in raw["files"].values():
+        assert entry["path_refs"] == [["data/rates.json", 2]]
+
+    second = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert second.stats["parsed"] == 0
+    assert second.modules["a"].path_refs == first.modules["a"].path_refs
+
+    # An older cache schema must be invalidated and re-parsed.
+    raw["schema"] = index_mod._CACHE_SCHEMA - 1
+    index_mod._cache_path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
+    third = build_index(tmp_path, Config(root=tmp_path), use_cache=True)
+    assert third.stats["parsed"] == 1
+    assert third.modules["a"].path_refs == first.modules["a"].path_refs
+
+
+def test_old_cache_schema_is_ignored(tmp_path):
+    (tmp_path / "a.py").write_text("VALUE = 42\n")
+
+    cache = index_mod._cache_path(tmp_path)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps(
+            {
+                "schema": 55,
+                "version": __version__,
+                "files": {},
+            }
+        )
+    )
+
+    result = build_index(
+        tmp_path,
+        Config(root=tmp_path),
+        use_cache=True,
+    )
+
+    assert result.stats["parsed"] == 1
+    assert result.stats["cache_hits"] == 0
+    assert result.modules["a"].symbols["VALUE"]

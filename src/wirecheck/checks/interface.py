@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
+import io
+import re
+import tokenize
+from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
+from pathlib import PurePosixPath
 
-from ..index import ProjectIndex, Ref, _signature_trusted
-from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from .. import gitdiff
+from ..index import _DICT_BASES, _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
+from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
+from ..pyfacts import _expects_raise, _walk_own, annotation_type, dotted, local_types, normalise_data_path
+from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
+from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
 @dataclass
@@ -21,14 +32,56 @@ class Target:
     mode: str  # "call" | "fields" | "dict" | "none"
     sym: Symbol | None
     fq: str  # identity used to match changed definitions
+    via_instance: bool = False
+    is_method: bool = False
+
+
+_BUILTIN_SPECS = {
+    "len": ParamSpec(
+        positional=["obj"],
+        n_required=1,
+        posonly=1,
+    ),
+    "isinstance": ParamSpec(
+        positional=["obj", "classinfo"],
+        n_required=2,
+        posonly=2,
+    ),
+    "getattr": ParamSpec(
+        positional=["obj", "name", "default"],
+        n_required=2,
+        posonly=3,
+    ),
+    "sorted": ParamSpec(
+        positional=["iterable"],
+        n_required=1,
+        posonly=1,
+        kwonly=["key", "reverse"],
+    ),
+}
 
 
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
-    if sym is None or sym.params is None or not _signature_trusted(sym):
+    if sym is None or sym.params is None or not _signature_trusted(sym, mod):
         return None
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
+
+
+def _module_lambda_target(idx: ProjectIndex, m: Module, name: str, call: CallSite) -> Target | None:
+    spec = m.module_lambdas[name]
+    sym = m.symbols.get(name)
+    if spec is None or sym is None or call.line <= sym.end_line:
+        return None
+    if (
+        m.has_star_import
+        or m.referenced_names & {"exec", "globals", "locals", "setattr", "vars"}
+        or _uses_module_registry(m)
+        or {name, "__code__", "__defaults__", "__kwdefaults__"} & idx.foreign_attr_stores
+    ):
+        return None
+    return Target(name, spec, False, "call", sym, f"{m.name}.{name}")
 
 
 def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
@@ -47,6 +100,10 @@ def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     return Target(info.name, spec, False, mode, mod.symbols.get(info.name), ref.fq)
 
 
+def _skip_first(kind: str, via_instance: bool) -> bool:
+    return kind == "class" or (kind == "instance" and via_instance)
+
+
 def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bool) -> Target | None:
     got = idx.method_spec(class_fq, name)
     if got is None:
@@ -54,9 +111,33 @@ def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bo
     owner, spec, kind, sym = got
     if kind == "property":
         return None
-    skip = kind == "class" or (kind == "instance" and via_instance)
+    skip = _skip_first(kind, via_instance)
     owner_name = owner.rsplit(".", 1)[-1]
-    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}")
+    return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}", via_instance, True)
+
+
+def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
+    """What `super().__init__(...)` runs, when the one base class and its constructor are known."""
+    name = acc.type_expr.removeprefix("@super:")
+    init = m.symbols.get(f"{name}.__init__")
+    if init is None or not init.line <= acc.line <= init.end_line:
+        return None  # `__new__` or a classmethod passes the object itself as the first argument
+    base = idx.super_class(m, name)
+    if base is None:
+        return None
+    for fq in (base, *_ancestors(idx, base)):
+        mod, info = idx.class_info(fq)  # type: ignore[misc]
+        if any(imp.alias == info.name for imp in mod.imports):
+            return None  # a fallback for a failed import: the imported class may be the one that runs
+        if "__init__" in info.methods:
+            break
+        if "__init__" in info.class_attrs or len(idx.class_bases(fq)) > 1:
+            return None  # made at run time, or the order of several bases decides which one runs
+        if any(b.split("[")[0].endswith("Protocol") for b in info.bases):
+            return None  # Python gives a protocol an `__init__` that accepts anything
+    mod, info = idx.class_info(base)  # type: ignore[misc]
+    target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    return replace(target, label=f"{target.label}.__init__") if target is not None else None
 
 
 def resolve_name_call(idx: ProjectIndex, m: Module, callee: str) -> Target | None:
@@ -98,11 +179,38 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for nc in m.name_calls:
         if not nc.call.checkable:
             continue
-        target = resolve_name_call(idx, m, nc.callee)
+
+        if nc.callee in m.module_lambdas:
+            target = _module_lambda_target(idx, m, nc.callee, nc.call)
+        else:
+            target = resolve_name_call(idx, m, nc.callee)
+
+        if (
+            target is None
+            and m.language == "python"
+            and nc.callee in _BUILTIN_SPECS
+            and nc.callee not in m.bound_names
+            and not m.has_star_import
+        ):
+            target = Target(
+                label=nc.callee,
+                spec=_BUILTIN_SPECS[nc.callee],
+                skip_first=False,
+                mode="call",
+                sym=None,
+                fq=f"builtins.{nc.callee}",
+            )
+
         if target is not None:
             yield nc.call, target
+
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
+            continue
+        if acc.attr == "__init__" and acc.type_expr.startswith("@super:"):
+            target = _super_init_target(idx, m, acc)
+            if target is not None:
+                yield acc.call, target
             continue
         cls = idx.resolve_type(m, acc.type_expr)
         if cls is None:
@@ -112,9 +220,123 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
             yield acc.call, target
 
 
-def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: new calls to project callables with arguments they do not accept."""
+def _none_result_misuses(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: calls whose known-None result is newly used as an attribute, subscript or iterable."""
+    idx = ctx.index
+    usage_names = {
+        "attribute": "attribute access",
+        "subscript": "subscripting",
+        "iteration": "iteration",
+    }
     for m in ctx.changed_modules():
+        if m.is_test:
+            continue  # the function may be patched, and a wrong use fails the test itself
+        for call, target in _call_targets(ctx, m):
+            sym = target.sym
+            if sym is None or not sym.returns_only_none or (sym.kind != "function" and not target.is_method):
+                continue
+            if sym.name in idx.foreign_attr_stores:
+                continue
+            if target.is_method:
+                owner, _, name = target.fq.rpartition(".")
+                overridden = False
+                for child in idx.descendants(owner):
+                    child_info = idx.class_info(child)
+                    if child_info is not None and name in child_info[1].own_members():
+                        overridden = True
+                        break
+                if overridden:
+                    continue
+            for kind, line in call.none_result_uses:
+                if ctx.is_new_line(m, line):
+                    usage = usage_names[kind]
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        line,
+                        f"`{target.label}(...)` returns None; its result is used for {usage}",
+                        f"{signature_hint(target.label, _display_spec(target), sym)}. "
+                        "Use a value that supports this operation, or make the function return one.",
+                        target.fq,
+                    )
+
+
+def _uses_module_registry(m: Module) -> bool:
+    # A read can be followed by a write through an alias, or by changing a module's __class__.
+    return "modules" in m.referenced_names or any(imp.module == "sys" and imp.name == "modules" for imp in m.imports)
+
+
+def _known_module_call(idx: ProjectIndex, m: Module, callee: str, imp: ImportRef) -> Module | None:
+    """Resolve a directly imported module without guessing about package attributes."""
+    ref = idx.resolve_dotted(m, callee)
+    if ref is None or ref.kind != "module":
+        return None
+    edge_count = 0
+    if imp.name is not None:
+        if callee != imp.alias or ref.fq != f"{imp.module}.{imp.name}":
+            return None
+        edge_count = 1
+    elif "." in callee:
+        if imp.alias != imp.module or not (callee == imp.module or imp.module.startswith(callee + ".")):
+            return None
+        edge_count = callee.count(".")
+
+    parts = ref.fq.split(".")
+    for depth in range(1, len(parts) + 1):
+        mod = idx.modules.get(".".join(parts[:depth]))
+        if mod is None:  # namespace package
+            continue
+        if mod.parse_error or _uses_module_registry(mod) or mod.referenced_names & {"globals", "setattr"}:
+            return None
+        if len(parts) - edge_count <= depth < len(parts):
+            member = parts[depth]
+            if (
+                mod.has_module_getattr
+                or mod.has_star_import
+                or member in mod.top_bound
+                or member in idx.foreign_attr_stores
+            ):
+                return None
+    return idx.modules[ref.fq]
+
+
+def _calls_to_modules(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    if m.language != "python" or m.has_star_import or _uses_module_registry(m):
+        return
+    idx = ctx.index
+    base = ctx.base_modules.get(m.path)
+    for nc in m.name_calls:
+        call = nc.call
+        if call.expects_error:
+            continue
+        root = nc.callee.split(".", 1)[0]
+        imp = idx._import_binding(m, root)
+        if imp is None or imp.in_function or imp.type_checking or imp.in_try:
+            continue
+        if not ctx.changes.touches(m.path, call.line, call.end_line or call.line):
+            old = idx._import_binding(base, root) if base is not None else None
+            if old is not None and (old.module, old.name, old.alias) == (imp.module, imp.name, imp.alias):
+                continue
+        target = _known_module_call(idx, m, nc.callee, imp)
+        if target is not None:
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{nc.callee}` is the project module `{target.name}`, which is not callable",
+                f"Import a callable from `{target.name}` ({target.path}), or call one of its members explicitly.",
+                target.name,
+            )
+
+
+def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: calls to modules or calls with incompatible arguments."""
+    yield from _none_result_misuses(ctx)
+    yield from methods_without_self(ctx)
+    for m in ctx.changed_modules():
+        yield from _calls_to_modules(ctx, m)
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
                 continue
@@ -131,15 +353,327 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
 
 
-def _is_dataclasses_replace(m: Module, callee: str) -> bool:
-    """`callee` names `dataclasses.replace` through this module's imports."""
-    head, _, rest = callee.partition(".")
+# Click decorators that do not add a parameter we would have to work out.
+_CLICK_PLAIN = {"argument", "confirmation_option", "help_option", "pass_context", "pass_obj", "version_option"}
+
+
+def _click_names(tree: ast.Module) -> dict[str, str]:
+    """Local name -> what it is in click ("" for the module itself)."""
+    out: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out.update({a.asname or a.name: "" for a in node.names if a.name == "click"})
+        elif isinstance(node, ast.ImportFrom) and node.module == "click" and not node.level:
+            out.update({a.asname or a.name: a.name for a in node.names})
+    return out
+
+
+def _click_member(node: ast.expr, names: dict[str, str]) -> str:
+    """ "option" for `click.option(...)` or an imported `option(...)`; "" when it is not click's."""
+    func = node.func if isinstance(node, ast.Call) else node
+    if isinstance(func, ast.Name):
+        return names.get(func.id, "")
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and names.get(func.value.id) == "":
+        return func.attr
+    return ""
+
+
+def _click_parameter(call: ast.Call) -> str | None:
+    """The keyword click passes for this option, following `click.Option`; None when unknown or not passed."""
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    if None in keywords or "cls" in keywords:
+        return None
+    expose = keywords.get("expose_value")
+    if expose is not None and not (isinstance(expose, ast.Constant) and expose.value is True):
+        return None
+    decls: list[str] = []
+    for arg in call.args:
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        decls.append(arg.value)
+    for decl in decls:
+        if decl.isidentifier():
+            return decl
+    flags: list[tuple[int, str]] = []  # (prefix length, name)
+    for decl in decls:
+        first = decl.split(";" if decl.startswith("/") else "/", 1)[0].rstrip()
+        if not first or first[0].isalnum():
+            return None
+        width = 2 if first[1:2] == first[0] else 1
+        flags.append((width, first[width:]))
+    if not flags:
+        return None
+    # The longest prefix wins, then the first one written: `--from --since` gives `from`.
+    name = max(flags, key=lambda flag: flag[0])[1].replace("-", "_").lower()
+    return name if name.isidentifier() else None
+
+
+def bad_click_options(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a click option whose name the command function does not accept, so every call fails."""
+    if ctx.index.resolve("click") is not None:
+        return  # a project module called `click`
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or "click" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        names = _click_names(tree)
+        if not names:
+            continue
+        functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
+        groups: set[str] = set()
+        for node in sorted(functions, key=lambda n: n.lineno):
+            options: list[ast.Call] = []
+            kind = ""
+            for deco in node.decorator_list:
+                member = _click_member(deco, names)
+                func = deco.func if isinstance(deco, ast.Call) else deco
+                if (
+                    not member
+                    and isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in groups
+                    and func.attr in ("command", "group")
+                ):
+                    member = func.attr
+                if member in ("command", "group"):
+                    if isinstance(deco, ast.Call) and any(kw.arg in (None, "cls") for kw in deco.keywords):
+                        break
+                    kind = member
+                elif member == "option" and isinstance(deco, ast.Call):
+                    options.append(deco)
+                elif member not in _CLICK_PLAIN:
+                    break  # an unknown decorator may add or remove arguments
+            else:
+                if kind == "group":
+                    groups.add(node.name)
+                if not kind or node.args.kwarg is not None:
+                    continue
+                accepted = [a.arg for a in (*node.args.args, *node.args.kwonlyargs)]
+                signature = range(node.lineno, node.body[0].lineno)
+                for option in options:
+                    name = _click_parameter(option)
+                    lines = [*range(option.lineno, (option.end_lineno or option.lineno) + 1), *signature]
+                    if name is None or name in accepted or not any(ctx.is_new_line(m, n) for n in lines):
+                        continue
+                    close = did_you_mean(name, accepted)
+                    hint = f"Add a `{name}` parameter to `{node.name}`, or name it in the option."
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        option.lineno,
+                        f"click passes `{name}` to `{node.name}`, which has no such parameter",
+                        f"{close} {hint}" if close else hint,
+                        f"{m.name}.{node.name}",
+                    )
+
+
+_ROUTE_METHODS = {"route", "get", "post", "put", "delete", "patch"}
+_PATH_NAME = re.compile(r"<(?:[^<>]*:)?(\w+)>")
+
+
+def _flask_apps(tree: ast.Module) -> tuple[set[str], set[str]] | None:
+    """(names assigned from `Flask(...)`, names from another call but `Blueprint(...)`); None without a Flask import."""
+    imports_flask, constructors, blueprints = False, set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "flask":
+                    imports_flask = True
+                    constructors.add(f"{alias.asname or alias.name}.Flask")
+                    blueprints.add(f"{alias.asname or alias.name}.Blueprint")
+        elif isinstance(node, ast.ImportFrom) and node.module == "flask" and not node.level:
+            imports_flask = True
+            constructors.update(a.asname or a.name for a in node.names if a.name == "Flask")
+            blueprints.update(a.asname or a.name for a in node.names if a.name == "Blueprint")
+    if not imports_flask:
+        return None
+    made = [
+        (target.id, _dotted(node.value.func))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Call)
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    ]
+    # flask_openapi3 and similar classes pass the path values in their own way.
+    others = {name for name, call in made if call not in constructors | blueprints}
+    return {name for name, call in made if call in constructors}, others
+
+
+def _routes(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[tuple[ast.Call, str, str]]:
+    """(decorator, receiver, path) for each route; empty when the arguments cannot be worked out."""
+    routes = []
+    for deco in node.decorator_list:
+        if not (
+            isinstance(deco, ast.Call)
+            and isinstance(deco.func, ast.Attribute)
+            and isinstance(deco.func.value, ast.Name)
+            and deco.func.attr in _ROUTE_METHODS
+        ):
+            return []  # another decorator may add or take arguments
+        keywords = {kw.arg: kw.value for kw in deco.keywords}
+        path = deco.args[0] if deco.args else keywords.get("rule")
+        if keywords.keys() & {None, "defaults", "host", "subdomain"}:
+            return []
+        if not (isinstance(path, ast.Constant) and isinstance(path.value, str) and path.value.startswith("/")):
+            return []
+        routes.append((deco, deco.func.value.id, path.value))
+    return routes
+
+
+def bad_flask_routes(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a Flask route whose path and function parameters do not have the same names."""
+    idx = ctx.index
+    if idx.resolve("flask") is not None:
+        return  # a project module called `flask`
+    if idx.referencing_modules("url_value_preprocessor") or idx.referencing_modules("app_url_value_preprocessor"):
+        return  # a hook that rewrites the arguments
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or "flask" not in source:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        found = _flask_apps(tree)
+        if found is None:
+            continue
+        apps, others = found
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) or node.args.kwarg is not None:
+                continue
+            args = node.args
+            accepted = [a.arg for a in (*args.args, *args.kwonlyargs)]
+            positional = [*args.posonlyargs, *args.args]
+            required = [a.arg for a in positional[: len(positional) - len(args.defaults)]]
+            required += [a.arg for a, default in zip(args.kwonlyargs, args.kw_defaults, strict=True) if default is None]
+            signature = range(node.lineno, max(node.body[0].lineno, node.lineno + 1))
+            for deco, receiver, path in _routes(node):
+                lines = [*range(deco.lineno, (deco.end_lineno or deco.lineno) + 1), *signature]
+                if receiver in others or not any(ctx.is_new_line(m, n) for n in lines):
+                    continue
+                passed = _PATH_NAME.findall(path)
+                problems = [
+                    (name, f"the route `{path}` passes `{name}` to `{node.name}`, which has no such parameter")
+                    for name in passed
+                    if name not in accepted
+                ]
+                if not problems and receiver in apps:  # a blueprint prefix can fill the other parameters
+                    problems = [
+                        (name, f"`{node.name}` needs `{name}`, which the route `{path}` does not pass")
+                        for name in required
+                        if name not in passed
+                    ]
+                for name, message in problems:
+                    hint = (
+                        f"Use the same names in the path and in `{node.name}({', '.join(accepted)})` "
+                        f"at {m.path}:{node.lineno}."
+                    )
+                    close = did_you_mean(name, accepted if name in passed else passed)
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        deco.lineno,
+                        message,
+                        f"{close} {hint}" if close else hint,
+                        f"{m.name}.{node.name}",
+                    )
+
+
+def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a method that takes no parameter at all, so `instance.method()` raises TypeError."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        if {"getattr", "setattr", "vars", "globals", "locals"} & m.referenced_names:
+            continue  # a name looked up at run time may be a method this class never calls directly
+        # A bare `total` is the class body calling it, or an alias. `Cart.total` is not bare: a class
+        # used as a namespace is legal, so it is looked for as an attribute instead.
+        bare = {use.name for use in m.name_loads}
+        for cls in m.classes.values():
+            if cls.dynamic or not _plain_mro(idx, f"{m.name}.{cls.name}"):
+                continue  # a metaclass or a base we do not know may turn the name into something else
+            for name, spec in cls.methods.items():
+                if spec is None or name.startswith("__") or name in bare:
+                    continue
+                if cls.method_kinds.get(name, "instance") != "instance":
+                    continue
+                if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
+                    continue
+                sym = m.symbols.get(f"{cls.name}.{name}")
+                if sym is None or sym.decorators or sym.stub or not ctx.is_new_line(m, sym.line):
+                    continue  # a stub is a placeholder that a subclass or a later change fills in
+                if _read_on_the_class(idx, cls.name, name):
+                    continue  # `Cart.total()` from this or another module: the class is used as a namespace
+                yield finding(
+                    "WC201",
+                    Severity.ERROR,
+                    m,
+                    sym.line,
+                    f"`{cls.name}.{name}` takes no `self`",
+                    f"`{cls.name}().{name}()` raises `TypeError`, because an instance method gets the instance as its "
+                    "first parameter. Add `self`, or decorate the method with `@staticmethod` if it never uses the "
+                    "instance.",
+                    f"{cls.name}.{name}",
+                )
+
+
+def _read_on_the_class(idx: ProjectIndex, cls: str, name: str) -> bool:
+    """Some module may read `Cart.total` on the class itself, also as `C.total` or `cart.Cart.total`."""
+    for mod in idx.modules.values():
+        if name not in mod.referenced_names:
+            continue
+        local = {cls, *(imp.alias for imp in mod.imports if imp.name == cls)}
+        if any(ref.attr == name and ref.base in local for ref in mod.attr_refs):
+            return True
+        if cls in mod.referenced_names and cls not in {use.name for use in mod.name_loads}:
+            return True  # reached through its module
+    return False
+
+
+def _plain_mro(idx: ProjectIndex, fq: str) -> bool:
+    """Every class up the bases is a plain project class: no metaclass, no base we cannot resolve.
+
+    A metaclass on any ancestor can make an attribute mean something else, so the whole chain has
+    to be plain before a method with no parameters is called wrong.
+    """
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind != "class":
+                continue
+            entry = idx.class_info(base.fq)
+            if entry is None or entry[1].dynamic:
+                return False
+            stack.append(base.fq)
+    return True
+
+
+def _names(m: Module, written: str, target: str) -> bool:
+    """`written` names `target` (`module.attribute`) through this module's imports."""
+    head, _, rest = written.partition(".")
     for imp in m.imports:
         if imp.alias != head or imp.level:
             continue
         if imp.name is None:
-            return f"{imp.module}.{rest}" == "dataclasses.replace"
-        return not rest and (imp.module, imp.name) == ("dataclasses", "replace")
+            return f"{imp.module}.{rest}" == target
+        return not rest and f"{imp.module}.{imp.name}" == target
     return False
 
 
@@ -147,7 +681,7 @@ def _replace_calls(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, str
     """(call, class fq, label) for `dataclasses.replace(obj, ...)` and `obj._replace(...)` on a typed `obj`."""
     idx = ctx.index
     for nc in m.name_calls:
-        if nc.arg_type and nc.call.checkable and _is_dataclasses_replace(m, nc.callee):
+        if nc.arg_type and nc.call.checkable and _names(m, nc.callee, "dataclasses.replace"):
             cls = idx.resolve_type(m, nc.arg_type)
             if cls is not None:
                 yield nc.call, cls, f"dataclasses.replace({cls.rsplit('.', 1)[-1]}, ...)"
@@ -185,18 +719,31 @@ def _display_spec(target: Target) -> ParamSpec:
     return bound_spec(target.spec, target.skip_first)
 
 
-def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol]]:
-    """fq of every callable whose parameters changed -> (old spec, new symbol)."""
-    out: dict[str, tuple[ParamSpec, Symbol]] = {}
+def _method_kind(module: Module, qual: str) -> str:
+    cls_name, sep, name = qual.partition(".")
+    if not sep:
+        return ""
+    info = module.classes.get(cls_name)
+    return info.method_kinds.get(name, "") if info is not None else ""
+
+
+def _changed_signatures(ctx: CheckContext) -> dict[str, tuple[ParamSpec, Symbol, str]]:
+    """fq of every callable whose parameters or method kind changed -> (old spec, new symbol, old kind)."""
+    out: dict[str, tuple[ParamSpec, Symbol, str]] = {}
+    method_kinds = {"instance", "class", "static"}
     for m in ctx.changed_modules():
         base = ctx.base_modules.get(m.path)
         if base is None:
             continue
         for qual, sym in m.symbols.items():
             old = base.symbols.get(qual)
-            if old is None or old.params is None or sym.params is None or old.params == sym.params:
+            if old is None or old.params is None or sym.params is None:
                 continue
-            out[f"{m.name}.{qual}"] = (old.params, sym)
+            old_kind, new_kind = _method_kind(base, qual), _method_kind(m, qual)
+            kind_changed = old_kind in method_kinds and new_kind in method_kinds and old_kind != new_kind
+            if old.params == sym.params and not kind_changed:
+                continue
+            out[f"{m.name}.{qual}"] = (old.params, sym, old_kind)
     return out
 
 
@@ -228,7 +775,7 @@ def _changed_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, ParamSpec 
                     continue
                 old_spec = old_info.methods.get(name) if old_info else None
                 old_sym = base.symbols.get(f"{cls}.{name}")
-                if old_spec is None or old_sym is None or not _signature_trusted(old_sym):
+                if old_spec is None or old_sym is None or not _signature_trusted(old_sym, base):
                     continue
                 changed[f"{m.name}.{cls}.{name}"] = sym, old_spec, old_kind
     return changed
@@ -353,7 +900,7 @@ def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
     return out
 
 
-def _before_property_change(ctx: CheckContext) -> ProjectIndex:
+def _before_index(ctx: CheckContext) -> ProjectIndex:
     """Resolve old receivers against the old classes/imports, reusing the modules already parsed."""
     idx = ctx.index
     before = ProjectIndex(root=idx.root, config=idx.config, source_roots=idx.source_roots)
@@ -378,7 +925,7 @@ def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
     names = {fq.rsplit(".", 1)[-1] for fq in changed}
     owners: dict[tuple[str, str], str | None] = {}
     old_owners: dict[tuple[str, str], str | None] = {}
-    before = _before_property_change(ctx)
+    before = _before_index(ctx)
 
     def old_owner(module: Module, typ: str, name: str) -> str | None:
         cls = before.resolve_type(module, typ)
@@ -470,10 +1017,293 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
     )
 
 
+def _async_changes(ctx: CheckContext) -> dict[str, Symbol]:
+    """fq of every callable that became async, or stopped being async -> its new symbol."""
+    out: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or base.parse_error:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if old is None or old.params is None or sym.params is None:
+                continue
+            became_async = sym.call_result == "coroutine" and old.call_result in ("value", "")
+            no_longer = sym.call_result == "value" and old.call_result == "coroutine" and _signature_trusted(old)
+            if became_async or no_longer:
+                out[f"{m.name}.{qual}"] = sym
+    return out
+
+
+def _may_dispatch_elsewhere(idx: ProjectIndex, cls: str, name: str, call_result: str) -> bool:
+    """An object of class `cls` may have another `name`: one that a subclass defines or that is set from outside."""
+    if name in idx.foreign_attr_stores:
+        return True
+    for child in idx.descendants(cls):
+        mod, info = idx.class_info(child)  # type: ignore[misc]
+        if name in info.own_members():
+            sym = mod.symbols.get(f"{info.name}.{name}")
+            if sym is None or sym.call_result != call_result:
+                return True
+    return False
+
+
+def _calls_of(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target, str]]:
+    """(call, target, class of the receiver or "") for every call of these names, whatever its arguments."""
+    idx = ctx.index
+    aliases = {imp.alias for imp in m.imports if imp.name in names}  # `from app.store import load as fetch`
+    for nc in m.name_calls:
+        known = nc.callee in aliases or nc.callee.rsplit(".", 1)[-1] in names
+        if known and (target := resolve_name_call(idx, m, nc.callee)):
+            yield nc.call, target, ""
+    for acc in m.member_accesses:
+        if acc.call is None or acc.attr not in names:
+            continue
+        cls = idx.resolve_type(m, acc.type_expr)
+        if cls is not None and (target := _method_target(idx, cls, acc.attr, via_instance=True)):
+            yield acc.call, target, cls
+
+
+def _async_callers(ctx: CheckContext) -> Iterator[Finding]:
+    """Old calls that do not await a function that became async, or await one that no longer is."""
+    changed = _async_changes(ctx)
+    if not changed:
+        return
+    wanted = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        for call, target, cls in _calls_of(ctx, m, wanted):
+            sym = changed.get(target.fq)
+            if sym is None or call.expects_error or ctx.is_new_line(m, call.line):
+                continue
+            wrong_use = "value" if sym.call_result == "coroutine" else "await"
+            if call.result_use != wrong_use:
+                continue
+            if cls and _may_dispatch_elsewhere(ctx.index, cls, sym.name, sym.call_result):
+                continue
+            where = f"({sym.path}:{sym.line})"
+            if wrong_use == "value":
+                message = f"`{target.label}` is now async {where}, but this call does not await it"
+                hint = (
+                    f"Write `await {target.label}(...)`; outside an async function, `asyncio.run({target.label}(...))`. "
+                    "Or keep it a plain function."
+                )
+            else:
+                message = f"`{target.label}` is no longer async {where}, but this call still awaits it"
+                hint = "Remove the `await`, or keep it an `async def`."
+            yield finding("WC202", Severity.ERROR, m, call.line, message, hint, target.fq)
+
+
+_CONTEXT_DECORATORS = {"with": "contextlib.contextmanager", "async with": "contextlib.asynccontextmanager"}
+
+
+def _lost_context_managers(ctx: CheckContext) -> dict[str, tuple[Symbol, str, str]]:
+    """fq -> (new symbol, statement that worked, decorator as written) for a bare generator that was a manager."""
+    out: dict[str, tuple[Symbol, str, str]] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            # Any other decorator may turn the generator back into a context manager.
+            if old is None or not sym.is_generator or not set(sym.decorators) <= {"staticmethod", "classmethod"}:
+                continue
+            cls, _, name = qual.rpartition(".")
+            if cls and (
+                name in ctx.index.foreign_attr_stores
+                or _known_dispatch_owner(ctx.index, f"{m.name}.{cls}", name, _METHOD_KINDS) is None
+            ):
+                continue
+            for statement, decorator in _CONTEXT_DECORATORS.items():
+                for written in old.decorators:
+                    if _names(base, written, decorator):
+                        out[f"{m.name}.{qual}"] = sym, statement, written
+    return out
+
+
+def _lost_context_manager_uses(ctx: CheckContext) -> Iterator[Finding]:
+    changed = _lost_context_managers(ctx)
+    if not changed:
+        return
+    names = {fq.rsplit(".", 1)[-1] for fq in changed}
+    for m in ctx.index.every_module():
+        if m.parse_error:
+            continue
+        written = names | {imp.alias for imp in m.imports if imp.name in names}  # `import session as s`
+        for call, target in _call_targets_filtered(ctx, m, written, any_arguments=True):
+            if target.fq not in changed or ctx.is_new_line(m, call.line):
+                continue
+            sym, statement, decorator = changed[target.fq]
+            if call.with_statement != statement:
+                continue
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{target.label}` lost `@{decorator}`, so this `{statement}` raises TypeError",
+                f"Put `@{decorator}` back, or change this `{statement}`. Now: "
+                f"{signature_hint(target.label, _display_spec(target), sym)}",
+                target.fq,
+            )
+
+
+def _abstract_methods(m: Module, cls: str) -> dict[str, Symbol]:
+    return {
+        sym.name: sym
+        for name in m.classes[cls].methods
+        if (sym := m.symbols.get(f"{cls}.{name}")) is not None
+        and any(
+            _names(m, decorator, target)
+            for decorator in sym.decorators
+            for target in ("abc.abstractmethod", "abc.abstractproperty")
+        )
+    }
+
+
+@dataclass
+class _AbstractContract:
+    has_abc: bool
+    linearization: list[str]
+    required: dict[str, Symbol]
+
+
+def _abstract_contract(
+    idx: ProjectIndex, cls: str, cache: dict[str, _AbstractContract | None]
+) -> _AbstractContract | None:
+    """Find the outstanding abstract methods under a statically known ABC hierarchy."""
+    if cls in cache:
+        return cache[cls]
+    cache[cls] = None  # an inheritance cycle has no usable contract
+    entry = idx.class_info(cls)
+    if entry is None:
+        return None
+    m, info = entry
+    if info.dynamic or "__new__" in info.methods or "__abstractmethods__" in info.class_attrs:
+        return None
+
+    has_abc = False
+    parents: list[str] = []
+    contracts: list[_AbstractContract] = []
+    for written in info.bases:
+        base = written.split("[", 1)[0]
+        if _names(m, base, "abc.ABC"):
+            has_abc = True
+            continue
+        if base == "object" and base not in m.top_bound:
+            continue
+        ref = idx.resolve_dotted(m, base)
+        if ref is None or ref.kind != "class":
+            return None
+        parent = _abstract_contract(idx, ref.fq, cache)
+        if parent is None:
+            return None
+        parents.append(ref.fq)
+        contracts.append(parent)
+        has_abc |= parent.has_abc
+
+    # C3 lookup keeps a base's implementation ahead of its own ancestors, including diamonds.
+    remaining = [parent.linearization.copy() for parent in contracts] + [parents]
+    mro = [cls]
+    while remaining := [row for row in remaining if row]:
+        head = next((row[0] for row in remaining if all(row[0] not in other[1:] for other in remaining)), None)
+        if head is None:
+            return None
+        mro.append(head)
+        for row in remaining:
+            if row[0] == head:
+                row.pop(0)
+
+    required = _abstract_methods(m, info.name) if has_abc else {}
+    inherited = {name for parent in contracts for name in parent.required}
+    for name in inherited - required.keys():
+        for ancestor in mro:
+            owner_mod, owner = idx.classes[ancestor]
+            if name in owner.class_attrs:
+                break
+            if name in owner.methods:
+                if abstract := _abstract_methods(owner_mod, owner.name).get(name):
+                    required[name] = abstract
+                break
+    contract = _AbstractContract(has_abc, mro, required)
+    cache[cls] = contract
+    return contract
+
+
+def _broken_abstract_constructors(ctx: CheckContext) -> Iterator[Finding]:
+    """Report instantiated subclasses made abstract by a changed base class."""
+    added: set[str] = set()
+    descendants: set[str] = set()
+    idx = ctx.index
+    cache: dict[str, _AbstractContract | None] = {}
+    for m in ctx.changed_modules(importable_only=True):
+        base = ctx.base_modules.get(m.path)
+        if base is None:
+            continue
+        for name in m.classes.keys() & base.classes.keys():
+            new_methods = _abstract_methods(m, name)
+            if not new_methods:
+                continue
+            owner = f"{m.name}.{name}"
+            contract = _abstract_contract(idx, owner, cache)
+            if contract is None or not contract.has_abc:
+                continue
+            methods = new_methods.keys() - _abstract_methods(base, name).keys()
+            if methods:
+                added.update(f"{owner}.{method}" for method in methods)
+                descendants.update(idx.descendants(owner))
+    if not added:
+        return
+
+    before = _before_index(ctx)
+    old_cache: dict[str, _AbstractContract | None] = {}
+    checked: set[str] = set()
+    for caller in idx.every_module():
+        if caller.parse_error:
+            continue
+        for nc in caller.name_calls:
+            if nc.call.expects_error:
+                continue
+            ref = idx.resolve_dotted(caller, nc.callee)
+            if ref is None or ref.kind != "class" or ref.fq not in descendants or ref.fq in checked:
+                continue
+            checked.add(ref.fq)
+            current = _abstract_contract(idx, ref.fq, cache)
+            if current is None or not current.required:
+                continue
+            missing = [
+                sym
+                for sym in current.required.values()
+                if (fq := f"{sym.module}.{sym.qualname}") in added and fq.rsplit(".", 1)[0] != ref.fq
+            ]
+            if len(missing) != len(current.required):
+                continue
+            old = _abstract_contract(before, ref.fq, old_cache)
+            if old is None or old.required:
+                continue
+            m, info = idx.classes[ref.fq]
+            for method in sorted(missing, key=lambda sym: sym.name):
+                yield finding(
+                    "WC202",
+                    Severity.ERROR,
+                    m,
+                    info.line,
+                    f"`{info.name}` is instantiated at {caller.path}:{nc.call.line} but lacks "
+                    f"the new abstract method `{method.qualname}`",
+                    f"Implement `{method.name}` on `{info.name}` to satisfy {method.path}:{method.line}.",
+                    ref.fq,
+                )
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: callers broken by a change of signature or a property/method conversion."""
+    """WC202: callers broken by a new signature, to or from async, a property/method change or a lost context manager."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
+    yield from _async_callers(ctx)
+    yield from _lost_context_manager_uses(ctx)
+    yield from _broken_abstract_constructors(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
         return
@@ -487,8 +1317,10 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
         for call, target in _call_targets_filtered(ctx, m, wanted):
             if target.fq not in changed or ctx.is_new_line(m, call.line):
                 continue
-            old_spec, new_sym = changed[target.fq]
-            if bind_problem(target, call, old_spec) is not None:
+            old_spec, new_sym, old_kind = changed[target.fq]
+            old_skip = _skip_first(old_kind, target.via_instance) if target.is_method else target.skip_first
+            old_target = replace(target, spec=old_spec, skip_first=old_skip)
+            if bind_problem(old_target, call) is not None:
                 continue
             new_problem = bind_problem(target, call)
             if new_problem is None:
@@ -509,15 +1341,22 @@ def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
-def _call_targets_filtered(ctx: CheckContext, m: Module, names: set[str]) -> Iterator[tuple[CallSite, Target]]:
+def _call_targets_filtered(
+    ctx: CheckContext, m: Module, names: set[str], any_arguments: bool = False
+) -> Iterator[tuple[CallSite, Target]]:
+    """Calls of these names. `any_arguments` keeps calls with `*args`, whose fit cannot be checked."""
+
+    def wanted(call: CallSite) -> bool:
+        return call.checkable or (any_arguments and not call.expects_error)
+
     idx = ctx.index
     for nc in m.name_calls:
-        if nc.call.checkable and nc.callee.rsplit(".", 1)[-1] in names:
+        if wanted(nc.call) and nc.callee.rsplit(".", 1)[-1] in names:
             target = resolve_name_call(idx, m, nc.callee)
             if target is not None:
                 yield nc.call, target
     for acc in m.member_accesses:
-        if acc.call is not None and acc.call.checkable and acc.attr in names:
+        if acc.call is not None and wanted(acc.call) and acc.attr in names:
             cls = idx.resolve_type(m, acc.type_expr)
             if cls is not None:
                 target = _method_target(idx, cls, acc.attr, via_instance=True)
@@ -553,9 +1392,133 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A test that uses one of these reads from another folder, or no real file at all.
+_OTHER_FOLDER_OR_FILES = {"chdir", "isolated_filesystem", "mock_open"}
+
+
+# A line that only opens or looks for the file, and the mode or method that writes it.
+_READS_FILE = re.compile(r"\bopen\b|\b(?:exists|isfile|is_file|access|read_text|read_bytes)\(")
+_WRITES_FILE = re.compile(r"""['"][rbt+]*[wax][bt+]*['"]|\bwrite_(?:text|bytes)\(""")
+
+
+def _made_at_run_time(ctx: CheckContext, paths: set[str]) -> set[str]:
+    """Deleted paths that the program makes itself: git ignores them now, or its code writes or passes them on."""
+    made: set[str] = set()
+    asked = "\0".join(sorted(paths)).encode()
+    try:
+        ignored = gitdiff._git(ctx.index.root, "check-ignore", "--no-index", "-z", "--stdin", check=False, input=asked)
+        made.update(p.decode("utf-8", "replace") for p in ignored.split(b"\0") if p)
+    except gitdiff.GitError:
+        pass
+    code = {m.path for m in ctx.index.every_module() if not m.is_test}
+    if (tree := ctx.index.staged_tree) is not None:
+        texts = list(tree.read(code, ctx.config.max_file_bytes).values())
+    else:
+        texts = [_read_text(ctx, path) or "" for path in code]
+    quoted = re.compile(r"""(['"])(?:\./)?(""" + "|".join(map(re.escape, sorted(paths))) + r")\1")
+    for text in texts:
+        for line in text.splitlines() if quoted.search(text) else ():
+            if not _READS_FILE.search(line) or _WRITES_FILE.search(line):
+                made.update(match[2] for match in quoted.finditer(line))
+    return made
+
+
+def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203 (warning): deleted or renamed non-Python files still read by exact repo-relative path."""
+    deleted = ctx.changes.deleted_other
+    if not deleted:
+        return
+    # Only paths with a `/` are matched, and paths still present in the working tree are skipped.
+    gone = {
+        norm: new
+        for old, new in deleted.items()
+        if "/" in (norm := normalise_data_path(old)) and (ctx.changes.staged or not (ctx.index.root / old).exists())
+    }
+    modules = [m for m in ctx.index.every_module() if not m.parse_error]
+    read = {norm for m in modules for ref in m.path_refs if (norm := normalise_data_path(ref.name)) in gone}
+    if not read:
+        return
+    made = _made_at_run_time(ctx, read)
+    for m in modules:
+        if m.is_test and m.referenced_names & _OTHER_FOLDER_OR_FILES:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for ref in m.path_refs:
+            norm = normalise_data_path(ref.name)
+            if norm not in gone or norm in made or (ref.line, norm) in reported:
+                continue
+            if any((ctx.index.root / folder / norm).exists() for folder in PurePosixPath(m.path).parents[:-1]):
+                continue  # a project in a subfolder, which runs from there
+            reported.add((ref.line, norm))
+            new_path = gone[norm]
+            if new_path:
+                msg = f"references `{norm}`, which this change renames to `{new_path}`"
+                hint = f"Update this path to `{new_path}`."
+            else:
+                msg = f"references `{norm}`, which this change deletes"
+                hint = f"Remove or update this reference, or restore `{norm}`."
+            yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
+
+
+def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203: calls to methods that the change deleted or renamed."""
+    idx = ctx.index
+    gone: dict[str, dict[str, str]] = {}  # method name -> {class_fq: new_method_name or ""}
+    for path in ctx.changes.changed_files:
+        m = idx.module_at(path)
+        if m is None or m.parse_error or not m.importable:
+            continue
+        for s in ctx.removed_symbols(path):
+            if "." not in s.qualname or s.kind != "method":
+                continue
+            cls_qname, _, method_name = s.qualname.rpartition(".")
+            cls_fq = f"{m.name}.{cls_qname}"
+            if idx.class_has_member(cls_fq, method_name) is not False:
+                continue
+            new_qual = ctx.renamed_to(path, s)
+            new_name = new_qual.rsplit(".", 1)[-1] if new_qual.rpartition(".")[0] == cls_qname else ""
+            gone.setdefault(method_name, {})[cls_fq] = new_name
+    if not gone:
+        return
+    for m in idx.every_module():
+        if m.parse_error:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for acc in m.member_accesses:
+            if acc.call is None or acc.call.expects_error or acc.attr not in gone or ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            if cls is None or idx.class_has_member(cls, acc.attr) is not False:
+                continue
+            if idx.is_mixin(cls) or any(idx.class_has_member(d, acc.attr) for d in idx.descendants(cls)):
+                continue
+            owners = gone[acc.attr]
+            owner = cls if cls in owners else next((b for b in _ancestors(idx, cls) if b in owners), None)
+            if owner is None or (acc.line, acc.attr) in reported:
+                continue
+            reported.add((acc.line, acc.attr))
+            yield _dangling(m, acc.line, owner, acc.attr, owners[owner])
+
+
+def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
+    todo, seen = [cls], set()
+    while todo:
+        fq = todo.pop(0)
+        if fq in seen:
+            continue
+        seen.add(fq)
+        for base in idx.class_bases(fq):
+            if base is not None and base.kind == "class":
+                yield base.fq
+                todo.append(base.fq)
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
-    """WC203: removed or renamed symbols and modules that other code still uses."""
+    """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
+    yield from _dangling_data_files(ctx)
+    yield from _still_started(ctx)
+    yield from _dangling_methods(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
@@ -674,6 +1637,141 @@ def _dangling_in_module(
                 yield _dangling(m, use.line, m.name, use.name, own[use.name])
 
 
+# Files that start programs. Other settings also name files and modules (coverage, linters), which starts nothing.
+_START_FILE_RE = re.compile(
+    r"(^|/)(Dockerfile|Procfile|Makefile|tox\.ini|\.gitlab-ci\.yml|(docker-)?compose[\w.-]*\.ya?ml)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$"
+)
+_ENTRY_POINT_FILES = ("pyproject.toml", "setup.cfg")  # only their `module:function` values start something
+_GAP = r"[\"',\s]+"  # between two words of a command, also in the form `["python", "x.py"]`
+_PYTHON = rf"\bpython[\d.]*(?:{_GAP}-[A-Za-z]+)*{_GAP}"
+
+
+@dataclass
+class RemovedFile:
+    """A Python file the change removes, as far as a command can still name it."""
+
+    path: str
+    path_gone: bool  # no file is left at this path, or deeper under another folder
+    module: str  # its module name when that no longer resolves, else ""
+    main_of: str  # the package that `python -m` started through this `__main__.py`, else ""
+    new_path: str
+    new_module: str
+
+
+def _removed_files(ctx: CheckContext) -> list[RemovedFile]:
+    idx = ctx.index
+    new_path_of = {old: new for new, old in ctx.changes.renamed_from.items()}
+    removed = [p for p in sorted(ctx.changes.removed_paths()) if p.endswith(".py")]
+    if not removed:
+        return []
+    # Built once: a change may remove hundreds of files from a large project.
+    tails: set[str] = set()  # every path of a file, and every end of it that starts at a folder
+    for path in (*idx.by_path, *idx.scripts):
+        parts = path.split("/")
+        tails.update("/".join(parts[i:]) for i in range(len(parts)))
+    packages = {name[:i] for name in idx.modules for i, char in enumerate(name) if char == "."}
+
+    def resolves(name: str) -> bool:
+        rel = name.replace(".", "/")
+        return (
+            name in idx.modules
+            or name in packages  # a namespace package
+            or f"{rel}.py" in tails
+            or f"{rel}/__init__.py" in tails
+            or ctx.deps.is_stdlib(name.split(".")[0])
+            or ctx.deps.is_external(name.split(".")[0])
+        )
+
+    out = []
+    for old in removed:
+        new = new_path_of.get(old, "")
+        base = ctx.base_modules.get(new or old)
+        if base is None:
+            continue
+        name = base.name if base.importable else ""
+        package = name.removesuffix(".__main__") if name.endswith(".__main__") else ""
+        new_mod = idx.module_at(new) if new else None
+        out.append(
+            RemovedFile(
+                path=old,
+                path_gone=not idx.has_file(old) and old not in tails,
+                module="" if package or not name or resolves(name) else name,
+                main_of=package if package and not resolves(name) else "",
+                new_path=new,
+                new_module=new_mod.name if new_mod is not None and new_mod.importable else "",
+            )
+        )
+    return out
+
+
+def _started(idx: ProjectIndex, code: str, gone: RemovedFile, config: str) -> tuple[str, str] | None:
+    """(what `code` starts, its new name or "") when that is the removed file."""
+    entry_points = PurePosixPath(config).name in _ENTRY_POINT_FILES
+    if (name := gone.module) and name in code:
+        escaped = re.escape(name)
+        if entry_points:
+            if re.search(rf"=\s*[\"']?{escaped}:[A-Za-z_]", code):
+                return name, gone.new_module
+        else:
+            if re.search(rf"{_PYTHON}-m{_GAP}{escaped}(?![\w.-])", code):
+                return name, gone.new_module
+            # A dotted name is unmistakable: `gunicorn app.web:app`, `celery -A app.worker`.
+            for found in re.finditer(rf"(?<![\w./-]){escaped}(?![\w-])", code) if "." in name else ():
+                after = re.match(r"\.(\w+)", code[found.end() :])
+                if not after or not (after[1] in _NON_SYMBOL_EXTS or f"{name}.{after[1]}" in idx.modules):
+                    return name, gone.new_module
+    if entry_points:
+        return None
+    if gone.main_of and re.search(rf"{_PYTHON}-m{_GAP}{re.escape(gone.main_of)}(?![\w.-])", code):
+        return gone.main_of, ""
+    if not gone.path_gone or gone.path not in code:
+        return None
+    path = re.escape(gone.path)
+    launched = rf"(?:{_PYTHON}|\b(?:uv|poetry){_GAP}run{_GAP})(?:\./)?{path}(?![\w./-])"
+    if not (re.search(launched, code) or re.search(rf"(?<![\w./-])\./{path}(?![\w./-])", code)):
+        return None
+    # A command may run next to its config file, where a file of this path still exists.
+    if idx.has_file((PurePosixPath(config).parent / gone.path).as_posix()):
+        return None
+    return gone.path, gone.new_path
+
+
+def _config_lines(idx: ProjectIndex, rel: str) -> list[str]:
+    try:
+        if idx.staged_tree is not None:
+            return idx.staged_tree.read([rel], idx.config.max_file_bytes).get(rel, "").splitlines()
+        if (idx.root / rel).stat().st_size > idx.config.max_file_bytes:
+            return []
+        return (idx.root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _still_started(ctx: CheckContext) -> Iterator[Finding]:
+    """A Dockerfile, workflow or entry point that still starts a removed file or module."""
+    removed = _removed_files(ctx)
+    if not removed:
+        return
+    for rel in ctx.index.text_files:
+        if not (PurePosixPath(rel).name in _ENTRY_POINT_FILES or _START_FILE_RE.search(rel)):
+            continue
+        for number, line in enumerate(_config_lines(ctx.index, rel), 1):
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            code = re.sub(r"(^\s*;|(^|\s)#).*", "", line)
+            started = [(gone, *found) for gone in removed if (found := _started(ctx.index, code, gone, rel))]
+            for gone, name, new in started:
+                if any(other.startswith(name + ".") for _, other, _ in started):
+                    continue  # the line starts `a.b.c`: not also a finding for the package `a.b`
+                what = f"renames to `{new}`" if new else f"deletes ({gone.path})"
+                hint = f"Change `{name}` to `{new}` here." if new else "Remove this command, or keep the file."
+                yield finding(
+                    "WC203", Severity.ERROR, rel, number, f"still starts `{name}`, which this change {what}", hint, name
+                )
+
+
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:
     if new_name:
         msg = f"uses `{module}.{name}`, which this change renamed to `{new_name}`"
@@ -684,8 +1782,538 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
+def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    known: dict[str, bool] = {}  # class -> it is certainly no exception
+    for m in ctx.changed_modules():
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or ("raise" not in source and "except" not in source):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)
+            elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                targets = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                for target in targets:
+                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, tree, known)
+
+
+def _bound_names(tree: ast.Module) -> Counter[str]:
+    """How often each name is bound anywhere in the file: definitions, imports, assignments, parameters, ..."""
+    names: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        match node:
+            case ast.ClassDef(name=name) | ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                names[name] += 1
+            case ast.alias(name=name, asname=asname):
+                names[asname or name.split(".")[0]] += 1
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+                names[name] += 1
+            case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
+                names[name] += 1
+            case ast.MatchMapping(rest=str(name)):
+                names[name] += 1
+            case ast.Global(names=declared) | ast.Nonlocal(names=declared):
+                names.update(declared)
+    return names
+
+
+def _check_exception_target(
+    ctx: CheckContext,
+    m: Module,
+    line: int,
+    kind: str,
+    target: ast.AST,
+    tree: ast.Module,
+    known: dict[str, bool],
+) -> Iterator[Finding]:
+    dotted = _dotted(target)
+    if not dotted:
+        return
+    ref = ctx.index.resolve_dotted(m, dotted)
+    if ref is None or ref.kind != "class":
+        return
+    if ref.fq not in known:
+        known[ref.fq] = _is_provably_non_exception(ctx, ref.fq)
+    if not known[ref.fq] or _bound_names(tree)[dotted.split(".")[0]] != 1:
+        return  # a local name, or one with a second definition, may be another class
+    fix_action = "raise an exception instance" if kind == "raise" else "catch an exception class"
+    yield finding(
+        "WC201",
+        Severity.ERROR,
+        m,
+        line,
+        f"`{kind}` uses `{dotted}`, which does not inherit from `BaseException`",
+        f"Make `{dotted}` inherit from `Exception` (or `BaseException`), or {fix_action}.",
+        ref.fq,
+    )
+
+
+def _is_provably_non_exception(ctx: CheckContext, fq: str) -> bool:
+    """True when `fq` and all its bases are plain in-project classes with no `BaseException` ancestor."""
+    idx = ctx.index
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        entry = idx.class_info(current)
+        # `Bad()` may give an exception when the class has its own `__new__`.
+        if entry is None or entry[1].dynamic or "__new__" in entry[1].methods:
+            return False
+        mod, cls_info = entry
+        try:
+            tree = ast.parse(_read_text(ctx, mod.path, encoding="utf-8-sig") or "")
+        except SyntaxError:
+            return False
+        if _bound_names(tree)[cls_info.name] != 1:
+            return False  # defined twice, e.g. in `if` and `else`
+        for raw_base in cls_info.bases:
+            core = raw_base.split("[")[0]
+            obj = getattr(builtins, core, None)
+            if isinstance(obj, type) and issubclass(obj, BaseException) and core not in mod.top_bound:
+                return False
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind == "builtin":
+                obj = getattr(builtins, base.qual, None)
+                if isinstance(obj, type) and issubclass(obj, BaseException):
+                    return False
+                continue
+            if base.kind == "class":
+                stack.append(base.fq)
+    return True
+
+
+_KEY_ERRORS = {"KeyError", "LookupError", "Exception", "BaseException"}
+_TYPED_DICT_MODULES = {"typing", "typing_extensions"}
+_TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*ignore(?:\s*\[([^\]]*)\])?(?![\w-])")
+
+
+def _typed_dict_type_ignored_lines(source: str) -> set[int]:
+    """Lines with a real `# type: ignore` or `# type: ignore[..., typeddict-item, ...]` comment."""
+    lines: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            m = _TYPE_IGNORE_RE.search(tok.string)
+            if not m:
+                continue
+            bracket = m.group(1)
+            if bracket is None or "typeddict-item" in {part.strip() for part in bracket.split(",")}:
+                lines.add(tok.start[0])
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return lines
+
+
+def _membership_guards(body: list[ast.stmt]) -> set[tuple[str, str]]:
+    """(var, key) pairs probed or populated via `in`, `not in`, `.keys()`, `.get()`, or `.update()` in one scope."""
+    guards: set[tuple[str, str]] = set()
+    for node in _walk_own(body):
+        if isinstance(node, ast.Compare):
+            left = node.left
+            for op, right in zip(node.ops, node.comparators, strict=True):
+                if (
+                    isinstance(op, (ast.In, ast.NotIn))
+                    and isinstance(left, ast.Constant)
+                    and isinstance(left.value, str)
+                ):
+                    if isinstance(right, ast.Name):
+                        guards.add((right.id, left.value))
+                    elif (
+                        isinstance(right, ast.Call)
+                        and isinstance(right.func, ast.Attribute)
+                        and isinstance(right.func.value, ast.Name)
+                        and right.func.attr == "keys"
+                        and not right.args
+                        and not right.keywords
+                    ):
+                        guards.add((right.func.value.id, left.value))
+                left = right
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
+            if (
+                node.func.attr == "get"
+                and 1 <= len(node.args) <= 2
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                guards.add((node.func.value.id, node.args[0].value))
+            elif node.func.attr == "update":
+                if node.args and isinstance(node.args[0], ast.Dict):
+                    for key in node.args[0].keys:
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                            guards.add((node.func.value.id, key.value))
+                for kw in node.keywords:
+                    if kw.arg is not None:
+                        guards.add((node.func.value.id, kw.arg))
+    return guards
+
+
+def _module_level_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    """Walk module-level statements (including if/try blocks) without entering defs, classes or lambdas."""
+    stack: list[ast.AST] = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+
+
+def _module_typed_dict_bindings(tree: ast.Module) -> dict[str, set[str]]:
+    """Module-level name -> {"typing.TypedDict" | "typing_mod" | "other"}."""
+    bindings: dict[str, set[str]] = {}
+    for node in _module_level_nodes(tree.body):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                if node.level == 0 and node.module in _TYPED_DICT_MODULES and alias.name == "TypedDict":
+                    bindings.setdefault(local, set()).add("typing.TypedDict")
+                else:
+                    bindings.setdefault(local, set()).add("other")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                if alias.name in _TYPED_DICT_MODULES:
+                    bindings.setdefault(local, set()).add("typing_mod")
+                else:
+                    bindings.setdefault(local, set()).add("other")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.setdefault(node.id, set()).add("other")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings.setdefault(node.name, set()).add("other")
+    return bindings
+
+
+def _is_real_typed_dict_base(base: ast.expr, bindings: dict[str, set[str]]) -> bool:
+    name = dotted(base)
+    if name == "TypedDict":
+        return bindings.get("TypedDict") == {"typing.TypedDict"}
+    if name in ("typing.TypedDict", "typing_extensions.TypedDict"):
+        mod_name = name.split(".", 1)[0]
+        return bindings.get(mod_name) == {"typing_mod"}
+    return False
+
+
+def _validate_typed_dict_def(tree: ast.Module, cls_name: str, bindings: dict[str, set[str]]) -> bool | None:
+    """Validate a TypedDict or local base class AST.
+
+    Returns True if it has a verified typing/typing_extensions.TypedDict base,
+    False if it is a closed plain base class, or None if it must be silenced.
+    """
+    top_defs = [s for s in tree.body if isinstance(s, ast.ClassDef) and s.name == cls_name]
+    if len(top_defs) != 1:
+        return None
+    cls_def = top_defs[0]
+    # Also reject a second class definition of the same name inside module-level if/try/etc.
+    if any(
+        isinstance(n, ast.ClassDef) and n.name == cls_name and n is not cls_def for n in _module_level_nodes(tree.body)
+    ):
+        return None
+    # Reject any class keyword other than `total` (e.g. `extra_items=`, `closed=`, `**kwargs`).
+    if any(kw.arg != "total" for kw in cls_def.keywords):
+        return None
+    # Reject anything in the body other than plain `name: T` fields, pass, docstrings, or Ellipsis.
+    for stmt in cls_def.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and (isinstance(stmt.value.value, str) or stmt.value.value is Ellipsis)
+        ):
+            continue
+        return None
+    has_typed_dict_base = False
+    for base in cls_def.bases:
+        if dotted(base) in _DICT_BASES:
+            if not _is_real_typed_dict_base(base, bindings):
+                return None
+            has_typed_dict_base = True
+    return has_typed_dict_base
+
+
+def _typed_dict_keys(
+    ctx: CheckContext,
+    class_fq: str,
+    ast_cache: dict[str, tuple[ast.Module, dict[str, set[str]]] | None],
+) -> set[str] | None:
+    """All keys of a project TypedDict across its local bases, or None if not a closed TypedDict."""
+    idx = ctx.index
+    keys: set[str] = set()
+    is_typed_dict = False
+    seen: set[str] = set()
+    stack = [class_fq]
+    while stack:
+        fq = stack.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        entry = idx.class_info(fq)
+        if entry is None:
+            return None
+        mod, info = entry
+        if info.dynamic or "__init__" in info.methods or "__new__" in info.methods:
+            return None
+        if mod.path not in ast_cache:
+            source = _read_text(ctx, mod.path, encoding="utf-8-sig")
+            parsed: tuple[ast.Module, dict[str, set[str]]] | None = None
+            if source:
+                try:
+                    mod_tree = ast.parse(source)
+                    parsed = (mod_tree, _module_typed_dict_bindings(mod_tree))
+                except SyntaxError:
+                    pass
+            ast_cache[mod.path] = parsed
+        mod_data = ast_cache[mod.path]
+        if mod_data is None:
+            return None
+        valid = _validate_typed_dict_def(mod_data[0], info.name, mod_data[1])
+        if valid is None:
+            return None
+        if valid:
+            is_typed_dict = True
+        keys.update(info.fields)
+        for base in idx.class_bases(fq):
+            if base is None:
+                return None  # external or unresolvable base
+            if base.kind == "builtin":
+                if base.fq in _DICT_BASES:
+                    if not valid:
+                        return None
+                    is_typed_dict = True
+                else:
+                    return None
+            else:
+                stack.append(base.fq)
+    return keys if is_typed_dict else None
+
+
+def _lookup_type(
+    name: str,
+    envs: list[tuple[str, dict[str, str], set[str]]],
+    global_rebound: set[str],
+) -> str:
+    """Look up a variable's type annotation following Python's scoping rules (skipping enclosing class bodies)."""
+    allow_class = True
+    for kind, env, nonlocal_rebound in reversed(envs):
+        if kind == "class" and not allow_class:
+            continue
+        if name in env:
+            if kind == "module" and name in global_rebound:
+                return ""
+            if kind == "function" and name in nonlocal_rebound:
+                return ""
+            return env[name]
+        allow_class = False
+    return ""
+
+
+def _shadowed_locally(name: str, envs: list[tuple[str, dict[str, str], set[str]]]) -> bool:
+    """True if a visible non-module scope binds the head of `name`, hiding any module-level type."""
+    head = name.split(".")[0]
+    allow_class = True
+    for kind, env, _ in reversed(envs[1:]):
+        if kind == "class" and not allow_class:
+            continue
+        if head in env:
+            return True
+        allow_class = False
+    return False
+
+
+def _resolve_typed_dict(
+    idx: ProjectIndex,
+    m: Module,
+    type_name: str,
+    envs: list[tuple[str, dict[str, str], set[str]]],
+) -> str | None:
+    if not type_name or _shadowed_locally(type_name, envs):
+        return None
+    return idx.resolve_type(m, type_name)
+
+
+def _typed_dict_finding(m: Module, line: int, cls_fq: str, cls_name: str, bad_key: str, keys: set[str]) -> Finding:
+    hint = f"Keys: {', '.join(f'`{k}`' for k in sorted(keys))}." if keys else f"`{cls_name}` defines no keys."
+    if close := did_you_mean(bad_key, keys):
+        hint = f"{close} {hint}"
+    return finding("WC201", Severity.ERROR, m, line, f"`{cls_name}` has no key `{bad_key}`", hint, cls_fq)
+
+
+def bad_typed_dict_keys(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a constant string key that a project TypedDict does not define."""
+    idx = ctx.index
+    typed_dicts = [
+        fq
+        for fq in idx.classes
+        if any(base is not None and base.kind == "builtin" and base.fq in _DICT_BASES for base in idx.class_bases(fq))
+    ]
+    if not typed_dicts:
+        return
+    class_names = {name.rsplit(".", 1)[-1] for fq in typed_dicts for name in (fq, *idx.descendants(fq))}
+    keys_cache: dict[str, set[str] | None] = {}
+    ast_cache: dict[str, tuple[ast.Module, dict[str, set[str]]] | None] = {}
+
+    def get_keys(cls_fq: str) -> set[str] | None:
+        if cls_fq not in keys_cache:
+            keys_cache[cls_fq] = _typed_dict_keys(ctx, cls_fq, ast_cache)
+        return keys_cache[cls_fq]
+
+    def walk(
+        node: ast.AST,
+        m: Module,
+        envs: list[tuple[str, dict[str, str], set[str]]],
+        guards: set[tuple[str, str]],
+        in_keyerror_guard: bool,
+        global_rebound: set[str],
+        ignored_lines: set[int],
+    ) -> Iterator[Finding]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for deco in node.decorator_list:
+                yield from walk(deco, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    yield from walk(default, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            nonlocals = {
+                n for stmt in node.body for sub in ast.walk(stmt) if isinstance(sub, ast.Nonlocal) for n in sub.names
+            }
+            inner = [*envs, ("function", local_types(node, node.body), nonlocals)]
+            inner_guards = _membership_guards(node.body)
+            for stmt in node.body:
+                yield from walk(stmt, m, inner, inner_guards, False, global_rebound, ignored_lines)
+            return
+        if isinstance(node, ast.ClassDef):
+            for deco in node.decorator_list:
+                yield from walk(deco, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for base in node.bases:
+                yield from walk(base, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for kw in node.keywords:
+                yield from walk(kw.value, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            inner = [*envs, ("class", local_types(None, node.body), set())]
+            inner_guards = _membership_guards(node.body)
+            for stmt in node.body:
+                yield from walk(stmt, m, inner, inner_guards, False, global_rebound, ignored_lines)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    yield from walk(default, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            params = {
+                a.arg: ""
+                for a in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    node.args.vararg,
+                    node.args.kwarg,
+                )
+                if a is not None
+            }
+            inner_guards = _membership_guards([ast.Expr(node.body)])
+            yield from walk(
+                node.body, m, [*envs, ("function", params, set())], inner_guards, False, global_rebound, ignored_lines
+            )
+            return
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            body_guarded = in_keyerror_guard or _catches_key_error(node.handlers)
+            for stmt in node.body:
+                yield from walk(stmt, m, envs, guards, body_guarded, global_rebound, ignored_lines)
+            for handler in node.handlers:
+                yield from walk(handler, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            for stmt in (*node.orelse, *node.finalbody):
+                yield from walk(stmt, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                yield from walk(item, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            body_guarded = in_keyerror_guard or _suppresses_key_error(node.items) or _expects_raise(node, _KEY_ERRORS)
+            for stmt in node.body:
+                yield from walk(stmt, m, envs, guards, body_guarded, global_rebound, ignored_lines)
+            return
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and isinstance(node.value, ast.Dict):
+            cls_fq = _resolve_typed_dict(idx, m, annotation_type(node.annotation), envs)
+            if cls_fq is not None and (keys := get_keys(cls_fq)) is not None:
+                cls_name = cls_fq.rsplit(".", 1)[-1]
+                for key in node.value.keys:
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and ctx.is_new_line(m, key.lineno)
+                        and key.lineno not in ignored_lines
+                        and key.value not in keys
+                    ):
+                        yield _typed_dict_finding(m, key.lineno, cls_fq, cls_name, key.value, keys)
+            yield from walk(node.value, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+            return
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and not in_keyerror_guard
+            and (node.value.id, node.slice.value) not in guards
+            and node.lineno not in ignored_lines
+            and ctx.is_new_line(m, node.lineno)
+        ):
+            cls_fq = _resolve_typed_dict(idx, m, _lookup_type(node.value.id, envs, global_rebound), envs)
+            if cls_fq is not None and (keys := get_keys(cls_fq)) is not None and node.slice.value not in keys:
+                cls_name = cls_fq.rsplit(".", 1)[-1]
+                yield _typed_dict_finding(m, node.lineno, cls_fq, cls_name, node.slice.value, keys)
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child, m, envs, guards, in_keyerror_guard, global_rebound, ignored_lines)
+
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or not any(name in source for name in class_names):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        ast_cache.setdefault(m.path, (tree, _module_typed_dict_bindings(tree)))
+        mod_envs: list[tuple[str, dict[str, str], set[str]]] = [("module", local_types(None, tree.body), set())]
+        mod_guards = _membership_guards(tree.body)
+        global_rebound = {n for sub in ast.walk(tree) if isinstance(sub, ast.Global) for n in sub.names}
+        ignored_lines = _typed_dict_type_ignored_lines(source) if "type:" in source else set()
+        for stmt in tree.body:
+            yield from walk(stmt, m, mod_envs, mod_guards, False, global_rebound, ignored_lines)
+
+
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx)),
+    "WC201": lambda ctx: chain(
+        bad_calls(ctx),
+        bad_replace_calls(ctx),
+        bad_click_options(ctx),
+        bad_flask_routes(ctx),
+        bad_non_exception_raise_or_except(ctx),
+        bad_typed_dict_keys(ctx),
+    ),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }

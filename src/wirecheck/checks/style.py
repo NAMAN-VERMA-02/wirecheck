@@ -65,21 +65,31 @@ def print_in_logging_codebase(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def bare_except_drift(ctx: CheckContext) -> Iterator[Finding]:
-    """WC503: new bare except in a project that avoids them."""
-    conv = ctx.trusted("errors.bare_except")
-    if not conv or conv.value != "no_bare_except":
-        return
+    """WC503: new bare except, or a broad one that does nothing, in a project that avoids them."""
+    bare = ctx.trusted("errors.bare_except")
+    swallowed = ctx.trusted("errors.swallowed")
     for m in ctx.changed_modules():
         for line in m.bare_excepts:
-            if ctx.is_new_line(m, line):
+            if bare and bare.value == "no_bare_except" and ctx.is_new_line(m, line):
                 yield finding(
                     "WC503",
                     Severity.WARNING,
                     m,
                     line,
                     "bare `except:` swallows every error; this project does not use them "
-                    f"({conv.confidence:.0%} of {conv.support} modules)",
+                    f"({bare.confidence:.0%} of {bare.support} modules)",
                     "Catch the specific exception you expect.",
+                )
+        for line in m.swallowed_excepts:
+            if swallowed and swallowed.value == "not_swallowed" and ctx.is_new_line(m, line):
+                yield finding(
+                    "WC503",
+                    Severity.WARNING,
+                    m,
+                    line,
+                    "this `except` catches every error and does nothing; this project avoids that "
+                    f"({swallowed.confidence:.0%} of {swallowed.support} modules with an `except`)",
+                    "Catch the specific exception you expect, or log the error.",
                 )
 
 
