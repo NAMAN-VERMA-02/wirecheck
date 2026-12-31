@@ -162,6 +162,28 @@ def normalise(dist: str) -> str:
     return re.sub(r"[-_.]+", "-", dist).lower().strip()
 
 
+def _version_file_to_modules(raw: str) -> set[str]:
+    """Convert a generated version-file path such as `app/_version.py` to module name(s)."""
+    text = raw.strip().replace("\\", "/")
+    if not text or text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return set()
+    norm = posixpath.normpath(text)
+    path = PurePosixPath(norm)
+    if norm in ("", ".") or path.is_absolute() or ".." in path.parts or path.suffix != ".py":
+        return set()
+    parts = list(path.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    if not parts:
+        return set()
+    out: set[str] = set()
+    if all(part.isidentifier() for part in parts):
+        out.add(".".join(parts))
+    if parts[0] == "src" and len(parts) > 1 and all(part.isidentifier() for part in parts[1:]):
+        out.add(".".join(parts[1:]))
+    return out
+
+
 def _requirement_includes(text: str) -> list[str]:
     out: list[str] = []
     for raw in text.splitlines():
@@ -1156,6 +1178,34 @@ class DependencyOracle:
                 name = maturin.get("module-name") if isinstance(maturin, dict) else None
                 if isinstance(name, str) and all(part.isidentifier() for part in name.split(".")):
                     names.add(name)
+        return names
+
+    @cached_property
+    def generated_version_modules(self) -> set[str]:
+        """Module names generated at build time (Hatch VCS, setuptools-scm, PDM)."""
+        names: set[str] = set()
+        for files in self._manifests:
+            with contextlib.suppress(tomllib.TOMLDecodeError):
+                tool = tomllib.loads(files.get("pyproject.toml", "")).get("tool")
+                if not isinstance(tool, dict):
+                    continue
+                raw_paths: list[object] = []
+                hatch_vcs = tool.get("hatch")
+                for key in ("build", "hooks", "vcs"):
+                    hatch_vcs = hatch_vcs.get(key) if isinstance(hatch_vcs, dict) else None
+                if isinstance(hatch_vcs, dict):
+                    raw_paths.append(hatch_vcs.get("version-file"))
+                for key in ("setuptools_scm", "setuptools-scm"):
+                    scm = tool.get(key)
+                    if isinstance(scm, dict):
+                        raw_paths.extend((scm.get("write_to"), scm.get("version_file")))
+                pdm = tool.get("pdm")
+                pdm_ver = pdm.get("version") if isinstance(pdm, dict) else None
+                if isinstance(pdm_ver, dict):
+                    raw_paths.append(pdm_ver.get("write_to"))
+                for raw in raw_paths:
+                    if isinstance(raw, str):
+                        names |= _version_file_to_modules(raw)
         return names
 
     def min_python(self, path: str) -> tuple[int, int] | None:

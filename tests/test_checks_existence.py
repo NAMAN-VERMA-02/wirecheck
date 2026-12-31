@@ -429,6 +429,60 @@ def test_wc101_maturin_reads_staged_manifest(repo):
     repo.git("add", "-A")
     repo.write({"pyproject.toml": BASE["pyproject.toml"]})
     assert not findings_for(repo.check(staged=True), "WC101")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        '[tool.hatch.build.hooks.vcs]\nversion-file = "app/_version.py"\n',
+        '[tool.hatch.build.hooks.vcs]\nversion-file = "src/app/_version.py"\n',
+        '[tool.setuptools_scm]\nwrite_to = "app/_version.py"\n',
+        '[tool.setuptools-scm]\nversion_file = "app/_version.py"\n',
+        '[tool.pdm.version]\nwrite_to = "app/_version.py"\n',
+    ],
+)
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app._version import version\n",
+        "from app import _version\n",
+        "import app._version\n",
+    ],
+)
+def test_wc101_silent_for_generated_version_file(repo, config, code):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + "\n" + config})
+    repo.commit("version-file")
+    repo.write({"app/api.py": code})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_generated_version_file_does_not_hide_other_missing_modules(repo):
+    repo.write(
+        {
+            "pyproject.toml": dedent(BASE["pyproject.toml"])
+            + '\n[tool.hatch.build.hooks.vcs]\nversion-file = "app/_version.py"\n'
+        }
+    )
+    repo.commit("version-file")
+    repo.write({"app/api.py": "from app._version import version\nfrom app.missing import x\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "app.missing" in f.message
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        '[tool.hatch.build.hooks.vcs]\nversion-file = "../outside/_version.py"\n',
+        '[tool.hatch.build.hooks.vcs]\nversion-file = "app/_version.txt"\n',
+        '[tool.pdm.version]\npath = "app/_version.py"\n',
+    ],
+)
+def test_wc101_generated_version_file_ignores_unsafe_or_non_generated_paths(repo, config):
+    repo.write({"pyproject.toml": dedent(BASE["pyproject.toml"]) + "\n" + config})
+    repo.commit("bad-version-file")
+    repo.write({"app/api.py": "from app._version import version\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "app._version" in f.message
     assert findings_for(repo.check(), "WC101")
 
 
