@@ -1487,6 +1487,50 @@ def _not_context_managers(ctx: CheckContext, m: Module) -> Iterator[Finding]:
         )
 
 
+def _lacks_special_method(ctx: CheckContext, cls: str, name: str) -> bool:
+    """Whether an instance of `cls` certainly lacks the special method `name` that a builtin looks up.
+
+    `name` is looked up on the type, so only a class whose whole ancestry is in the project answers:
+    any other base may define it, and a subclass may be the class the instance really has.
+    """
+    idx = ctx.index
+    # "" is nobody's member, so class_has_member answers False only when the class and its ancestry are known.
+    if idx.class_has_member(cls, "") is not False or idx.is_mixin(cls):
+        return False
+    if name in idx.foreign_attr_stores:
+        return False
+    if any(base is None or base.kind != "class" for base in idx.class_bases(cls)):
+        return False  # a base outside the project may supply the method
+    for fq in (cls, *idx.descendants(cls)):
+        info = idx.class_info(fq)[1]  # type: ignore[index]
+        if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+            return False  # a protocol stands for the real class, which may have the method
+        if _defines_dunder(ctx, fq, name):
+            return False
+    return True
+
+
+def _len_without_len(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    """WC105: `len(cart)` where `Cart` is a project class that defines no `__len__`."""
+    idx = ctx.index
+    for call in m.len_calls:
+        if not ctx.is_new_line(m, call.line):
+            continue
+        cls = idx.resolve_type(m, call.type_expr)
+        if cls is None or not _lacks_special_method(ctx, cls, "__len__"):
+            continue
+        o_mod, info = idx.class_info(cls)  # type: ignore[misc]
+        yield finding(
+            "WC105",
+            Severity.ERROR,
+            m,
+            call.line,
+            f"`len({call.receiver})` raises TypeError: `{info.name}` ({o_mod.path}:{info.line}) has no `__len__`",
+            f"Add `__len__` to `{info.name}`, or pass an object that has a length.",
+            f"{cls}.__len__",
+        )
+
+
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
@@ -1517,6 +1561,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
 
         yield from _not_context_managers(ctx, m)
+
+        yield from _len_without_len(ctx, m)
 
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:
