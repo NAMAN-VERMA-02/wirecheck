@@ -373,6 +373,7 @@ class _Collector(ast.NodeVisitor):
         # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
         self.shadowed = shadowed or set()
         self.rebound = rebound or set()
+        self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
         self.func_depth = 0
         self.try_depth = 0
@@ -392,6 +393,10 @@ class _Collector(ast.NodeVisitor):
         self.guards: list[set[tuple[str, str]]] = []
         self.attr_error_depth = 0
         self.call_error_depth = 0  # inside `with pytest.raises(TypeError)` and friends
+        self.file_error_depth = 0  # inside `try ... except FileNotFoundError`, `pytest.raises(...)` and friends
+        self.guarded_paths: set[str] = set()  # normalized paths guarded by `os.path.exists(...)` and friends
+        self.cwd_changed = False  # after `monkeypatch.chdir(...)` / `os.chdir(...)` in the current scope
+        self._file_error_lambdas: set[int] = set()  # lambdas passed directly to `assertRaises*(FileNotFoundError, ...)`
         self.store_error_depth = 0  # inside `with pytest.raises(AttributeError)` and friends
         self.own_name = ""  # the module-level function whose body is being read
         self.module_scope = self.scope = _Scope("module")
@@ -404,6 +409,7 @@ class _Collector(ast.NodeVisitor):
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
+        self.none_uses: dict[int, list[tuple[str, int]]] = {}
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
@@ -430,6 +436,15 @@ class _Collector(ast.NodeVisitor):
         if self.func_depth == 1 and len(self.class_stack) == 1 and pyfacts.is_super_call(node):
             return f"@super:{self.class_stack[0]}"
         return ""
+
+    def _shadowed_imports(self) -> set[str]:
+        """Names bound locally or reassigned at module level, hiding top-level imports."""
+        shadowed: set[str] = set()
+        scope: _Scope | None = self.scope
+        while scope is not None:
+            shadowed |= scope.assigned if scope.kind == "module" else scope.bound
+            scope = scope.parent
+        return shadowed
 
     def _guarded(self, receiver: ast.expr, attr: str) -> bool:
         if self.attr_error_depth:
@@ -466,6 +481,8 @@ class _Collector(ast.NodeVisitor):
     def _scope_bind(self, name: str, line: int, imported: bool = False) -> None:
         self._record_bound(name, line)
         scope = self._binding_scope()
+        if scope is self.module_scope and name in scope.bound:
+            self.module_rebound.add(name)
         scope.bound.add(name)
         (scope.imported if imported else scope.assigned).add(name)
         first = scope.binds.get(name)
@@ -519,9 +536,11 @@ class _Collector(ast.NodeVisitor):
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
                 stub=pyfacts.stub_kind(node),
+                type_checking=self.type_checking_depth > 0,
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=pyfacts.call_result(node),
+                returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 is_generator=pyfacts.is_generator(node),
             )
             sym = self.mod.symbols[qual]
@@ -558,6 +577,9 @@ class _Collector(ast.NodeVisitor):
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
+        outer_file_error_depth, self.file_error_depth = self.file_error_depth, 0
+        outer_guarded_paths, self.guarded_paths = self.guarded_paths, set()
+        outer_cwd_changed, self.cwd_changed = self.cwd_changed, False
         outer_store_error_depth, self.store_error_depth = self.store_error_depth, 0
         outer_name_error_depth, self.name_error_depth = self.name_error_depth, 0
         outer_order_loop, self.order_loop_depth = self.order_loop_depth, 0  # a loop around the `def` runs later
@@ -574,6 +596,9 @@ class _Collector(ast.NodeVisitor):
             self.own_name = ""
         self.attr_error_depth = outer_attr_error_depth
         self.call_error_depth = outer_call_error_depth
+        self.file_error_depth = outer_file_error_depth
+        self.guarded_paths = outer_guarded_paths
+        self.cwd_changed = outer_cwd_changed
         self.store_error_depth = outer_store_error_depth
         self.name_error_depth = outer_name_error_depth
         self.order_loop_depth = outer_order_loop
@@ -672,7 +697,14 @@ class _Collector(ast.NodeVisitor):
         self._bind_params(node.args, node.lineno)
         outer_order_loop, self.order_loop_depth = self.order_loop_depth, 0
         outer_order_try, self.order_try_depth = self.order_try_depth, 0
+        outer_guarded_paths, self.guarded_paths = self.guarded_paths, set()
+        outer_cwd_changed, self.cwd_changed = self.cwd_changed, False
+        outer_file_error_depth = self.file_error_depth
+        self.file_error_depth = 1 if id(node) in self._file_error_lambdas else 0
         self.visit(node.body)
+        self.file_error_depth = outer_file_error_depth
+        self.cwd_changed = outer_cwd_changed
+        self.guarded_paths = outer_guarded_paths
         self.order_loop_depth = outer_order_loop
         self.order_try_depth = outer_order_try
         self.scope = outer_scope
@@ -895,9 +927,11 @@ class _Collector(ast.NodeVisitor):
         # NameError is a subclass of them at runtime.
         nameerror_guard = any(h.type is not None and _names_name_error(h.type) for h in node.handlers)
         probes = pyfacts.catches_attribute_error(node)
+        probes_file = pyfacts.catches_file_error(node)
         probes_name = pyfacts.expects_name_error(node)
         self.try_depth += 1
         self.attr_error_depth += probes
+        self.file_error_depth += probes_file
         self.name_error_depth += probes_name
         # Mark top-level (name, line) references in the try body as NameError-guarded.
         # References inside nested functions, classes, lambdas, comprehensions, or
@@ -906,27 +940,58 @@ class _Collector(ast.NodeVisitor):
         if nameerror_guard:
             for stmt in node.body:
                 self._mark_nameerror_guarded(stmt)
+        before_body_guards = set(self.guarded_paths)
         for stmt in node.body:
             self.visit(stmt)
+        body_cwd = self.cwd_changed
+        self.guarded_paths = before_body_guards
         self.attr_error_depth -= probes
+        self.file_error_depth -= probes_file
         self.name_error_depth -= probes_name
         if not guard:
             self.try_depth -= 1
+        handlers_cwd = False
         for handler in node.handlers:
+            before_handler_guards = set(self.guarded_paths)
+            self.cwd_changed = body_cwd
             self.visit(handler)
+            handlers_cwd = handlers_cwd or self.cwd_changed
+            self.guarded_paths = before_handler_guards
+        before_else_guards = set(self.guarded_paths)
+        self.cwd_changed = body_cwd
         for stmt in node.orelse:
             self.visit(stmt)
+        else_cwd = self.cwd_changed
+        self.guarded_paths = before_else_guards
         if guard:
             self.try_depth -= 1
+        before_final_guards = set(self.guarded_paths)
+        self.cwd_changed = body_cwd or handlers_cwd or else_cwd
         for stmt in node.finalbody:
             self.visit(stmt)
+        self.guarded_paths = before_final_guards
 
     visit_TryStar = visit_Try  # Python 3.11+
 
-    def _visit_in_loop(self, node: ast.AST) -> None:
+    def _visit_in_loop(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
         # The body runs again, so a read at the top of it may follow the binding of a previous pass.
         self.order_loop_depth += 1
-        self.generic_visit(node)
+        if isinstance(node, ast.While):
+            self.visit(node.test)
+        else:
+            self.visit(node.target)
+            self.visit(node.iter)
+        before_body_guards = set(self.guarded_paths)
+        for stmt in node.body:
+            self.visit(stmt)
+        body_cwd = self.cwd_changed
+        self.guarded_paths = before_body_guards
+        before_else_guards = set(self.guarded_paths)
+        self.cwd_changed = body_cwd
+        for stmt in node.orelse:
+            self.visit(stmt)
+        self.guarded_paths = before_else_guards
+        self.cwd_changed = body_cwd or self.cwd_changed
         self.order_loop_depth -= 1
 
     visit_For = _visit_in_loop
@@ -936,17 +1001,32 @@ class _Collector(ast.NodeVisitor):
     def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
+        shadowed = self._shadowed_imports()
+        expects_file = pyfacts.expects_file_error(node, imports=self.mod.imports, shadowed=shadowed)
         expects_store = pyfacts.expects_attribute_error(node)
         may_fail = pyfacts.expects_import_error(node)
         probes_name = pyfacts.expects_name_error(node)
         statement = "async with" if isinstance(node, ast.AsyncWith) else "with"
         self.patch_error_depth += probes or expects_store or may_fail  # also `with raises(...), patch(...):`
+        before_with_guards = set(self.guarded_paths)
+        suppresses_file = pyfacts.suppresses_file_error(node, imports=self.mod.imports, shadowed=shadowed)
+        added_file_depth = 0
+
         for item in node.items:
             if isinstance(item.context_expr, ast.Call):
                 self._with_calls[id(item.context_expr)] = statement
+
             self.visit(item)
+
+            if suppresses_file and pyfacts.item_suppresses_file_error(
+                item, imports=self.mod.imports, shadowed=shadowed
+            ):
+                self.file_error_depth += 1
+                added_file_depth += 1
+
         self.attr_error_depth += probes
         self.call_error_depth += expects
+        self.file_error_depth += expects_file
         self.store_error_depth += expects_store
         self.name_error_depth += probes_name
         self.try_depth += may_fail
@@ -954,10 +1034,13 @@ class _Collector(ast.NodeVisitor):
             self.visit(stmt)
         self.attr_error_depth -= probes
         self.call_error_depth -= expects
+        self.file_error_depth -= expects_file + added_file_depth
         self.store_error_depth -= expects_store
         self.name_error_depth -= probes_name
         self.try_depth -= may_fail
         self.patch_error_depth -= probes or expects_store or may_fail
+        if expects_file or added_file_depth:
+            self.guarded_paths = before_with_guards
 
     visit_AsyncWith = visit_With
 
@@ -983,6 +1066,9 @@ class _Collector(ast.NodeVisitor):
             self.mod.is_entry = True
         is_debug = pyfacts.is_debug_guard(test)
         versioned = self._reads_version(test)
+        pos_guards, neg_guards = pyfacts.file_existence_guards(
+            test, imports=self.mod.imports, shadowed=self._shadowed_imports()
+        )
         self.visit(test)
         self.version_depth += versioned
         if is_tc:
@@ -992,16 +1078,29 @@ class _Collector(ast.NodeVisitor):
         main_guard = is_main and not self.func_depth
         if main_guard:
             self.main_depth += 1
+
+        before_body_guards = set(self.guarded_paths)
+        incoming_cwd = self.cwd_changed
+        self.guarded_paths |= pos_guards
         for stmt in node.body:
             self.visit(stmt)
+        body_cwd = self.cwd_changed
+        self.guarded_paths = before_body_guards
+
         if main_guard:
             self.main_depth -= 1
         if is_debug:
             self.debug_depth -= 1
         if is_tc:
             self.type_checking_depth -= 1
+        before_else_guards = set(self.guarded_paths)
+        self.cwd_changed = incoming_cwd
+        self.guarded_paths |= neg_guards
         for stmt in node.orelse:
             self.visit(stmt)
+        else_cwd = self.cwd_changed
+        self.guarded_paths = before_else_guards
+        self.cwd_changed = body_cwd or else_cwd
         # `if sys.version_info < (3, 11): raise ...` leaves every later line behind the check too.
         leaves = isinstance(node.body[-1], (ast.Raise, ast.Return)) or (
             isinstance(node.body[-1], ast.Expr)
@@ -1009,6 +1108,38 @@ class _Collector(ast.NodeVisitor):
             and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
         )
         self.version_depth -= versioned and not leaves
+        if neg_guards and pyfacts.terminates_scope(node.body[-1]):
+            self.guarded_paths |= neg_guards
+
+    def visit_IfExp(self, node: ast.IfExp) -> None:
+        pos_guards, neg_guards = pyfacts.file_existence_guards(
+            node.test, imports=self.mod.imports, shadowed=self._shadowed_imports()
+        )
+        self.visit(node.test)
+        incoming_cwd = self.cwd_changed
+        before_body = set(self.guarded_paths)
+        self.guarded_paths |= pos_guards
+        self.visit(node.body)
+        body_cwd = self.cwd_changed
+        self.guarded_paths = before_body
+        self.cwd_changed = incoming_cwd
+        before_else = set(self.guarded_paths)
+        self.guarded_paths |= neg_guards
+        self.visit(node.orelse)
+        else_cwd = self.cwd_changed
+        self.guarded_paths = before_else
+        self.cwd_changed = body_cwd or else_cwd
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        before_guards = set(self.guarded_paths)
+        imports = self.mod.imports
+        shadowed = self._shadowed_imports()
+        is_and = isinstance(node.op, ast.And)
+        for value in node.values:
+            self.visit(value)
+            pos_guards, neg_guards = pyfacts.file_existence_guards(value, imports=imports, shadowed=shadowed)
+            self.guarded_paths |= pos_guards if is_and else neg_guards
+        self.guarded_paths = before_guards
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         last = node.body[-1]
@@ -1162,6 +1293,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.dunder_all_partial = True
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
+        site.none_result_uses = self.none_uses.get(id(node), [])
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
@@ -1195,7 +1327,27 @@ class _Collector(ast.NodeVisitor):
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 self.mod.string_refs.add(arg.value)
+        shadowed = self._shadowed_imports()
+        if (
+            not self.file_error_depth
+            and (path_lit := pyfacts.read_path_literal(node, imports=self.mod.imports, shadowed=shadowed)) is not None
+            and not (self.cwd_changed and not pyfacts.is_absolute_data_path(path_lit.value))
+            and pyfacts.normalise_data_path(path_lit.value) not in self.guarded_paths
+        ):
+            self.mod.path_refs.append(NameUse(path_lit.value, path_lit.lineno))
+        if (written := pyfacts.write_path_literal(node, imports=self.mod.imports, shadowed=shadowed)) is not None:
+            self.guarded_paths.add(pyfacts.normalise_data_path(written.value))
+        if pyfacts.is_chdir_call(node, imports=self.mod.imports, shadowed=shadowed):
+            self.cwd_changed = True
+        expects_file = pyfacts.is_file_error_assert_raises(node)
+        guarded_lambda = node.args[1] if expects_file and isinstance(node.args[1], ast.Lambda) else None
+        if guarded_lambda is not None:
+            self._file_error_lambdas.add(id(guarded_lambda))
+        self.file_error_depth += expects_file
         self.generic_visit(node)
+        self.file_error_depth -= expects_file
+        if guarded_lambda is not None:
+            self._file_error_lambdas.discard(id(guarded_lambda))
 
     def _import_module_literal(self, node: ast.Call) -> str | None:
         """The string argument of importlib.import_module() when it is a literal."""
@@ -1340,11 +1492,22 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses = pyfacts.result_uses(tree)
+    collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
+        match stmt:
+            case ast.Assign(targets=targets):
+                mod.sets_down_revision |= any(
+                    isinstance(target, ast.Name) and target.id == "down_revision" for target in targets
+                )
+            case ast.AnnAssign(target=ast.Name(id="down_revision"), value=value) if value is not None:
+                mod.sets_down_revision = True
         collector.visit(stmt)
+    for sym in mod.top_level():
+        if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
+            sym.returns_only_none = False
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])

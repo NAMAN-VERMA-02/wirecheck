@@ -1336,6 +1336,109 @@ def test_wc102_conda_variant_filename_and_short_form_pass_check(tmp_path, staged
     assert f.symbol == "third_fake_pkg"
 
 
+def test_requirements_local_folders_read_manifest_or_folder_name(tmp_path):
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    write(
+        outside,
+        {"pyproject.toml": '[project]\nname = "should-not-be-read"\n'},
+    )
+    write(
+        root,
+        {
+            "requirements.txt": """
+                ./libs/paylib
+                -e ./libs/cfg_pkg
+                --editable=./libs/poetry_pkg
+                ./libs/bare_pkg
+                ./libs/extra_pkg[dev]
+                ./libs/marker_pkg; python_version >= "3.11"
+                -e ../outside
+                -e .
+                ./libs/missing_dir
+                ./wheels/pkg-1.0.whl
+                -e git+https://example.invalid/repo.git#egg=vcs_pkg
+                https://example.invalid/file.whl
+                requests>=2.0
+            """,
+            "libs/paylib/pyproject.toml": '[project]\nname = "pay_core"\n',
+            "libs/cfg_pkg/setup.cfg": "[metadata]\nname = cfg_dist\n",
+            "libs/poetry_pkg/pyproject.toml": '[tool.poetry]\nname = "poetry_dist"\n',
+            "libs/bare_pkg/README.md": "no package manifest\n",
+            "libs/extra_pkg/pyproject.toml": '[project]\nname = "extra_dist"\n',
+            "libs/marker_pkg/pyproject.toml": '[project]\nname = "marker_dist"\n',
+            "wheels/pkg-1.0.whl": "",
+            "pyproject.toml": '[project]\nname = "root_pkg"\n',
+        },
+    )
+    names = declared_distributions(root)
+    assert {
+        "pay-core",
+        "cfg-dist",
+        "poetry-dist",
+        "bare-pkg",
+        "extra-dist",
+        "marker-dist",
+        "vcs-pkg",
+        "requests",
+    } <= names
+    assert "should-not-be-read" not in names
+    assert "outside" not in names
+    assert "root-pkg" not in names
+    assert "missing-dir" not in names
+    assert "pkg-1-0-whl" not in names
+
+
+def test_requirements_local_relative_parent_inside_repo_is_followed(tmp_path):
+    write(
+        tmp_path,
+        {
+            "services/api/requirements.txt": "-e ../../libs/shared\n",
+            "libs/shared/pyproject.toml": '[project]\nname = "shared_lib"\n',
+        },
+    )
+    oracle = DependencyOracle(tmp_path, set(), manifest_dirs=["services/api"])
+    assert "shared-lib" in oracle.declared
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_local_folder_in_requirements_passes_check(tmp_path, staged):
+    root = tmp_path / "repo"
+    write(
+        tmp_path / "outside_fake",
+        {"pyproject.toml": '[project]\nname = "outside_fake"\n'},
+    )
+    repo = (
+        Repo(root)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "requirements.txt": "./libs/first_dir\n-e ./libs/second_fake_pkg\n-e ../outside_fake\n",
+                "libs/first_dir/pyproject.toml": '[project]\nname = "first_fake_pkg"\n',
+                "libs/second_fake_pkg/README.md": "fallback to folder name\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\nimport outside_fake\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("libs/first_dir/pyproject.toml", "libs/second_fake_pkg/README.md")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "outside_fake"
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_local_folder_named_in_setup_py(tmp_path, staged):
+    setup = 'from setuptools import setup\n\nsetup(name="named_fake_pkg", version="1")\n'
+    files = {"app/__init__.py": "", "requirements.txt": "./libs/folder\n", "libs/folder/setup.py": setup}
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"app/a.py": "import named_fake_pkg\n"})
+    repo.git("add", "-A")
+    assert not findings_for(repo.check(staged=staged), "WC102")
+
+
 @pytest.mark.parametrize(
     "module, dist",
     [
@@ -1607,3 +1710,80 @@ def test_wc102_allows_dependency_also_in_dynamic_setuptools_dependencies(tmp_pat
     repo.write({"app/pay.py": "import flask\n"})
 
     assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "git+https://github.com/acme/paylib.git",
+        "git+https://github.com/acme/paylib@v1.2",
+        "git+ssh://git@github.com/acme/paylib.git",
+        "https://github.com/acme/paylib/archive/main.zip",
+        "git+https://github.com/acme/paylib.git@feature/test",
+        "git+https://github.com/acme/paylib.git#subdirectory=src",
+    ],
+)
+def test_requirements_infers_git_repository_name(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == {"paylib"}
+
+
+@pytest.mark.parametrize(
+    ("requirement", "expected"),
+    [
+        ("git+https://github.com/acme/paylib.git#egg=otherlib", {"otherlib"}),
+        ("otherlib @ git+https://github.com/acme/paylib.git", {"otherlib"}),
+        ("git+https://github.com/acme/Pay_Lib.git", {"pay-lib"}),
+        ("--index-url https://example.org/simple", set()),
+        ("https://example.org/", set()),
+        ("requests>=2.0", {"requests"}),
+    ],
+)
+def test_requirements_git_name_precedence(tmp_path, requirement, expected):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == expected
+
+
+def test_wc102_accepts_git_repository_dependency(tmp_path):
+    repo = Repo(tmp_path).write(
+        {
+            "app/__init__.py": "",
+            "requirements.txt": "git+https://github.com/acme/paylib.git\n",
+        }
+    )
+    repo.commit()
+    repo.write({"app/a.py": "import paylib\nimport wirecheck_missing_fake_pkg\n"})
+    repo.git("add", "-A")
+
+    (finding,) = findings_for(repo.check(staged=True), "WC102")
+    assert finding.symbol == "wirecheck_missing_fake_pkg"
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "https://example.com/downloads/requests",
+        "https://example.com/packages/paylib.whl",
+        "https://github.com/acme/paylib",
+        "https://example.com/",
+        "git+https://github.com/",
+        "git+https://[invalid/acme/paylib.git",
+    ],
+)
+def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == set()
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        'git+https://github.com/acme/paylib.git ; python_version > "3"',
+        "--editable=git+https://github.com/acme/paylib.git",
+        "git+https://github.com/acme/mono.git#subdirectory=libs/paylib",
+        "git+https://github.com/acme/mono.git#subdirectory=libs/x&egg=paylib",
+    ],
+)
+def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert "paylib" in declared_distributions(tmp_path)

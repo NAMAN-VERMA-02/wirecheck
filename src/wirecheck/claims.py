@@ -18,10 +18,13 @@ the object of the verb is checked ("Added retries to `fetch`" checks nothing abo
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import difflib
 import json
 import re
 import shlex
+import textwrap
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -174,6 +177,16 @@ _STASH = re.compile(r"\bgit\b[^;&|\n]*\sstash\b(?!\s+(?:list|show|drop|clear|pop
 _INSTALLS = {"install", "add", "sync", "lock", "uninstall", "remove", "ci"}
 _PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun", "uv", "poetry", "pipenv", "pdm", "cargo", "apt", "apt-get", "brew"}
 _RUN_PREFIXES = {"uv", "poetry", "pipenv", "pdm", "hatch", "pixi", "rye"}
+# Options whose value is the next word, before `run`, before the service, and before the command.
+_COMPOSE_VALUES = {
+    *("-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory"),
+    *("--ansi", "--parallel", "--progress"),
+}
+_COMPOSE_RUN_VALUES = {
+    *("-e", "--env", "--env-from-file", "-l", "--label", "--name", "-p", "--publish", "--pull", "-u", "--user"),
+    *("-v", "--volume", "-w", "--workdir", "--cap-add", "--cap-drop"),
+}
+_CONDA_RUN_VALUES = {"-n", "--name", "-p", "--prefix", "--cwd"}
 _SHELL_TOOLS = {"Bash", "PowerShell"}
 # Tools that can run a test suite where this transcript does not show it.
 _DELEGATES = re.compile(r"^(?:Task|Agent)$|^mcp__.*(?:run|exec|shell|bash|terminal|command|test)", re.I)
@@ -240,6 +253,32 @@ def _without_wrappers(args: list[str]) -> list[str]:
     return args
 
 
+def _after_options(args: list[str], with_value: set[str]) -> list[str]:
+    """What follows the leading options. `with_value` names those whose value is the next word."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "--":
+            return args[i + 1 :]
+        i += 2 if args[i] in with_value else 1
+    return args[i:]
+
+
+def _in_environment(args: list[str]) -> list[str]:
+    """The command that `docker compose run SERVICE` or `conda run -n NAME` starts, or [] for anything else."""
+    program = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe") if args else ""
+    if program == "conda" and args[1:2] == ["run"]:
+        return _after_options(args[2:], _CONDA_RUN_VALUES)
+    if program == "docker" and args[1:2] == ["compose"]:
+        args = args[1:]
+    elif program != "docker-compose":
+        return []
+    args = _after_options(args[1:], _COMPOSE_VALUES)
+    # With `--entrypoint` the words after the service are arguments of another program.
+    if args[:1] != ["run"] or any(a.split("=")[0] == "--entrypoint" for a in args):
+        return []
+    return _after_options(args[1:], _COMPOSE_RUN_VALUES)[1:]
+
+
 def _test_command(command: str) -> tuple[str, bool, bool] | None:
     """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
     if not _TEST_WORD.search(command):
@@ -261,6 +300,10 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
                 return inner
             maybe, args = inner or maybe, []
         if args and not _DRY_RUN.intersection(args):
+            if inside := _in_environment(args):
+                inner = _test_command(shlex.join(inside))
+                if inner and inner[1]:
+                    return inner
             args[0] = args[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
             line = " ".join(args)
             if match := _TEST_CMD.match(line):
@@ -1160,6 +1203,20 @@ _DOCS_PASSIVE = re.compile(
     r"^\W*(README|readme|CHANGELOG|changelog|docstrings?|documentation|docs)\b[^.]{0,40}?\b(updated|added|extended|revised)\b",
     re.IGNORECASE,
 )
+_TYPE_HINTS = re.compile(
+    rf"\b({_ADD})\b\s+"
+    r"(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\b"
+    # "type hint support", "type hints section": about something else than an annotation
+    r"(?!\s+(?:support|docs?|documentation|sections?|guides?|tests?|check\w*|pars\w+|coverage|claims?|rules?)\b)"
+    r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
+    re.IGNORECASE,
+)
+_TYPE_HINTS_PASSIVE = re.compile(
+    r"^\W*(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\s+"
+    r"(?:were|have\s+been|are)\s+(?:added|introduced|included|implemented|written|created)\b"
+    r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
+    re.IGNORECASE,
+)
 _EXTS = (
     r"py|pyi|ts|tsx|js|jsx|mjs|cjs|md|rst|toml|ya?ml|json|cfg|ini|rs|go|"
     r"java|kt|rb|php|sh|txt|html|css|scss|sql|c|h|cpp|hpp|cs|swift|lock|in|"
@@ -1749,6 +1806,13 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             m = _DOCS_PASSIVE.match(st)
             if m:
                 add(Claim("docs", no, st, verb="add", target=m.group(1).lower()))
+        m = _TYPE_HINTS.search(st)
+        if m:
+            add(Claim("type_hints", no, st, verb="add", target=(m.group(2) or "").strip()))
+        else:
+            m = _TYPE_HINTS_PASSIVE.match(st)
+            if m:
+                add(Claim("type_hints", no, st, verb="add", target=(m.group(1) or "").strip()))
         verb_m = re.match(
             rf"^(?:I\s+|We\s+|This PR\s+|This change\s+)?({_ADD}|{_CHANGE}|{_REMOVE}|{_RENAME})\b(.*)$",
             st,
@@ -1801,7 +1865,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
-        if verb in ("add", "remove"):
+        if verb in ("add", "remove") and not _TYPE_HINTS.search(st):
             for tok in _code_objects(rest):
                 if verb == "add" and (option := _cli_option(tok)):
                     add(Claim("cli_option", no, st, verb=verb, target=option))
@@ -1825,6 +1889,8 @@ _TEST_DEF = re.compile(
     r"^\s*TEST(?:_F)?\s*\(\s*\w+\s*,\s*\w+\s*\)|"
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
+_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*[(\[]")
+_ANNOTATION_PART = re.compile(r"->|\w\s*:\s*[A-Za-z_'\"]")  # one line of a longer signature
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
 # Python doctest prompts in source files can provide executable examples.
 _PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
@@ -2606,6 +2672,106 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             f = ev.broken_callers[0]
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
+    if claim.kind == "type_hints":
+        target = claim.target.removesuffix("()").rsplit(".", 1)[-1] if claim.target else ""
+        uncertain = ev.truncated
+        saw_target = False
+        has_python = False
+
+        for f in files:
+            if not f.added:
+                continue
+
+            if not f.path.lower().endswith((".py", ".pyi")):
+                if not f.path.lower().endswith((".md", ".rst", ".txt", ".adoc")):
+                    uncertain = True
+                continue
+
+            has_python = True
+            lines = f.added
+
+            for i, line in enumerate(lines):
+                if m := _TYPE_HINT_DEF.match(line):
+                    name = m.group(1)
+                    if target and name != target:
+                        continue
+
+                    saw_target = True
+                    func = None
+
+                    for end in range(i + 1, min(len(lines), i + 100) + 1):
+                        if end > i + 1 and _TYPE_HINT_DEF.match(lines[end - 1]):
+                            break  # the rest of the signature is not in the added lines
+                        signature = textwrap.dedent("\n".join(lines[i:end]))
+                        for body in ("\n    pass\n", ""):  # without a body: `def f(x: int): ...`
+                            with contextlib.suppress(SyntaxError):
+                                tree = ast.parse(signature + body)
+                                if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                    func = tree.body[0]
+                                    break
+                        if func is not None:
+                            break
+
+                    if func is None:
+                        uncertain = True
+                        continue
+
+                    args = func.args
+                    params = [
+                        *args.posonlyargs,
+                        *args.args,
+                        *args.kwonlyargs,
+                    ]
+
+                    if args.vararg:
+                        params.append(args.vararg)
+                    if args.kwarg:
+                        params.append(args.kwarg)
+
+                    if func.returns is not None or any(arg.annotation is not None for arg in params):
+                        return Verdict(claim, "backed", f"type hints added to `{name}` in `{f.path}`")
+
+                elif m := re.match(r"^(\s*)class\s+([A-Za-z_]\w*)\b", line):
+                    name = m.group(2)
+                    if target and name != target:
+                        continue
+
+                    saw_target = True
+                    indent = len(m.group(1))
+
+                    for part in lines[i + 1 :]:
+                        if not part.strip():
+                            continue
+
+                        level = len(part) - len(part.lstrip())
+                        if level <= indent:
+                            break
+
+                        try:
+                            tree = ast.parse(part.strip())
+                        except SyntaxError:
+                            uncertain = True
+                            continue
+
+                        if any(isinstance(node, ast.AnnAssign) for node in tree.body):
+                            return Verdict(claim, "backed", f"type annotation added to `{name}` in `{f.path}`")
+
+                else:
+                    try:
+                        tree = ast.parse(line.strip())
+                    except SyntaxError:
+                        uncertain = uncertain or bool(_ANNOTATION_PART.search(line))
+                        continue
+
+                    for node in tree.body:
+                        if isinstance(node, ast.AnnAssign):
+                            name = node.target.id if isinstance(node.target, ast.Name) else ""
+                            if not target or name == target:
+                                return Verdict(claim, "backed", f"type annotation added in `{f.path}`")
+
+        if uncertain or not has_python or (target and not saw_target):
+            return Verdict(claim, "unknown", "the added lines do not establish whether type hints were added")
+        return Verdict(claim, "unbacked", "no matching type annotations found in added lines")
     if claim.kind == "dependency":
         return _verify_dependency(claim, ev)
     if claim.kind == "no_deps":
@@ -2635,6 +2801,7 @@ _LABEL = {
     "format_run": "a formatter ran",
     "git_action": "changes were committed or pushed",
     "compat": "nothing breaks",
+    "type_hints": "type hints were added",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
     "coverage": "coverage is at that number",

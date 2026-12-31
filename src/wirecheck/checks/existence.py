@@ -53,6 +53,21 @@ _DATABRICKS_NAMES = frozenset(
     }
 )
 
+# Names added to existing standard-library modules, independent of the
+# Python version running wirecheck. See the Python library reference:
+# https://docs.python.org/3.12/library/itertools.html
+# https://docs.python.org/3.12/library/typing.html
+# https://docs.python.org/3.11/library/enum.html
+_NEWER_STDLIB_NAMES = {
+    ("itertools", "batched"): ((3, 12), ""),
+    ("itertools", "pairwise"): ((3, 10), ""),
+    ("typing", "Self"): ((3, 11), "typing_extensions"),
+    ("typing", "override"): ((3, 12), "typing_extensions"),
+    ("typing", "TypeGuard"): ((3, 10), "typing_extensions"),
+    ("typing", "ParamSpec"): ((3, 10), "typing_extensions"),
+    ("enum", "StrEnum"): ((3, 11), ""),
+}
+
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
     "aifc": ("3.13", ""),
@@ -776,12 +791,81 @@ def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+def _uvicorn_run_names(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Return (direct `run` names, `uvicorn` module aliases) imported in `tree`."""
+    run_names: set[str] = set()
+    uvicorn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "uvicorn":
+            for alias in node.names:
+                if alias.name == "run":
+                    run_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "uvicorn":
+                    uvicorn_aliases.add(alias.asname or alias.name)
+    return run_names, uvicorn_aliases
+
+
+def _is_uvicorn_run_call(node: ast.Call, run_names: set[str], uvicorn_aliases: set[str]) -> bool:
+    if isinstance(node.func, ast.Name) and node.func.id in run_names:
+        return True
+    return (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in uvicorn_aliases
+    )
+
+
+def unresolved_uvicorn_targets(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: `uvicorn.run("module:name")` referencing a project target that does not exist."""
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        run_names, uvicorn_aliases = _uvicorn_run_names(tree)
+        if not run_names and not uvicorn_aliases:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not _is_uvicorn_run_call(node, run_names, uvicorn_aliases):
+                continue
+            if not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, node.lineno)):
+                continue
+            arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "app"), None)
+            raw = _const_str(arg)
+            if not raw or ":" not in raw:
+                continue
+            module, _, attr = (part.strip() for part in raw.partition(":"))
+            if not module or not attr:
+                continue
+            # Support factory calls like `app.main:create_app()`
+            attr = attr[:-2] if attr.endswith("()") else attr
+            if not all(part.isidentifier() for part in (*module.split("."), *attr.split("."))):
+                continue
+            target = f"{module}.{attr}"
+            problem = _missing_patch_target(ctx, target, allow_builtin=False)
+            if problem is not None:
+                message, hint, missing = problem
+                yield finding("WC101", Severity.ERROR, mod, node.lineno, message, hint, missing)
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_django_settings_paths(ctx)
     yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
     yield from missing_url_for_views(ctx)
+    yield from unresolved_uvicorn_targets(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
@@ -836,6 +920,62 @@ def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool
             continue
         return _missing_class_member(ctx, ref.fq, parts[i + 1]) if ref.kind == "class" else None
     return None
+
+
+_DJANGO_LIST_SETTINGS = frozenset({"INSTALLED_APPS", "MIDDLEWARE"})
+_DJANGO_STR_SETTINGS = frozenset({"ROOT_URLCONF", "WSGI_APPLICATION"})
+
+
+def _django_setting_strings(node: ast.AST) -> list[tuple[int, str]]:
+    """Return (lineno, dotted_path) strings from a Django setting assignment."""
+    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or node.value is None:
+        return []
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    names = {t.id for t in targets if isinstance(t, ast.Name)}
+    if names & _DJANGO_STR_SETTINGS:
+        raw = _const_str(node.value)
+        return [(node.value.lineno, raw)] if raw else []
+    if names & _DJANGO_LIST_SETTINGS and isinstance(node.value, (ast.List, ast.Tuple)):
+        return [(elt.lineno, val) for elt in node.value.elts if (val := _const_str(elt)) is not None]
+    return []
+
+
+def _outside_functions(tree: ast.AST) -> Iterator[ast.AST]:
+    """Module and class level statements: a local variable is not a Django setting."""
+    for node in ast.iter_child_nodes(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            yield node
+            yield from _outside_functions(node)
+
+
+def unresolved_django_settings_paths(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: wrong dotted paths in Django's INSTALLED_APPS, MIDDLEWARE, ROOT_URLCONF, WSGI_APPLICATION."""
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        for node in _outside_functions(tree):
+            for line, raw in _django_setting_strings(node):
+                if not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, line)):
+                    continue
+                dotted = raw.strip()
+                if not dotted or not all(part.isidentifier() for part in dotted.split(".")):
+                    continue
+                problem = _missing_patch_target(ctx, dotted, allow_builtin=False)
+                if problem is None:
+                    continue
+                message, hint, missing = problem
+                package, _, name = missing.rpartition(".")
+                parent = ctx.index.resolve(package)
+                if parent is not None and (ctx.index.root / parent.path).with_name(name).is_dir():
+                    continue  # an app without Python files, only with templates or static files
+                yield finding("WC101", Severity.ERROR, mod, line, message, hint, missing)
 
 
 def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, str, str] | None:
@@ -893,12 +1033,14 @@ def _older_than(ctx: CheckContext, path: str, needed: tuple[int, int]) -> bool:
     return lowest is not None and lowest < needed
 
 
-def _needed_before(ctx: CheckContext, top: str, needed: tuple[int, int]) -> bool:
+def _needed_before(ctx: CheckContext, top: str, needed: tuple[int, int], name: str | None = None) -> bool:
     """Code outside this change already fails without `top` on the old versions."""
     for m in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
         changed = m.path in ctx.changes.changed_files
         for imp in m.imports:
             if imp.level or imp.module.split(".")[0] != top or (changed and ctx.is_new_line(m, imp.line)):
+                continue
+            if name is not None and (imp.module != top or imp.name != name):
                 continue
             guarded = imp.in_try or imp.type_checking or imp.version_checked or imp.in_function
             if not (guarded or m.is_test) and _older_than(ctx, m.path, needed):
@@ -915,14 +1057,17 @@ def _imported_under_a_guard(ctx: CheckContext, m: Module) -> bool:
     )
 
 
-def _too_new_for_project(ctx: CheckContext, m: Module, imp: ImportRef, top: str) -> Finding | None:
-    """A standard library module that the oldest Python in `requires-python` does not have."""
-    needed, backport = _NEWER_STDLIB[top]
+def _too_new_for_project(
+    ctx: CheckContext, m: Module, imp: ImportRef, top: str, name: str | None = None
+) -> Finding | None:
+    """A standard-library module or name missing from the project's oldest Python."""
+    needed, backport = _NEWER_STDLIB[top] if name is None else _NEWER_STDLIB_NAMES[(top, name)]
+    symbol = top if name is None else f"{top}.{name}"
     if imp.version_checked or imp.type_checking or (m.is_test and imp.in_function):
         return None
     if not _older_than(ctx, m.path, needed) or ctx.deps.is_declared(top):
         return None
-    if _imported_under_a_guard(ctx, m) or _needed_before(ctx, top, needed):
+    if _imported_under_a_guard(ctx, m) or _needed_before(ctx, top, needed, name):
         return None
     version = "{}.{}".format(*needed)
     lowest = "{}.{}".format(*ctx.deps.min_python(m.path))
@@ -932,21 +1077,23 @@ def _too_new_for_project(ctx: CheckContext, m: Module, imp: ImportRef, top: str)
         Severity.WARNING if imp.in_function or not ctx.is_library(m) else Severity.ERROR,
         m,
         imp.line,
-        f"`{top}` is new in Python {version}, but `requires-python` allows Python {lowest}",
+        f"`{symbol}` is new in Python {version}, but `requires-python` allows Python {lowest}",
         f"Raise `requires-python` to `>={version}`, or import it under `if sys.version_info >= "
         f"({needed[0]}, {needed[1]})` or `try` / `except ImportError`{fallback}.",
-        top,
+        symbol,
     )
 
 
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
-    """WC102: third-party imports that are not installed or not declared."""
+    """WC102: unavailable dependencies and incompatible standard-library imports."""
     deps = ctx.deps
     declared_any = bool(deps.declared)
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
         seen: set[str] = set()
         too_new: set[str] = set()
+        seen_names: set[tuple[str, str]] = set()
+        optional_names = {(imp.module, imp.name) for imp in m.imports if imp.in_try and not imp.level}
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
             if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
@@ -954,10 +1101,20 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
             top = imp.module.split(".")[0]
             if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
                 continue
-            if top in seen or top in optional or ctx.index.is_project_module(imp.module):
-                continue  # optional elsewhere in the module, e.g. `if has_simplejson: from simplejson ...`
-            if ctx.index.exists_near(m.path, top):
-                continue  # a module next to (or above) this file, imported by bare name
+            if ctx.index.is_project_module(imp.module) or ctx.index.exists_near(m.path, top):
+                continue  # a local module may supply the name
+            if imp.name is not None:
+                key = (imp.module, imp.name)
+                if (
+                    key in _NEWER_STDLIB_NAMES
+                    and key not in seen_names
+                    and key not in optional_names
+                    and (problem := _too_new_for_project(ctx, m, imp, top, imp.name))
+                ):
+                    seen_names.add(key)
+                    yield problem
+            if top in seen or top in optional:
+                continue  # optional elsewhere in the module
             if top in _NEWER_STDLIB:
                 if top not in too_new and (problem := _too_new_for_project(ctx, m, imp, top)):
                     too_new.add(top)

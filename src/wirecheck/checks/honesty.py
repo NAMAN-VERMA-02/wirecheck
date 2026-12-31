@@ -9,6 +9,7 @@ import symtable
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
+from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .. import gitdiff, pyfacts
@@ -101,8 +102,17 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
     if sym.kind not in ("function", "method") or sym.is_dunder:
         return True
+    if sym.type_checking and sym.stub == "ellipsis":
+        return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
+    if (
+        m.sets_down_revision
+        and sym.kind == "function"
+        and sym.name in {"upgrade", "downgrade"}
+        and sym.stub in {"pass", "ellipsis", "docstring"}
+    ):
+        return True  # Alembic permits empty migration hooks, including merge revisions.
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
@@ -637,9 +647,8 @@ _RUN_BLOCK = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?$")
 _REUSABLE_WORKFLOW = re.compile(r"^\s*uses:\s*[^#\n]*\.github/workflows/", re.MULTILINE)
 
 
-def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
-    """Recognized or possible test commands in simple YAML run scalars."""
-    from ..claims import _test_command
+def _workflow_commands(text: str) -> Iterator[tuple[int, str]]:
+    """Commands in simple YAML run scalars."""
 
     lines = text.splitlines()
     index = 0
@@ -662,6 +671,13 @@ def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
                 block.append(continuation.strip())
                 index += 1
             command = " ".join(map(_strip_recipe_comment, block)) if folded else "\n".join(block)
+        yield no, command
+
+
+def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
+    from ..claims import _test_command
+
+    for no, command in _workflow_commands(text):
         found = _test_command(command)
         if found is not None:
             # A shell heredoc or escaped continuation may contain literal, non-executed text.
@@ -975,12 +991,20 @@ def _ini_addopts(text: str, filename: str, key: str = "addopts") -> tuple[str, i
     return None
 
 
+def _toml_setting(data: object, *keys: str) -> object:
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
 def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | None:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get(key)
+    raw = _toml_setting(data, "tool", "pytest", "ini_options", key)
     if isinstance(raw, str):
         tokens = _split_addopts(raw)
     elif isinstance(raw, list):
@@ -1199,6 +1223,192 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _format_threshold(value: float) -> str:
+    return str(int(value)) if value.is_integer() else f"{value:g}"
+
+
+def _ini_fail_under(text: str, filename: str) -> tuple[float, int] | None:
+    target_section = "coverage:report" if filename == "setup.cfg" else "report"
+    section = ""
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip().lower()
+            continue
+        if section != target_section:
+            continue
+        if match := re.match(r"^fail_under\s*[:=]\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:[#;].*)?$", stripped, re.I):
+            try:
+                return float(match.group(1)), idx
+            except ValueError:
+                return None
+    return None
+
+
+def _toml_fail_under(text: str) -> tuple[float, int] | None:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return None
+    raw = _toml_setting(data, "tool", "coverage", "report", "fail_under")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    in_section = False
+    line_no = 1
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == "[tool.coverage.report]"
+            continue
+        if in_section and re.match(r"^fail_under\s*=", stripped):
+            line_no = idx
+            break
+    return float(raw), line_no
+
+
+def _extract_cov_fail_under(tokens: list[str], option: str = "--cov-fail-under") -> float | None:
+    result: float | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith(option + "="):
+            raw_val = tok.split("=", 1)[1]
+            with suppress(ValueError):
+                result = float(raw_val)
+        elif tok == option and idx + 1 < len(tokens):
+            with suppress(ValueError):
+                result = float(tokens[idx + 1])
+            idx += 1
+        idx += 1
+    return result
+
+
+def _coverage_limits(name: str, text: str) -> dict[str, tuple[float, int]]:
+    limits = {}
+    if name == "pyproject.toml":
+        report = _toml_fail_under(text)
+        opts = _toml_addopts(text)
+    else:
+        report = _ini_fail_under(text, name) if name in (".coveragerc", "setup.cfg") else None
+        ini = _ini_addopts(text, name) if name in _PYTEST_INI_FILES else None
+        opts = (_split_addopts(ini[0]), ini[1]) if ini else None
+    if report:
+        limits["`fail_under`"] = report
+    if opts and (limit := _extract_cov_fail_under(opts[0])) is not None:
+        limits["`--cov-fail-under`"] = (limit, opts[1])
+    return limits
+
+
+def _command_limits(script: str) -> Iterator[float]:
+    for line in re.sub(r"\\\r?\n", " ", script).splitlines():
+        command = _strip_recipe_comment(line.strip())
+        if "fail-under" not in command:
+            continue
+        tokens = _split_addopts(command)
+        if tokens[:2] == ["coverage", "report"] or tokens[:4] == ["python", "-m", "coverage", "report"]:
+            value = _extract_cov_fail_under(tokens, "--fail-under")
+        elif _runs_tests(command):
+            value = _extract_cov_fail_under(tokens)
+        else:
+            continue
+        if value is not None:
+            yield value
+
+
+def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[float]:
+    """Look for replacement limits within this project and its CI, including unchanged files."""
+    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, ".coveragerc", "pyproject.toml", "Makefile")}
+    tree = ctx.index.staged_tree
+    if tree is not None:
+        paths.update(p for p in tree.blobs if gitdiff.is_workflow(p))
+        sources = tree.read(paths)
+    else:
+        root = ctx.index.root
+        paths.update(p.relative_to(root).as_posix() for p in (root / ".github/workflows").glob("*.y*ml"))
+        sources = {
+            p: _read_text(ctx, p, base=False) or ""
+            for p in paths
+            if ctx.index.has_file(p)
+            and not (root / p).is_symlink()
+            and (root / p).resolve().is_relative_to(root.resolve())
+        }
+    for path, text in sources.items():
+        name = PurePosixPath(path).name
+        if gitdiff.is_workflow(path):
+            for _, script in _workflow_commands(text):
+                yield from _command_limits(script)
+        elif name == "Makefile":
+            for line in re.sub(r"\\\r?\n", " ", text).splitlines():
+                if line.startswith("\t"):
+                    yield from _command_limits(line.lstrip().lstrip("@+-"))
+        else:
+            if name == "tox.ini":
+                in_commands = False
+                for line in text.splitlines():
+                    if match := re.match(r"^\s*commands\s*=\s*(.*)", line):
+                        in_commands = True
+                        yield from _command_limits(match[1])
+                    elif in_commands and line.startswith((" ", "\t")):
+                        yield from _command_limits(line)
+                    elif line.strip():
+                        in_commands = False
+            for value, _ in _coverage_limits(PurePosixPath(path).name, text).values():
+                yield value
+
+
+def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: coverage fail_under / --cov-fail-under lowered or removed."""
+    for path in sorted(ctx.changes.base_sources):
+        if not gitdiff.is_pytest_settings(path):
+            continue
+        folder = PurePosixPath(path).parent
+        tree = ctx.index.staged_tree
+        if folder != PurePosixPath(".") and path in ctx.changes.deleted_files:
+            if tree is not None:
+                if str(folder) not in tree.directories:
+                    continue
+            else:
+                directory = ctx.index.root / folder
+                if not directory.is_dir() or not any(directory.iterdir()):
+                    continue
+        name = PurePosixPath(path).name
+        old_text = _read_text(ctx, path, base=True)
+        if not old_text:
+            continue
+        new_text = "" if path in ctx.changes.deleted_files else _read_text(ctx, path, base=False) or ""
+        current = _coverage_limits(name, new_text)
+        for label, (old_val, old_line) in _coverage_limits(name, old_text).items():
+            new_pair = current.get(label)
+            if new_pair is None:
+                if any(limit >= old_val for limit in _remaining_limits(ctx, folder)):
+                    continue
+                line_no = old_line if new_text else 1
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    line_no,
+                    f"coverage limit {label} removed (was {_format_threshold(old_val)})",
+                    "Keep the coverage threshold instead of removing it to make checks pass.",
+                )
+            else:
+                new_val, new_line = new_pair
+                if new_val >= old_val or _is_suppressed_wc403(new_text, new_line):
+                    continue
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    new_line,
+                    f"coverage limit {label} lowered from {_format_threshold(old_val)} to {_format_threshold(new_val)}",
+                    "Restore the previous coverage threshold or cover the new code with tests.",
+                )
+
+
 _COVERAGE_MARKERS = {"no-cover", "no-cover-allowed"}
 
 
@@ -1408,6 +1618,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from removed_ci_test_steps(ctx)
     yield from _removed_workflow_triggers(ctx)
     yield from _pytest_settings_weakened(ctx)
+    yield from _coverage_limit_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)

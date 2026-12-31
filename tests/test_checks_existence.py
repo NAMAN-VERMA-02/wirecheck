@@ -64,6 +64,56 @@ def test_wc101_new_script_entry_point(repo, table, target, missing):
     assert "Did you mean" in f.hint
 
 
+def test_wc101_django_settings_wrong_path(repo):
+    repo.write(
+        {
+            "app/billing/__init__.py": "",
+            "app/billing/apps.py": "class BillingConfig:\n    pass\n",
+        }
+    ).commit("billing")
+    repo.write({"app/settings.py": 'INSTALLED_APPS = [\n    "app.bliling",\n]\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/settings.py"
+    assert f.line == 2
+    assert "bliling" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'INSTALLED_APPS = ["app.billing"]\n',
+        'INSTALLED_APPS = ["app.billing.apps.BillingConfig"]\n',
+        'INSTALLED_APPS = ["django.contrib.admin"]\n',
+        'MIDDLEWARE = ["app.billing.apps.BillingConfig"]\n',
+        'ROOT_URLCONF = "app.billing"\n',
+        'WSGI_APPLICATION = "app.billing.apps.BillingConfig"\n',
+        'ROOT_URLCONF = "third_party.urls"\n',
+    ],
+)
+def test_wc101_django_settings_near_misses_stay_silent(repo, code):
+    repo.write(
+        {
+            "app/billing/__init__.py": "",
+            "app/billing/apps.py": "class BillingConfig:\n    pass\n",
+        }
+    ).commit("billing")
+    repo.write({"app/settings.py": code})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_django_settings_added_with_plus(repo):
+    repo.write({"app/billing/__init__.py": ""}).commit("billing")
+    repo.write({"app/dev.py": 'INSTALLED_APPS = []\nINSTALLED_APPS += ["app.bliling"]\n'})
+    assert findings_for(repo.check(), "WC101")
+
+
+def test_wc101_django_app_with_only_templates_and_a_local_name_stay_silent(repo):
+    repo.write({"app/theme/templates/a.html": "x"}).commit("theme")
+    local = 'def f():\n    MIDDLEWARE = ["app.nothing"]\n    return MIDDLEWARE\n'
+    repo.write({"app/settings.py": 'INSTALLED_APPS = ["app.theme"]\n\n\n' + local})
+    assert not findings_for(repo.check(), "WC101")
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -657,6 +707,90 @@ def test_wc101_mock_patch_in_a_package_that_exists_twice(repo):
 
 
 # WC102 ------------------------------------------------------------------------------
+def _stdlib_name_project(tmp_path, requires=">=3.9", files=None):
+    manifest = f'[project]\nname = "app"\nrequires-python = "{requires}"\n'
+    return Repo(tmp_path).write({"pyproject.toml": manifest, "app/__init__.py": "", **(files or {})}).commit()
+
+
+@pytest.mark.parametrize(
+    "module, name, version",
+    [
+        ("itertools", "batched", "3.12"),
+        ("itertools", "pairwise", "3.10"),
+        ("typing", "Self", "3.11"),
+        ("typing", "override", "3.12"),
+        ("typing", "TypeGuard", "3.10"),
+        ("typing", "ParamSpec", "3.10"),
+        ("enum", "StrEnum", "3.11"),
+    ],
+)
+def test_wc102_stdlib_name_too_new(tmp_path, module, name, version):
+    repo = _stdlib_name_project(tmp_path).write({"app/api.py": f"from {module} import {name} as value\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == f"{module}.{name}" and f.line == 1
+    assert f.severity.value == "error"
+    assert version in f.message and f">={version}" in f.hint
+    assert "Python 3.9" in f.message
+
+
+@pytest.mark.parametrize("requires", [">=3.12", "~=3.12", "", "<4"])
+def test_wc102_stdlib_name_allowed(tmp_path, requires):
+    repo = _stdlib_name_project(tmp_path, requires).write({"app/api.py": "from itertools import batched\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "try:\n    from itertools import batched\nexcept ImportError:\n    batched = None\n",
+        "import sys\nif sys.version_info >= (3, 12):\n    from itertools import batched\n",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from typing import Self\n",
+        "from itertools import chain\n",
+        "import itertools\n",
+    ],
+)
+def test_wc102_stdlib_name_guarded_or_old(tmp_path, code):
+    repo = _stdlib_name_project(tmp_path).write({"app/api.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_stdlib_name_multiple_imports(tmp_path):
+    repo = _stdlib_name_project(tmp_path).write(
+        {"app/api.py": "import typing\nfrom typing import Any, Self, override\nfrom typing import Self as S\n"}
+    )
+    found = findings_for(repo.check(), "WC102")
+    assert [(f.symbol, f.line) for f in found] == [("typing.Self", 2), ("typing.override", 2)]
+
+
+def test_wc102_stdlib_name_unrelated_guard(tmp_path):
+    repo = _stdlib_name_project(tmp_path).write(
+        {
+            "app/api.py": "try:\n    from typing import Self\nexcept ImportError:\n    Self = None\nfrom typing import override\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == "typing.override" and f.line == 5
+
+
+def test_wc102_stdlib_name_existing_module_not_same_name(tmp_path):
+    repo = _stdlib_name_project(tmp_path, files={"app/old.py": "from itertools import chain\n"})
+    repo.write({"app/api.py": "from itertools import batched\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == "itertools.batched"
+
+
+def test_wc102_stdlib_name_preexisting_incompatibility_is_silent(tmp_path):
+    repo = _stdlib_name_project(tmp_path, files={"app/old.py": "from itertools import batched\n"})
+    repo.write({"app/api.py": "from itertools import batched\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_stdlib_name_local_module_is_silent(tmp_path):
+    repo = _stdlib_name_project(tmp_path, files={"typing.py": "Self = object()\n"})
+    repo.write({"app/api.py": "from typing import Self\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_hallucinated_package(repo):
     repo.write({"app/api.py": "import fastjsonxyz_not_real\n"})
     (f,) = findings_for(repo.check(), "WC102")
@@ -2175,3 +2309,33 @@ def test_wc101_circular_import_silent_when_one_start_works(repo):
 
     repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
     assert findings_for(repo.check(), "WC101")
+
+
+def test_wc101_uvicorn_run_missing_target(repo):
+    repo.write({"app/main.py": "app = object()\n"}).commit("main")
+    repo.write({"app/start.py": 'import uvicorn\n\nuvicorn.run("app.main:ap")\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/start.py"
+    assert f.line == 3
+    assert "`ap` is not defined in `app.main`" in f.message
+    assert "app" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import uvicorn\n\nuvicorn.run("app.main:app")\n',
+        'import uvicorn\n\nuvicorn.run("app.main:create_app()")\n',
+        'import uvicorn\n\nuvicorn.run("app.main:app.asgi")\n',
+        'from uvicorn import run\n\nrun(app="app.main:app")\n',
+        'import uvicorn\n\nuvicorn.run("third_party.main:ap")\n',
+    ],
+)
+def test_wc101_uvicorn_run_near_misses_stay_silent(repo, code):
+    repo.write(
+        {
+            "app/main.py": "app = object()\n\n\ndef create_app():\n    return app\n",
+        }
+    ).commit("main")
+    repo.write({"app/start.py": code})
+    assert not findings_for(repo.check(), "WC101")

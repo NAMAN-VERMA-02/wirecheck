@@ -387,7 +387,9 @@ def load_config(root: Path, *, staged: bool = False, rev: str | None = None) -> 
             print(f"wirecheck: ignoring pyproject.toml, which is not valid TOML ({exc})", file=sys.stderr)
             return cfg
         try:
-            _apply(cfg, data.get("tool", {}).get("wirecheck", {}))
+            tool = data.get("tool")
+            if isinstance(tool, dict):
+                _apply(cfg, tool.get("wirecheck", {}))
         except ValueError as exc:
             raise SystemExit(f"wirecheck: invalid [tool.wirecheck] settings: {exc}") from exc
     return cfg

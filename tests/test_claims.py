@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -157,6 +158,46 @@ def test_held_out_false_alarm_patterns_stay_silent():
 2. Create test cases that reproduce each bug
 """
     assert kinds(msg) == [("file", "add", "docs/memory.md")]
+
+
+def test_extracts_type_hint_claims():
+    msg = """
+## Summary
+- Added type hints to `save`
+- Added return type annotations to `get_user`
+- Added parameter type hints
+- Type hints were added to `process`
+- Type annotations have been added to `User.load`
+"""
+    got = kinds(msg)
+    assert ("type_hints", "add", "save") in got
+    assert ("type_hints", "add", "get_user") in got
+    assert ("type_hints", "add", "") in got
+    assert ("type_hints", "add", "process") in got
+    assert ("type_hints", "add", "User.load") in got
+
+
+def test_type_hint_claims_without_backticked_names():
+    msg = """
+- Added type hints to save
+- Added type hints to the save function
+- Added type hints to all functions
+- Added type hints to every method
+- Added type hints for the public API
+- Added type hints to app/a.py
+"""
+    assert kinds(msg) == [("type_hints", "add", "")]
+
+
+def test_type_hint_plans_and_negations_are_not_claims():
+    msg = """
+- Will add type hints to save
+- No type hints were added
+- Planning to add type annotations
+- [ ] Added type hints to process
+- Added support for type hints
+"""
+    assert kinds(msg) == []
 
 
 def _dep_claims(message: str) -> list[tuple[str, str, str, str]]:
@@ -778,6 +819,186 @@ def test_compat_claim_contradicted_by_broken_callers():
     broken = Finding("WC202", Severity.ERROR, "app/views.py", 9, "call no longer matches `get_user(uid, *, db)`")
     assert bad("No breaking changes.", ev(SRC, broken_callers=[broken])) == ["WC602"]
     assert bad("No breaking changes.", ev(SRC)) == []
+
+
+def test_type_hint_claim_backed_by_annotation():
+    src = C.FileDiff("app.py", added=["def save(data: str) -> bool:"])
+
+    verdicts, findings = C.check_report("Added type hints to save", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_claim_without_annotation():
+    src = C.FileDiff("app.py", added=["def save(data):", "    return data"])
+    assert bad("Added type hints to save", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_for_wrong_function():
+    src = C.FileDiff("app.py", added=["def load(data: str):"])
+    verdicts, findings = C.check_report(
+        "Added type hints to `save`",
+        ev(src),
+    )
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+def test_type_hint_claim_without_backticked_name():
+    src = C.FileDiff("app.py", added=["def load(data: str):"])
+    assert bad("Added type hints to save", ev(src)) == []
+
+
+def test_type_hint_claim_in_typescript_is_unknown():
+    src = C.FileDiff("app.ts", added=["function save(data: string): void {"])
+
+    verdicts, findings = C.check_report("Added type hints to save", ev(src))
+
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+def test_type_hint_claim_without_function_name():
+    src = C.FileDiff("app.py", added=["def process(data: int):"])
+    verdicts, findings = C.check_report("Added type hints", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_claim_without_name_and_no_annotation():
+    src = C.FileDiff("app.py", added=["def process(data):"])
+    assert bad("Added type hints", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_ignores_dictionary_colon():
+    src = C.FileDiff("app.py", added=['def save(data={"a": 1, "b": 2,"c": 3}):'])
+    assert bad("Added type hints to save", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_ignores_regular_code():
+    src = C.FileDiff("app.py", added=["value = {'name': 'Alice'}"])
+    assert bad("Added type hints", ev(src)) == ["WC601"]
+
+
+def test_type_hint_claim_with_multiline_signature():
+    src = C.FileDiff(
+        "app.py",
+        added=[
+            "def save(",
+            "    x: int,",
+            ") -> bool:",
+        ],
+    )
+    verdicts, findings = C.check_report("Added type hints to `save`", ev(src))
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_nested_default():
+    src = C.FileDiff(
+        "app.py",
+        added=["def save(x=(1, 2), y: int = 0):"],
+    )
+    verdicts, findings = C.check_report("Added type hints to `save`", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_class_annotation():
+    src = C.FileDiff(
+        "app.py",
+        added=["class Config:", "    name: str"],
+    )
+    verdicts, findings = C.check_report("Added type annotations to `Config`", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_variable_annotation():
+    src = C.FileDiff("app.py", added=["total: int = 0"])
+    verdicts, findings = C.check_report("Added type hints", ev(src))
+
+    assert verdicts[0].status == "backed"
+    assert findings == []
+
+
+def test_type_hint_unrelated_class_annotation():
+    src = C.FileDiff(
+        "app.py",
+        added=[
+            "class Config:",
+            "    value = 1",
+            "class Other:",
+            "    name: str",
+        ],
+    )
+    verdicts, findings = C.check_report(
+        "Added type annotations to `Config`",
+        ev(src),
+    )
+    assert verdicts[0].status != "backed"
+
+
+def test_type_hint_incomplete_signature_is_unknown():
+    src = C.FileDiff(
+        "app.py",
+        added=["def save(", "    x: int,"],
+    )
+
+    verdicts, findings = C.check_report(
+        "Added type hints to `save`",
+        ev(src),
+    )
+
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+def test_type_hint_non_python_is_unknown():
+    src = C.FileDiff(
+        "app.go",
+        added=["func save(x int) bool {"],
+    )
+
+    verdicts, findings = C.check_report(
+        "Added type hints",
+        ev(src),
+    )
+
+    assert verdicts[0].status == "unknown"
+    assert findings == []
+
+
+@pytest.mark.parametrize(
+    ("added", "status"),
+    [
+        (["def save(x: int): return x"], "backed"),
+        pytest.param(
+            ["def first[T](x: T) -> T:"],
+            "backed",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="Python 3.12 syntax"),
+        ),
+        ([") -> bool:"], "unknown"),
+        (["    self, x: int, y: int"], "unknown"),
+        (["def save(", "def load(x):", "    return x"], "unknown"),
+        (["def save(x):", "    for y in x:", "        print(y)"], "unbacked"),
+    ],
+)
+def test_type_hint_claim_on_a_part_of_a_signature(added, status):
+    verdicts, _ = C.check_report("Added type hints", ev(C.FileDiff("app.py", added=added)))
+    assert [v.status for v in verdicts] == [status]
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Added type hint support to the parser", "Added type hints documentation", "Added type annotation parsing"],
+)
+def test_type_hint_words_about_something_else_are_not_a_claim(message):
+    assert "type_hints" not in [c.kind for c in C.extract_claims(message)]
 
 
 # -------------------------------------------------------------- transcript
@@ -1695,6 +1916,65 @@ def test_a_wrapped_full_run_stays_full(command):
 
 def test_uvx_with_options_is_still_only_a_possible_test_run():
     assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "docker compose run web",
+        "docker-compose run --rm web",
+        "docker compose run --rm -e NAME=1 --user 1 web",
+        "docker compose run --env=NAME=1 -T web",
+        "docker compose -f ci.yml --profile test run web",
+        "sudo docker compose run web uv run",
+        "conda run -n shop",
+        "conda run --name=shop --no-capture-output",
+        "conda run -p ./env --cwd src --",
+    ],
+)
+def test_a_run_in_a_container_or_conda_environment_is_partial_only_with_a_filter(wrapper):
+    assert C._test_command(f"{wrapper} pytest -k cart") == ("pytest", True, True)
+    assert C._test_command(f"{wrapper} pytest") == ("pytest", True, False)
+
+
+def test_a_quoted_command_in_a_container_is_split_again():
+    assert C._test_command('docker compose run web bash -c "cd app && pytest -k cart"') == ("pytest", True, True)
+    assert C._test_command('docker compose run web bash -c "cd app && pytest"') == ("pytest", True, False)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "docker compose run tests",
+        "docker compose run web ./scripts/test.sh",
+        "docker compose run --entrypoint pytest web -k cart",
+        "docker compose up tests",
+    ],
+)
+def test_a_container_without_a_known_runner_is_still_only_a_possible_test_run(command):
+    assert C._test_command(command) == ("docker", False, False)
+
+
+@pytest.mark.parametrize(
+    "command", ["docker compose run --dry-run web pytest", "conda run -n shop pytest --version", "conda run -n test"]
+)
+def test_a_wrapper_that_runs_no_tests(command):
+    found = C._test_command(command)
+    assert not (found and found[1])
+
+
+@pytest.mark.parametrize("wrapper", ["docker compose run -e NAME=1 web", "conda run -n shop"])
+@pytest.mark.parametrize(("options", "status"), [(" -k cart", "unbacked"), ("", "backed")])
+def test_all_tests_pass_after_a_run_in_a_container_or_conda_environment(tmp_path, wrapper, options, status):
+    t = _transcript(
+        tmp_path,
+        _user("fix it"),
+        _tool("1", "Bash", {"command": f"{wrapper} pytest{options}"}),
+        _result("1", "3 passed in 0.10s"),
+    )
+    runs = C.read_transcript(t)[2]
+    (v,) = C.check_report("All tests pass.", C.Evidence(test_runs=runs))[0]
+    assert v.status == status
 
 
 # CLI option claims (issue #277)

@@ -100,9 +100,11 @@ class Symbol:
     property_value: str = ""  # definite literal or simple return annotation for a property getter
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
+    returns_only_none: bool = False
     is_generator: bool = False  # the body yields and the name is not assigned again
     parameter_lines: dict[str, int] = field(default_factory=dict)
     unread_parameters: list[str] = field(default_factory=list)
+    type_checking: bool = False  # inside `if TYPE_CHECKING:`
 
     @property
     def is_dunder(self) -> bool:
@@ -151,6 +153,7 @@ class CallSite:
     # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
     result_use: str = ""
     with_statement: str = ""  # "with" | "async with" when the call is what the statement enters
+    none_result_uses: list[tuple[str, int]] = field(default_factory=list)
 
     @property
     def checkable(self) -> bool:
@@ -283,6 +286,7 @@ class Module:
     is_package: bool = False  # __init__.py
     is_test: bool = False
     is_entry: bool = False  # has `if __name__ == "__main__"`
+    sets_down_revision: bool = False  # a module-level assignment to Alembic's down_revision
     parse_error: str | None = None
     parse_error_line: int = 0
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
@@ -299,6 +303,7 @@ class Module:
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants
+    path_refs: list[NameUse] = field(default_factory=list)  # file-like string literals, excluding docstrings
     dunder_all: list[str] | None = None
     dunder_all_lines: dict[str, int] = field(default_factory=dict)  # name in `__all__` -> its line
     dunder_all_partial: bool = False  # `__all__` also uses `other.__all__`, `__all__.remove(name)` or the like
