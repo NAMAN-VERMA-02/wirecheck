@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import re
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -1701,46 +1702,39 @@ def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
         except SyntaxError:
             continue
 
-        for node, locals_in_scope in _walk_with_locals(tree):
+        bound = _bound_names(tree)
+        for node in ast.walk(tree):
             if isinstance(node, ast.Raise) and node.exc is not None:
                 if not ctx.is_new_line(m, node.lineno):
                     continue
                 target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
-                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, locals_in_scope)
+                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, bound)
             elif isinstance(node, ast.ExceptHandler) and node.type is not None:
                 if not ctx.is_new_line(m, node.lineno):
                     continue
                 targets = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
                 for target in targets:
-                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, locals_in_scope)
+                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, bound)
 
 
-def _walk_with_locals(tree: ast.Module) -> Iterator[tuple[ast.AST, frozenset[str]]]:
-    """Yield `(node, local_names)` for statements in `tree`, tracking enclosing function locals."""
-
-    def visit(node: ast.AST, locals_in_scope: frozenset[str]) -> Iterator[tuple[ast.AST, frozenset[str]]]:
-        yield node, locals_in_scope
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fn_locals = set(locals_in_scope)
-            for arg in (
-                *node.args.posonlyargs,
-                *node.args.args,
-                *node.args.kwonlyargs,
-                *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
-            ):
-                fn_locals.add(arg.arg)
-            for child in node.body:
-                for sub in ast.walk(child):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                        fn_locals.add(sub.id)
-            next_locals = frozenset(fn_locals)
-            for child in node.body:
-                yield from visit(child, next_locals)
-            return
-        for child in ast.iter_child_nodes(node):
-            yield from visit(child, locals_in_scope)
-
-    yield from visit(tree, frozenset())
+def _bound_names(tree: ast.Module) -> Counter[str]:
+    """How often each name is bound anywhere in the file: definitions, imports, assignments, parameters, ..."""
+    names: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        match node:
+            case ast.ClassDef(name=name) | ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                names[name] += 1
+            case ast.alias(name=name, asname=asname):
+                names[asname or name.split(".")[0]] += 1
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+                names[name] += 1
+            case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
+                names[name] += 1
+            case ast.MatchMapping(rest=str(name)):
+                names[name] += 1
+            case ast.Global(names=declared) | ast.Nonlocal(names=declared):
+                names.update(declared)
+    return names
 
 
 def _check_exception_target(
@@ -1749,17 +1743,15 @@ def _check_exception_target(
     line: int,
     kind: str,
     target: ast.AST,
-    locals_in_scope: frozenset[str],
+    bound: Counter[str],
 ) -> Iterator[Finding]:
-    if isinstance(target, ast.Name) and target.id in locals_in_scope:
-        return
     dotted = _dotted(target)
-    if dotted is None:
-        return
+    if not dotted or bound[dotted.split(".")[0]] != 1:
+        return  # a local name, or one with a second definition, may be another class
     ref = ctx.index.resolve_dotted(m, dotted)
     if ref is None or ref.kind != "class":
         return
-    if not _is_provably_non_exception(ctx.index, ref.fq):
+    if not _is_provably_non_exception(ctx, ref.fq):
         return
     fix_action = "raise an exception instance" if kind == "raise" else "catch an exception class"
     yield finding(
@@ -1773,8 +1765,9 @@ def _check_exception_target(
     )
 
 
-def _is_provably_non_exception(idx: ProjectIndex, fq: str) -> bool:
+def _is_provably_non_exception(ctx: CheckContext, fq: str) -> bool:
     """True when `fq` and all its bases are plain in-project classes with no `BaseException` ancestor."""
+    idx = ctx.index
     seen: set[str] = set()
     stack = [fq]
     while stack:
@@ -1783,9 +1776,16 @@ def _is_provably_non_exception(idx: ProjectIndex, fq: str) -> bool:
             continue
         seen.add(current)
         entry = idx.class_info(current)
-        if entry is None or entry[1].dynamic:
+        # `Bad()` may give an exception when the class has its own `__new__`.
+        if entry is None or entry[1].dynamic or "__new__" in entry[1].methods:
             return False
         mod, cls_info = entry
+        try:
+            tree = ast.parse(_read_text(ctx, mod.path, encoding="utf-8-sig") or "")
+        except SyntaxError:
+            return False
+        if _bound_names(tree)[cls_info.name] != 1:
+            return False  # defined twice, e.g. in `if` and `else`
         for raw_base in cls_info.bases:
             core = raw_base.split("[")[0]
             obj = getattr(builtins, core, None)

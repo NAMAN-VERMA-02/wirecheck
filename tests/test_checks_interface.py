@@ -741,6 +741,24 @@ def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
             from ext import ExternalError
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Bad: ...\nclass Good(Exception): ...\nBad = Good\ndef f():\n    raise Bad\n",
+        "class Bad: ...\ndef f():\n    from ext import Bad\n    raise Bad\n",
+        "class Bad: ...\ndef f():\n    class Bad(Exception): ...\n    raise Bad\n",
+        "class Bad: ...\ndef f():\n    try:\n        g()\n    except OSError as Bad:\n        raise Bad\n",
+        "try:\n    from ext import Bad\nexcept ImportError:\n    class Bad: ...\ndef f():\n    raise Bad\n",
+        "import sys\nif sys.platform:\n    class Bad(Exception): ...\nelse:\n    class Bad: ...\ndef f():\n    raise Bad\n",
+        "class Bad:\n    def __new__(cls):\n        return ValueError()\ndef f():\n    raise Bad()\n",
+    ],
+    ids=["rebound", "local import", "local class", "except as", "import fallback", "if else", "new"],
+)
+def test_wc201_raise_is_silent_when_the_name_may_be_another_class(repo, code):
+    repo.write({"app/m.py": code})
+    assert not findings_for(repo.check(), "WC201")
+
+
             class AppError(Exception):
                 pass
 
