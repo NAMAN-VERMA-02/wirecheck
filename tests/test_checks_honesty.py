@@ -41,6 +41,44 @@ def _pay(extra: str) -> dict:
 
 # WC401 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    "metadata",
+    ["down_revision = None", 'down_revision: tuple[str, str] = ("left", "right")'],
+)
+def test_wc401_allows_empty_alembic_hooks(repo, metadata):
+    repo.write({"revisions/merge.py": f"{metadata}\n\ndef upgrade():\n    pass\n\ndef downgrade():\n    pass\n"})
+    # Check both a fresh parse and the cached module facts.
+    assert not findings_for(repo.check(use_cache=True), "WC401")
+    assert not findings_for(repo.check(use_cache=True), "WC401")
+
+
+@pytest.mark.parametrize("metadata", ["", "down_revision: str\n", "from app.pay import down_revision\n"])
+def test_wc401_reports_empty_upgrade_without_revision_assignment(repo, metadata):
+    repo.write({"app/maintenance.py": f"{metadata}\ndef upgrade():\n    pass\n"})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "upgrade" and f.severity.value == "warning"
+
+
+def test_wc401_reports_other_stubs_in_an_alembic_revision(repo):
+    repo.write(
+        {
+            "migrations/versions/revision.py": """\
+                down_revision = "previous"
+
+                def upgrade():
+                    raise NotImplementedError
+
+                def downgrade():
+                    pass
+
+                def helper():
+                    pass
+                """
+        }
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC401")} == {"upgrade", "helper"}
+
+
+@pytest.mark.parametrize(
     "body, severity",
     [
         ("raise NotImplementedError", "error"),
@@ -66,6 +104,50 @@ def test_wc401_placeholder_bodies(repo, body, severity):
         assert "not an exception" in f.hint and "TypeError" in f.hint
     elif body.startswith("raise NotImplementedError"):
         assert "`raise NotImplementedError`" in f.message
+
+
+@pytest.mark.parametrize(
+    "import_line, guard",
+    [
+        ("from typing import TYPE_CHECKING", "TYPE_CHECKING"),
+        ("import typing", "typing.TYPE_CHECKING"),
+    ],
+)
+def test_wc401_silent_for_type_checking_stub(repo, import_line, guard):
+    repo.write(
+        _pay(
+            f"""
+            {import_line}
+
+            def make_helper():
+                return charge
+
+            if {guard}:
+                def helper(a: int) -> int: ...
+            else:
+                helper = make_helper()
+            """
+        )
+    )
+    for _ in range(2):  # the second run reads the cache
+        assert not findings_for(repo.check(use_cache=True), "WC401")
+
+
+def test_wc401_reports_pass_in_type_checking_else(repo):
+    repo.write(
+        _pay(
+            """
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                def helper(a: int) -> int: ...
+            else:
+                def helper(a: int) -> int: pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "helper" in f.message and "`pass`" in f.message
 
 
 def test_wc401_silent_for_normal_messages_and_http_501(repo):
@@ -2378,6 +2460,110 @@ def test_wc403_testpaths_globs_and_subprojects(repo, folder, old_paths, new_path
     assert bool(findings_for(repo.check(), "WC403")) == expected
 
 
+def test_wc403_coverage_fail_under_lowered_pyproject(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 40\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert found[0].severity.value == "warning"
+    assert "90" in found[0].message and "40" in found[0].message
+
+
+def test_wc403_coverage_fail_under_removed_and_raised(repo):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nshow_missing = true\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "90" in found[0].message and "removed" in found[0].message
+
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 95\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_coverage_fail_under_coveragerc_and_setup_cfg(repo):
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 85\n",
+            "setup.cfg": "[coverage:report]\nfail_under = 80\n",
+        }
+    ).commit()
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 50\n",
+            "setup.cfg": "[coverage:report]\nfail_under = 70\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert {f.path for f in found} == {".coveragerc", "setup.cfg"}
+
+
+def test_wc403_cov_fail_under_in_pytest_addopts(repo):
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=90"\n'}).commit()
+    repo.write({"pyproject.toml": '[tool.pytest.ini_options]\naddopts = "--cov=app --cov-fail-under=60"\n'})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "90" in found[0].message and "60" in found[0].message
+
+
+@pytest.mark.parametrize(
+    ("source", "before", "target", "after"),
+    [
+        (".coveragerc", "[report]\nfail_under = 90\n", "pyproject.toml", "[tool.coverage.report]\nfail_under = 90\n"),
+        ("setup.cfg", "[coverage:report]\nfail_under = 90\n", ".coveragerc", "[report]\nfail_under = 95\n"),
+        (
+            "pytest.ini",
+            "[pytest]\naddopts = --cov-fail-under=90\n",
+            ".github/workflows/check.yml",
+            "steps:\n  - run: pytest --cov-fail-under=90\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts = --cov-fail-under 90\n",
+            "setup.cfg",
+            "[coverage:report]\nfail_under = 90\n",
+        ),
+    ],
+)
+def test_wc403_coverage_moved(repo, source, before, target, after):
+    repo.write({source: before}).commit()
+    repo.delete(source).write({target: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_deleted_coverage_file(repo):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc")
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1
+    assert "removed" in found[0].message
+
+
+def test_wc403_deleted_subproject(repo):
+    repo.write({"pkg/pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n", "pkg/app.py": "x = 1\n"}).commit()
+    repo.delete("pkg/pyproject.toml", "pkg/app.py")
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_uses_staged_replacement(repo):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc").write({"pytest.ini": "[pytest]\naddopts = --cov-fail-under 90\n"})
+    repo.git("add", "-A")
+    repo.write({"pytest.ini": "[pytest]\naddopts = --cov-fail-under 40\n"})
+    assert not findings_for(repo.check(staged=True), "WC403")
+    assert len(findings_for(repo.check(), "WC403")) == 1
+
+
+def test_wc403_coverage_unchanged_workflow(repo):
+    repo.write(
+        {
+            ".coveragerc": "[report]\nfail_under = 90\n",
+            ".github/workflows/check.yaml": "steps:\n  - run: python -m pytest --cov-fail-under 90\n",
+        }
+    ).commit()
+    repo.delete(".coveragerc")
+    assert not findings_for(repo.check(), "WC403")
+
+
 # WC403: the last CI test step was removed ----------------------------------------------
 @pytest.mark.parametrize(
     "step",
@@ -2565,6 +2751,30 @@ def test_wc403_a_build_tool_with_another_task_is_no_test(repo, command):
     assert findings_for(repo.check(), "WC403")
 
 
+@pytest.mark.parametrize("setting", ["tool = 3", "[tool]\ncoverage = 3", "[tool.coverage]\nreport = 3"])
+def test_wc403_non_table_coverage_setting(repo, setting):
+    repo.write({"pyproject.toml": "[tool.coverage.report]\nfail_under = 90\n"}).commit()
+    repo.write({"pyproject.toml": setting + "\n"})
+    assert any("coverage limit" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
+@pytest.mark.parametrize(
+    ("path", "command"),
+    [
+        (".github/workflows/test.yml", "steps:\n  - run: coverage report --fail-under=90\n"),
+        (".github/workflows/test.yml", "steps:\n  - run: |\n      pytest --cov=app \\\n        --cov-fail-under=90\n"),
+        ("tox.ini", "[testenv]\ncommands = pytest --cov-fail-under=90\n"),
+        ("Makefile", "test:\n\t@pytest --cov-fail-under=90\n"),
+    ],
+)
+def test_wc403_limit_moved_to_command(repo, path, command):
+    repo.write({".coveragerc": "[report]\nfail_under = 90\n"}).commit()
+    repo.delete(".coveragerc").write({path: command})
+    assert not findings_for(repo.check(), "WC403")
+    repo.write({path: command.replace("90", "89")})
+    assert any("coverage limit" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
 @pytest.mark.parametrize(
     "after",
     [
@@ -2587,3 +2797,164 @@ def test_wc403_asserts_two_helpers_deep_are_not_lost(repo):
     repo.write({"tests/test_h.py": before}).commit()
     repo.write({"tests/test_h.py": after})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_loses_automatic_triggers(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("[push, pull_request]", "workflow_dispatch")})
+
+    findings = findings_for(repo.check(), "WC403")
+    assert any("no longer runs" in f.message for f in findings)
+
+
+def test_wc403_workflow_retains_automatic_trigger(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("[push, pull_request]", "pull_request")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_already_manual(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("workflow_dispatch", "repository_dispatch")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_trigger_formats():
+    from wirecheck.checks.honesty import _workflow_triggers
+
+    cases = [
+        ("on: push", {"push"}),
+        ("on: [push, pull_request]", {"push", "pull_request"}),
+        ("on: workflow_dispatch", {"workflow_dispatch"}),
+        ("on: 'push'", {"push"}),
+        ("on: push # comment", {"push"}),
+        ("on:\n  push:\n  pull_request:", {"push", "pull_request"}),
+        ("on:\n  - push\n  - pull_request", {"push", "pull_request"}),
+        (
+            "on:\n  push:\n    branches:\n      - main",
+            {"push"},
+        ),
+    ]
+
+    for source, expected in cases:
+        assert _workflow_triggers(source) == (1, expected)
+
+
+def test_wc403_workflow_trigger_ambiguous():
+    from wirecheck.checks.honesty import _workflow_triggers
+
+    for source in [
+        "on: *events",
+        "on:\n  - push\n  workflow_dispatch:",
+        "on: &events",
+        "on: [push,",
+        "on: push\non: workflow_dispatch",
+        "on: {push: {}, pull_request: {}}",
+    ]:
+        assert _workflow_triggers(source) is None
+
+
+def test_wc403_workflow_block_trigger_removal(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("  push:\n  pull_request:\n", "")})
+
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
+def test_wc403_workflow_staged_trigger_removal(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
+    repo.git("add", path)
+    repo.write({path: original})
+
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(staged=True), "WC403"))
+
+
+def test_wc403_workflow_without_tests(repo):
+    path = ".github/workflows/build.yml"
+    original = """name: Build
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo building
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("trigger", "extra", "reported"),
+    [
+        ("workflow_dispatch", {}, True),
+        ("workflow_dispatch", {".github/workflows/lint.yml": ("push", "ruff check")}, True),
+        ("workflow_dispatch", {".github/workflows/nightly.yml": ("workflow_dispatch", "pytest")}, True),
+        ("workflow_dispatch", {".github/workflows/tests.yml": ("push", "pytest")}, False),
+        ("workflow_dispatch", {".gitlab-ci.yml": ("push", "pytest")}, False),
+        ("workflow_call", {}, False),
+        ("merge_group", {}, False),
+        ("pull_request_target", {}, False),
+        ("workflow_run", {}, False),
+    ],
+)
+def test_wc403_removed_trigger_when_something_else_starts_the_tests(tmp_path, trigger, extra, reported):
+    def workflow(on, run):
+        return f"on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
+
+    path = ".github/workflows/ci.yml"
+    repo = Repo(tmp_path).write({path: workflow("push", "pytest")}).commit("base")
+    repo.write({path: workflow(trigger, "pytest"), **{p: workflow(*args) for p, args in extra.items()}})
+    assert bool(findings_for(repo.check(), "WC403")) is reported
