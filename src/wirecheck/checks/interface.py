@@ -1693,6 +1693,7 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
 
 def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    known: dict[str, bool] = {}  # class -> it is certainly no exception
     for m in ctx.changed_modules():
         source = _read_text(ctx, m.path, encoding="utf-8-sig")
         if not source or ("raise" not in source and "except" not in source):
@@ -1702,19 +1703,18 @@ def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
         except SyntaxError:
             continue
 
-        bound = _bound_names(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Raise) and node.exc is not None:
                 if not ctx.is_new_line(m, node.lineno):
                     continue
                 target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
-                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, bound)
+                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)
             elif isinstance(node, ast.ExceptHandler) and node.type is not None:
                 if not ctx.is_new_line(m, node.lineno):
                     continue
                 targets = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
                 for target in targets:
-                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, bound)
+                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, tree, known)
 
 
 def _bound_names(tree: ast.Module) -> Counter[str]:
@@ -1743,16 +1743,19 @@ def _check_exception_target(
     line: int,
     kind: str,
     target: ast.AST,
-    bound: Counter[str],
+    tree: ast.Module,
+    known: dict[str, bool],
 ) -> Iterator[Finding]:
     dotted = _dotted(target)
-    if not dotted or bound[dotted.split(".")[0]] != 1:
-        return  # a local name, or one with a second definition, may be another class
+    if not dotted:
+        return
     ref = ctx.index.resolve_dotted(m, dotted)
     if ref is None or ref.kind != "class":
         return
-    if not _is_provably_non_exception(ctx, ref.fq):
-        return
+    if ref.fq not in known:
+        known[ref.fq] = _is_provably_non_exception(ctx, ref.fq)
+    if not known[ref.fq] or _bound_names(tree)[dotted.split(".")[0]] != 1:
+        return  # a local name, or one with a second definition, may be another class
     fix_action = "raise an exception instance" if kind == "raise" else "catch an exception class"
     yield finding(
         "WC201",
