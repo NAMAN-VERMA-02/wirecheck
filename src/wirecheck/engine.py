@@ -326,7 +326,10 @@ def run_check(
         }
         | set(removed_workflows),
         renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
-        base_sources={**{p: v for p, v in changes.base_sources.items() if kept(p)}, **removed_workflows},
+        base_sources={
+            **{p: v for p, v in changes.base_sources.items() if kept(p) or gitdiff.is_linter_config(p)},
+            **removed_workflows,
+        },
         current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},
     )
     has_python_changes = bool(changes.added_lines or changes.deleted_files)
