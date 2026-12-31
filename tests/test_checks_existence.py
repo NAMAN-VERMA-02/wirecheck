@@ -2074,6 +2074,75 @@ def test_wc105_with_near_misses_stay_silent(repo, body):
     assert not findings_for(repo.check(), "WC105")
 
 
+_LEN_CARTS = """
+    class Cart:
+        def add(self, item):
+            return item
+
+
+    class Bag:
+        def __getitem__(self, index):
+            return index
+
+
+    class SizedCart:
+        def __len__(self):
+            return 0
+
+
+    class Base:
+        def __len__(self):
+            return 1
+
+
+    class GoodCart(Base):
+        pass
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def report(cart: Cart):\n    return len(cart)\n",
+        "def report(cart: Bag):\n    return len(cart)\n",  # __getitem__ does not give a length
+        "class Counter:\n    def count(self):\n        return len(self)\n",
+        "class Service:\n    def __init__(self, cart: Cart):\n        self.cart = cart\n\n    def total(self):\n        return len(self.cart)\n",
+    ],
+)
+def test_wc105_len_on_a_class_that_has_no_len(repo, body):
+    repo.write({"app/carts.py": dedent(_LEN_CARTS) + "\n\n" + body})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "raises TypeError" in f.message and "has no `__len__`" in f.message, f
+    assert "app/carts.py:" in f.message  # where the class is, so the fix is one step away
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def report(cart: SizedCart):\n    return len(cart)\n",
+        "def report(cart: GoodCart):\n    return len(cart)\n",
+        "class Plain:\n    pass\n\n\nclass Fancy(Plain):\n    def __len__(self):\n        return 0\n\n\ndef report(plain: Plain):\n    return len(plain)\n",
+        "from vendor import Thing\n\n\nclass Child(Thing):\n    pass\n\n\ndef report(child: Child):\n    return len(child)\n",
+        "class Box(Exception):\n    pass\n\n\ndef report(box: Box):\n    return len(box)\n",
+        "def len(x):\n    return 0\n\n\ndef report(cart: Cart):\n    return len(cart)\n",
+        "Cart.__len__ = lambda self: 0\n\n\ndef report(cart: Cart):\n    return len(cart)\n",
+        "def report(cart: Cart):\n    try:\n        return len(cart)\n    except TypeError:\n        return 0\n",
+        "import pytest\n\n\ndef report(cart: Cart):\n    with pytest.raises(TypeError):\n        return len(cart)\n",
+        "def report(cart: Cart):\n    return len([cart])\n",
+    ],
+)
+def test_wc105_len_near_misses_stay_silent(repo, body):
+    repo.write({"app/carts.py": dedent(_LEN_CARTS) + "\n\n" + body})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_an_old_len_call_is_not_judged(repo):
+    report = "def report(cart: Cart):\n    return len(cart)\n"
+    repo.write({"app/carts.py": dedent(_LEN_CARTS) + "\n\n" + report}).commit("base")
+    repo.write({"app/carts.py": dedent(_LEN_CARTS) + "\n\n" + report + "\n\ndef other():\n    return 1\n"})
+    assert not findings_for(repo.check(), "WC105")
+
+
 @pytest.mark.parametrize(
     "extra",
     [
