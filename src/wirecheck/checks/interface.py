@@ -1918,12 +1918,14 @@ def _typed_dict_finding(m: Module, line: int, cls_fq: str, cls_name: str, bad_ke
 def bad_typed_dict_keys(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: a constant string key that a project TypedDict does not define."""
     idx = ctx.index
-    if not any(
-        base is not None and base.kind == "builtin" and base.fq in _DICT_BASES
+    typed_dicts = [
+        fq
         for fq in idx.classes
-        for base in idx.class_bases(fq)
-    ):
+        if any(base is not None and base.kind == "builtin" and base.fq in _DICT_BASES for base in idx.class_bases(fq))
+    ]
+    if not typed_dicts:
         return
+    class_names = {name.rsplit(".", 1)[-1] for fq in typed_dicts for name in (fq, *idx.descendants(fq))}
     keys_cache: dict[str, set[str] | None] = {}
     ast_cache: dict[str, tuple[ast.Module, dict[str, set[str]]] | None] = {}
 
@@ -2039,7 +2041,7 @@ def bad_typed_dict_keys(ctx: CheckContext) -> Iterator[Finding]:
         if m.language != "python" or m.path in ctx.notebooks:
             continue
         source = _read_text(ctx, m.path, encoding="utf-8-sig")
-        if not source or ":" not in source:
+        if not source or not any(name in source for name in class_names):
             continue
         try:
             tree = ast.parse(source)
