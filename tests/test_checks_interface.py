@@ -66,6 +66,92 @@ def _append(path: str, text: str) -> dict:
 
 # WC201 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    ("import_line", "call"),
+    [
+        ("from app import store", "store(1)"),
+        ("from app import store as storage", "storage(*args)"),
+        ("import app.store as storage", "storage()"),
+        ("import app.store", "app.store()"),
+    ],
+)
+def test_wc201_calling_a_project_module(repo, import_line, call):
+    repo.write({"app/store.py": "def load(): ...\n"}).commit()
+    repo.write({"app/api.py": f"{import_line}\n\n{call}\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.path, f.line, f.symbol) == ("app/api.py", 3, "app.store")
+    assert "not callable" in f.message and "app/store.py" in f.hint
+
+
+def test_wc201_calling_a_module_after_only_the_import_changes(repo):
+    repo.write(
+        {
+            "app/store.py": "def store(value): return value\n",
+            "app/api.py": "from app.store import store\n\nstore(1)\n",
+        }
+    ).commit()
+    repo.write({"app/api.py": "from app import store\n\nstore(1)\n"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.line, f.symbol) == (3, "app.store")
+
+
+@pytest.mark.parametrize(
+    ("package", "module", "caller"),
+    [
+        ("", "def load(value): return value\n", "from app.store import load\nload(1)\n"),
+        (
+            "from app.store import load as store\n",
+            "def load(value): return value\n",
+            "from app import store\nstore(1)\n",
+        ),
+        ("", "", "import external as store\nstore(1)\n"),
+        ("", "", "from app import store\ndef run(store):\n    return store(1)\n"),
+        ("", "", "from app import store\nstore = lambda value: value\nstore(1)\n"),
+        ("", "import sys\nsys.modules[__name__] = lambda: 1\n", "from app import store\nstore()\n"),
+        (
+            "",
+            "from sys import modules as registry\nregistry[__name__] = lambda: 1\n",
+            "import app.store as store\nstore()\n",
+        ),
+        ("", "", "import pytest\nfrom app import store\nwith pytest.raises(TypeError):\n    store()\n"),
+    ],
+    ids=[
+        "function",
+        "callable re-export",
+        "external",
+        "shadowed",
+        "rebound",
+        "module replacement",
+        "registry alias",
+        "expected error",
+    ],
+)
+def test_wc201_module_call_near_misses(repo, package, module, caller):
+    repo.write({"app/__init__.py": package, "app/store.py": module}).commit()
+    repo.write({"app/api.py": caller})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_module_call_alone(repo):
+    caller = "from app import store\n\nstore()\n"
+    repo.write({"app/store.py": "", "app/api.py": caller}).commit()
+    repo.write({"app/api.py": caller + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "import importlib\nfor n in ['store']:\n    globals()[n] = getattr(importlib.import_module('app.' + n), n)\n",
+        "import app\nimport app.store as s\nsetattr(app, 'store', s.store)\n",
+    ],
+)
+def test_wc201_module_call_is_silent_when_the_package_binds_names_at_run_time(tmp_path, init):
+    repo = Repo(tmp_path).write({"app/__init__.py": init, "app/store.py": "def store(x):\n    return x\n"}).commit()
+    repo.write({"app/m.py": "from app import store\n\nstore(1)\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
     "call, problem",
     [
         ('create_user("a", role="admin")', "has no parameter `role`"),
@@ -112,6 +198,100 @@ def test_wc201_keyword_typo_gets_suggestion(repo):
 )
 def test_wc201_silent_for_valid_or_uncheckable_calls(repo, call):
     repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
+SUPER_INIT = """import ext
+from dataclasses import dataclass
+from typing import Protocol
+
+
+class Base:
+    def __init__(self, name, *, size=1):
+        self.name = name
+
+
+class Mid(Base):
+    pass
+
+
+class Empty:
+    pass
+
+
+class Extra:
+    def __init__(self, a, b):
+        self.a = a
+
+
+class Own(Empty, Extra):
+    def __init__(self, name):
+        self.name = name
+
+
+@dataclass
+class Point:
+    x: int
+    y: int = 0
+"""
+
+
+def _child(bases, call, method="__init__(self, *args, **opts)"):
+    return f"class Child({bases}):\n    def {method}:\n        {call}\n"
+
+
+@pytest.mark.parametrize(
+    "bases, call, problem",
+    [
+        ("Base", 'super().__init__("a", "b")', "`Base.__init__(...)` takes at most 1"),
+        ("Base", "super().__init__()", "missing required argument `name`"),
+        ("Base", 'super().__init__("a", sise=2)', "has no parameter `sise`"),
+        ("Mid", "super().__init__()", "missing required argument `name`"),  # inherited from `Base`
+        ("Own", "super().__init__()", "missing required argument `name`"),  # found before its two bases
+        ("Empty", 'super().__init__("a")', "`Empty.__init__(...)` takes no arguments"),
+        ("Point", "super().__init__(1, 2, 3)", "takes at most 2"),
+    ],
+)
+def test_wc201_super_init(repo, bases, call, problem):
+    repo.write({"app/child.py": f"{SUPER_INIT}\n\n{_child(bases, call)}"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message, f
+    assert "Signature:" in f.hint and "app/child.py" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        _child("Base", 'super().__init__("a")'),
+        _child("Base", 'super().__init__("a", size=2)'),
+        _child("Mid", 'super().__init__(name="a")'),
+        _child("Empty", "super().__init__()"),
+        _child("Point", "super().__init__(1, y=2)"),
+        _child("Base", "super().__init__(*args)"),
+        _child("Base", "super().__init__(**opts)"),
+        # with several bases, here or further down, the final class decides what comes next
+        _child("Base, Extra", "super().__init__()"),
+        _child("Base", 'super().__init__("a", "b")') + "\n\nclass Final(Child, Extra):\n    pass\n",
+        # several bases further up: `Extra.__init__` runs, although `Empty` comes first
+        "class Both(Empty, Extra):\n    pass\n\n\n" + _child("Both", "super().__init__(1, 2)"),
+        # a base that cannot be read completely
+        _child("ext.Model", "super().__init__(1, 2, 3)"),
+        "class Outer(ext.Model):\n    pass\n\n\n" + _child("Outer", "super().__init__(1, 2, 3)"),
+        "class Wrapped:\n    @ext.inject\n    def __init__(self, a):\n        pass\n\n\n"
+        + _child("Wrapped", "super().__init__()"),
+        "class Made:\n    __init__ = ext.make_init()\n\n\n" + _child("Made", "super().__init__(1)"),
+        "try:\n    from ext import Web\nexcept ImportError:\n    class Web:\n        pass\n\n\n"
+        + _child("Web", "super().__init__(1)"),
+        # a protocol without `__init__` accepts anything
+        "class Shape(Protocol):\n    def area(self): ...\n\n\n" + _child("Shape", "super().__init__(1)"),
+        # here the object itself is the first argument
+        _child("Base", 'super().__init__(object.__new__(cls), "a")', "__new__(cls)"),
+        _child("Base", 'super().__init__("a")')
+        + '\n    @classmethod\n    def make(cls, new):\n        super().__init__(new, "a")\n        return new\n',
+    ],
+)
+def test_wc201_super_init_silent(repo, code):
+    repo.write({"app/child.py": f"{SUPER_INIT}\n\n{code}"})
     assert not findings_for(repo.check(), "WC201")
 
 
