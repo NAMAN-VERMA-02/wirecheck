@@ -1465,6 +1465,7 @@ def test_wc203_deleted_data_file_guarded_and_write_calls_stay_silent(tmp_path):
         .write(
             {
                 "data/r.json": '{"ok": true}\n',
+                "data/s.json": '{"ok": true}\n',
                 "app/use.py": (
                     "import os\n"
                     "from pathlib import Path\n"
@@ -1485,13 +1486,13 @@ def test_wc203_deleted_data_file_guarded_and_write_calls_stay_silent(tmp_path):
                     '    open("data/r.json", "w").write("x")\n'
                     '    Path("data/r.json").write_text("x")\n'
                     "def reads_bytes():\n"
-                    '    return Path("data/r.json").read_bytes()\n'
+                    '    return Path("data/s.json").read_bytes()\n'
                 ),
             }
         )
         .commit()
     )
-    repo.delete("data/r.json")
+    repo.delete("data/r.json", "data/s.json")
     found = findings_for(repo.check(), "WC203")
     assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 20, "warning")]
 
@@ -1706,10 +1707,6 @@ def test_wc203_maintainer_followup_cases(tmp_path):
                     "        return None\n"
                     "def bool_guard():\n"
                     '    return os.path.exists("data/r.json") and open("data/r.json").read()\n'
-                    "def write_then_read():\n"
-                    '    with open("data/r.json", "w") as h:\n'
-                    '        h.write("x")\n'
-                    '    return open("data/r.json").read()\n'
                     "def unguarded():\n"
                     '    return open("data/r.json").read()\n'
                 ),
@@ -1726,7 +1723,11 @@ def test_wc203_maintainer_followup_cases(tmp_path):
     )
     repo.delete("data/r.json")
     found = findings_for(repo.check(), "WC203")
-    assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 14, "warning")]
+    assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 10, "warning")]
+    # The program writes the file itself, so every read of it is fine.
+    write = "def write():\n    with open('data/r.json', 'w') as h:\n        h.write('x')\n"
+    repo.write({"app/make.py": write})
+    assert not findings_for(repo.check(), "WC203")
 
 
 # WC201: dataclasses.replace / _replace ----------------------------------------------

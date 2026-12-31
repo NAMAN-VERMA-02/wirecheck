@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 import re
-from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -1376,21 +1374,30 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
 _OTHER_FOLDER_OR_FILES = {"chdir", "isolated_filesystem", "mock_open"}
 
 
-def _made_at_run_time(ctx: CheckContext, modules: list[Module], reads: Counter[str]) -> set[str]:
-    """Deleted paths that the program makes itself: git ignores them now, or the code names them outside a read."""
+# A line that only opens or looks for the file, and the mode or method that writes it.
+_READS_FILE = re.compile(r"\bopen\b|\b(?:exists|isfile|is_file|access|read_text|read_bytes)\(")
+_WRITES_FILE = re.compile(r"""['"][rbt+]*[wax][bt+]*['"]|\bwrite_(?:text|bytes)\(""")
+
+
+def _made_at_run_time(ctx: CheckContext, paths: set[str]) -> set[str]:
+    """Deleted paths that the program makes itself: git ignores them now, or its code writes or passes them on."""
     made: set[str] = set()
-    with contextlib.suppress(gitdiff.GitError):
-        asked = "\0".join(reads).encode()
+    asked = "\0".join(sorted(paths)).encode()
+    try:
         ignored = gitdiff._git(ctx.index.root, "check-ignore", "--no-index", "-z", "--stdin", check=False, input=asked)
         made.update(p.decode("utf-8", "replace") for p in ignored.split(b"\0") if p)
+    except gitdiff.GitError:
+        pass
+    code = {m.path for m in ctx.index.every_module() if not m.is_test}
     if (tree := ctx.index.staged_tree) is not None:
-        texts = list(tree.read({m.path for m in modules}, ctx.config.max_file_bytes).values())
+        texts = list(tree.read(code, ctx.config.max_file_bytes).values())
     else:
-        texts = [_read_text(ctx, m.path) or "" for m in modules]
-    for path, count in reads.items():
-        named = re.compile(rf"(?<![\w-]){re.escape(path)}(?![\w-])")
-        if sum(len(named.findall(text)) for text in texts) > count:
-            made.add(path)
+        texts = [_read_text(ctx, path) or "" for path in code]
+    quoted = re.compile(r"""(['"])(?:\./)?(""" + "|".join(map(re.escape, sorted(paths))) + r")\1")
+    for text in texts:
+        for line in text.splitlines() if quoted.search(text) else ():
+            if not _READS_FILE.search(line) or _WRITES_FILE.search(line):
+                made.update(match[2] for match in quoted.finditer(line))
     return made
 
 
@@ -1406,10 +1413,10 @@ def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
         if "/" in (norm := normalise_data_path(old)) and (ctx.changes.staged or not (ctx.index.root / old).exists())
     }
     modules = [m for m in ctx.index.every_module() if not m.parse_error]
-    reads = Counter(norm for m in modules for ref in m.path_refs if (norm := normalise_data_path(ref.name)) in gone)
-    if not reads:
+    read = {norm for m in modules for ref in m.path_refs if (norm := normalise_data_path(ref.name)) in gone}
+    if not read:
         return
-    made = _made_at_run_time(ctx, modules, reads)
+    made = _made_at_run_time(ctx, read)
     for m in modules:
         if m.is_test and m.referenced_names & _OTHER_FOLDER_OR_FILES:
             continue
