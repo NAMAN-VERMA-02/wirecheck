@@ -523,6 +523,7 @@ class _Collector(ast.NodeVisitor):
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
                 stub=pyfacts.stub_kind(node),
+                type_checking=self.type_checking_depth > 0,
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=pyfacts.call_result(node),
@@ -1351,6 +1352,13 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
+        match stmt:
+            case ast.Assign(targets=targets):
+                mod.sets_down_revision |= any(
+                    isinstance(target, ast.Name) and target.id == "down_revision" for target in targets
+                )
+            case ast.AnnAssign(target=ast.Name(id="down_revision"), value=value) if value is not None:
+                mod.sets_down_revision = True
         collector.visit(stmt)
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
