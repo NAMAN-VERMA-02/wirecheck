@@ -18,13 +18,14 @@ the object of the verb is checked ("Added retries to `fetch`" checks nothing abo
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import difflib
 import json
 import re
 import shlex
-import unicodedata
-import ast
 import textwrap
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -894,6 +895,8 @@ _DOCS_PASSIVE = re.compile(
 _TYPE_HINTS = re.compile(
     rf"\b({_ADD})\b\s+"
     r"(?:(?:return|parameter|param|argument|arg)\s+)?type\s+(?:hints?|annotations?)\b"
+    # "type hint support", "type hints section": about something else than an annotation
+    r"(?!\s+(?:support|docs?|documentation|sections?|guides?|tests?|check\w*|pars\w+|coverage|claims?|rules?)\b)"
     r"(?:\s+(?:to|for|on)\s+`([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)`(?:\(\))?)?",
     re.IGNORECASE,
 )
@@ -1441,7 +1444,8 @@ _TEST_DEF = re.compile(
     r"^\s*TEST(?:_F)?\s*\(\s*\w+\s*,\s*\w+\s*\)|"
     r"^\s*(?:it|test)\.(?:only|skip)\s*\(\s*['\"`]"
 )
-_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")
+_TYPE_HINT_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*[(\[]")
+_ANNOTATION_PART = re.compile(r"->|\w\s*:\s*[A-Za-z_'\"]")  # one line of a longer signature
 _PARAM = re.compile(r"parametrize|pytest\.param|\.each\b|@ParameterizedTest|subTest|test_cases|cases\s*=")
 # Python doctest prompts in source files can provide executable examples.
 _PY_DOCTEST = re.compile(r"^\s*>>>(?:\s|$)")
@@ -2197,15 +2201,17 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                     saw_target = True
                     func = None
 
-                    for end in range(i + 1, len(lines) + 1):
+                    for end in range(i + 1, min(len(lines), i + 100) + 1):
+                        if end > i + 1 and _TYPE_HINT_DEF.match(lines[end - 1]):
+                            break  # the rest of the signature is not in the added lines
                         signature = textwrap.dedent("\n".join(lines[i:end]))
-                        try:
-                            tree = ast.parse(signature + "\n    pass\n")
-                        except SyntaxError:
-                            continue
-
-                        if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            func = tree.body[0]
+                        for body in ("\n    pass\n", ""):  # without a body: `def f(x: int): ...`
+                            with contextlib.suppress(SyntaxError):
+                                tree = ast.parse(signature + body)
+                                if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                    func = tree.body[0]
+                                    break
+                        if func is not None:
                             break
 
                     if func is None:
@@ -2256,6 +2262,7 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                     try:
                         tree = ast.parse(line.strip())
                     except SyntaxError:
+                        uncertain = uncertain or bool(_ANNOTATION_PART.search(line))
                         continue
 
                     for node in tree.body:
