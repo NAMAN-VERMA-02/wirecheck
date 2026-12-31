@@ -66,6 +66,79 @@ def _append(path: str, text: str) -> dict:
 
 # WC201 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    ("parameters", "arguments", "problem", "signature"),
+    [
+        ("n", "1, 2", "takes at most 1", "f(n)"),
+        ("x, y", "1", "missing required argument `y`", "f(x, y)"),
+        ("n", "1, extra=True", "has no parameter `extra`", "f(n)"),
+        ("*, flag", "", "missing required keyword argument `flag`", "f(*, flag)"),
+        ("name, prefix='Hello'", "", "missing required argument `name`", "f(name, prefix=...)"),
+        ("n, /", "n=1", "`n` is positional-only", "f(n, /)"),
+        ("n, /, **options", "n=1", "missing required argument `n`", "f(n, /, **kwargs)"),
+    ],
+)
+def test_wc201_module_lambda_bad_call(repo, parameters, arguments, problem, signature):
+    repo.write({"app/api.py": f"f = lambda {parameters}: None\n"}).commit()
+    repo.write({"app/api.py": f"f = lambda {parameters}: None\n\nf({arguments})\n"})
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("app/api.py", 3, "app.api.f")
+    assert problem in hit.message
+    assert f"`{signature}` at app/api.py:1" in hit.hint
+
+
+@pytest.mark.parametrize(
+    ("parameters", "arguments"),
+    [
+        ("n", "1"),
+        ("x, y", "1, 2"),
+        ("name, prefix='Hello'", "'Ada'"),
+        ("n, *, flag", "n=1, flag=True"),
+        ("n, *args", "1, 2, 3"),
+        ("n, **options", "1, extra=True"),
+        ("n, /, scale=1, *args, flag, **options", "1, 2, 3, flag=True, n=4"),
+        ("n", "*args"),
+        ("n", "**options"),
+    ],
+)
+def test_wc201_module_lambda_valid_or_unknown_arguments(repo, parameters, arguments):
+    repo.write({"app/api.py": f"f = lambda {parameters}: None\nf({arguments})\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "f = lambda x: x\nf = lambda x, y: x + y\nf(1, 2)\n",
+        "f = lambda x: x\nf = get_function()\nf(1, 2)\n",
+        "f = lambda x: x\nf = None\nf(1, 2)\n",
+        "f = lambda x: x\ndef f(x, y): return x + y\nf()\n",
+        "def f(x): return x\nf = lambda x, y: x + y\nf(1, 2)\n",
+        "f = lambda x: x\nif condition:\n    f = get_function()\nf(1, 2)\n",
+        "if condition:\n    f = lambda x: x\nf(1, 2)\n",
+        "f = lambda x: x\ndef run(f):\n    return f(1, 2)\n",
+        "f = lambda x: x\ndef run():\n    from external import f\n    return f(1, 2)\n",
+        "def run():\n    f = lambda x: x\n    return f(1, 2)\n",
+        "f = lambda x: x\ndef run():\n    global f\n    f = get_function()\nrun()\nf(1, 2)\n",
+        "f = lambda x: x\nfrom external import *\nf(1, 2)\n",
+        "f = lambda x: x\nglobals()['f'] = get_function()\nf(1, 2)\n",
+        "f = lambda x: x\ng = f\ng(1, 2)\n",
+        "getattr(obj, 'attr', None)\ngetattr = lambda obj: obj\n",
+    ],
+)
+def test_wc201_module_lambda_uncertain_binding(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_module_lambda_annotated_binding_in_cache(repo):
+    repo.write({"app/api.py": "from typing import Callable\n\nf: Callable[[int], int] = lambda n: n\nf(1, 2)\n"})
+    for _ in range(2):
+        (hit,) = findings_for(repo.check(use_cache=True), "WC201")
+        assert (hit.line, hit.hint) == (4, "Signature: `f(n)` at app/api.py:3")
+
+
+@pytest.mark.parametrize(
     ("import_line", "call"),
     [
         ("from app import store", "store(1)"),

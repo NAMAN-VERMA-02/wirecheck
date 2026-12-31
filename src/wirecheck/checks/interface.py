@@ -69,6 +69,21 @@ def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
 
 
+def _module_lambda_target(idx: ProjectIndex, m: Module, name: str, call: CallSite) -> Target | None:
+    spec = m.module_lambdas[name]
+    sym = m.symbols.get(name)
+    if spec is None or sym is None or call.line <= sym.end_line:
+        return None
+    if (
+        m.has_star_import
+        or m.referenced_names & {"exec", "globals", "locals", "setattr", "vars"}
+        or _uses_module_registry(m)
+        or {name, "__code__", "__defaults__", "__kwdefaults__"} & idx.foreign_attr_stores
+    ):
+        return None
+    return Target(name, spec, False, "call", sym, f"{m.name}.{name}")
+
+
 def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     got = idx.constructor_spec(ref.fq)
     if got is None:
@@ -165,7 +180,10 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
         if not nc.call.checkable:
             continue
 
-        target = resolve_name_call(idx, m, nc.callee)
+        if nc.callee in m.module_lambdas:
+            target = _module_lambda_target(idx, m, nc.callee, nc.call)
+        else:
+            target = resolve_name_call(idx, m, nc.callee)
 
         if (
             target is None

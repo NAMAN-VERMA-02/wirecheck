@@ -1560,7 +1560,15 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
                 )
             case ast.AnnAssign(target=ast.Name(id="down_revision"), value=value) if value is not None:
                 mod.sets_down_revision = True
+        match stmt:
+            case (
+                ast.Assign(targets=[ast.Name(id=bound_name)], value=ast.Lambda(args=args))
+                | ast.AnnAssign(target=ast.Name(id=bound_name), value=ast.Lambda(args=args))
+            ):
+                mod.module_lambdas[bound_name] = pyfacts.param_spec(args)
         collector.visit(stmt)
+    for bound_name in mod.module_lambdas.keys() & (collector.module_rebound | collector.rebound):
+        mod.module_lambdas[bound_name] = None
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
             sym.returns_only_none = False
@@ -1597,6 +1605,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         c
         for c, scope in zip(mod.name_calls, collector.call_scopes, strict=True)
         if not scope.hides(c.callee.split(".")[0])
+        and (c.callee not in mod.module_lambdas or scope.binder(c.callee) is collector.module_scope)
     ]
     for callee, target, scope in collector.patches:
         if target.receiver and scope.hides(target.receiver.split(".")[0]):

@@ -41,7 +41,7 @@ class ParamSpec:
                 if kw in positional[:posonly]:
                     return f"`{kw}` is positional-only"
                 return f"has no parameter `{kw}`"
-        filled = set(positional[:nargs]) | set(kwnames)
+        filled = set(positional[:nargs]) | (set(kwnames) & keyword_ok)
         for name in positional[:required]:
             if name not in filled:
                 return f"missing required argument `{name}`"
@@ -49,7 +49,7 @@ class ParamSpec:
             if name not in kwnames:
                 return f"missing required keyword argument `{name}`"
         for kw in kwnames:
-            if kw in positional[:nargs]:
+            if kw in positional[posonly:nargs]:
                 return f"got multiple values for `{kw}`"
         return None
 
@@ -291,6 +291,7 @@ class Module:
     parse_error_line: int = 0
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
     symbols: dict[str, Symbol] = field(default_factory=dict)  # qualname -> Symbol
+    module_lambdas: dict[str, ParamSpec | None] = field(default_factory=dict)  # None when rebound
     imports: list[ImportRef] = field(default_factory=list)
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)
