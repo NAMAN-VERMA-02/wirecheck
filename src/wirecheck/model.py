@@ -101,6 +101,8 @@ class Symbol:
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
     is_generator: bool = False  # the body yields and the name is not assigned again
+    parameter_lines: dict[str, int] = field(default_factory=dict)
+    unread_parameters: list[str] = field(default_factory=list)
 
     @property
     def is_dunder(self) -> bool:

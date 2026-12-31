@@ -165,12 +165,12 @@ RULE_DOCS = {
     "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
     "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
     "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`. "
-    "Also a function that becomes async while an old call does not await it, and the other way round.",
+    "Also mismatched async usage and instantiated subclasses missing a newly required abstract method.",
     "WC203": "The change removes or renames a symbol or module that other code still imports or calls, or a name "
     "that the `__all__` of its module still lists. "
     "Example: renaming `get_user` to `fetch_user` while api.py still imports `get_user`.",
     "WC301": "A new top-level function or class is never used anywhere in the project (or only by tests). "
-    "Example: a new `send_invoice()` that no code path calls.",
+    "Also reports when an existing function adds a parameter its body never reads.",
     "WC302": "A new module is not imported anywhere and is not an entry point, script, test or "
     "framework-loaded file. Example: services/billing.py that nothing imports.",
     "WC303": "A new module sits beside siblings that one hub module registers, and the hub does not register it. "
