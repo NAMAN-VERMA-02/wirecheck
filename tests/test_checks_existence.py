@@ -429,6 +429,7 @@ def test_wc101_maturin_reads_staged_manifest(repo):
     repo.git("add", "-A")
     repo.write({"pyproject.toml": BASE["pyproject.toml"]})
     assert not findings_for(repo.check(staged=True), "WC101")
+    assert findings_for(repo.check(), "WC101")
 
 
 @pytest.mark.parametrize(
@@ -483,7 +484,6 @@ def test_wc101_generated_version_file_ignores_unsafe_or_non_generated_paths(repo
     repo.write({"app/api.py": "from app._version import version\n"})
     (f,) = findings_for(repo.check(), "WC101")
     assert "app._version" in f.message
-    assert findings_for(repo.check(), "WC101")
 
 
 def test_wc101_module_name_in_the_wrong_case(repo):
