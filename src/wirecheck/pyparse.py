@@ -570,6 +570,12 @@ class _Collector(ast.NodeVisitor):
             digest, size = _body_fingerprint(node)
             # Of two definitions (`try: ... except ImportError:`) only the last is kept, and it may be the fallback.
             constant = "" if qual in self.mod.symbols else pyfacts.constant_return(node)
+
+            result = pyfacts.call_result(node)
+            previous = self.mod.symbols.get(qual)
+            if previous is not None and previous.kind in ("function", "method") and previous.call_result != result:
+                result = ""  # `if ...: async def load() / else: def load()`: either one may be the one that runs
+
             self.mod.symbols[qual] = Symbol(
                 name=node.name,
                 qualname=qual,
@@ -590,7 +596,7 @@ class _Collector(ast.NodeVisitor):
                 type_checking=self.type_checking_depth > 0,
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
-                call_result=pyfacts.call_result(node),
+                call_result=result,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 is_generator=pyfacts.is_generator(node),
             )
@@ -805,6 +811,7 @@ class _Collector(ast.NodeVisitor):
                     continue
                 if t.id in self.mod.symbols:
                     self.mod.symbols[t.id].is_generator = False  # `f = wrap(f)`
+                    self.mod.symbols[t.id].call_result = ""
                 self.mod.symbols.setdefault(
                     t.id,
                     Symbol(

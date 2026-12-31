@@ -25,6 +25,8 @@
   cases (#407).
 
 **Catches more**
+- WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or
+  `len(load())` (#254).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).
 - WC201 checks the arguments of other `super().method()` calls the same way (#313).
 - WC201 reports a Flask route whose path and function parameters do not have the same names (#435).

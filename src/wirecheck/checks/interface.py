@@ -14,7 +14,7 @@ from itertools import chain
 from pathlib import PurePosixPath
 
 from .. import gitdiff
-from ..index import _DICT_BASES, _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
+from ..index import (_DICT_BASES, _NON_SYMBOL_EXTS, SIGNATURE_PRESERVING_DECORATORS, ProjectIndex, Ref, _signature_trusted)
 from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyfacts import _expects_raise, _walk_own, annotation_type, dotted, local_types, normalise_data_path
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
@@ -364,6 +364,7 @@ def _calls_to_modules(ctx: CheckContext, m: Module) -> Iterator[Finding]:
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: calls to modules or calls with incompatible arguments."""
     yield from _none_result_misuses(ctx)
+    yield from _unawaited_calls(ctx)
     yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
         yield from _calls_to_modules(ctx, m)
@@ -1046,6 +1047,45 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
         target.fq,
     )
 
+def _unawaited_calls(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a new call of an `async` function whose coroutine is dropped or used as the result."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        if m.language != "python":
+            continue
+        calls = [(nc.callee.rsplit(".", 1)[-1], nc.call) for nc in m.name_calls]
+        calls += [(acc.attr, acc.call) for acc in m.member_accesses if acc.call is not None]
+        names = {name for name, call in calls if call.result_use == "value" and ctx.is_new_line(m, call.line)}
+        if not names:
+            continue
+        # A test may have put a plain function in the place of the `async` one.
+        patched = {p.target.rsplit(".", 1)[-1] for p in m.patch_targets} if m.is_test else set()
+        for call, target, cls in _calls_of(ctx, m, names):
+            if call.result_use != "value" or call.expects_error or not ctx.is_new_line(m, call.line):
+                continue
+            sym = target.sym
+            if sym is None or sym.call_result != "coroutine" or sym.type_checking:
+                continue
+            # `@asynccontextmanager` and unknown decorators give something other than a coroutine.
+            if not set(sym.decorators) <= SIGNATURE_PRESERVING_DECORATORS:
+                continue
+            if sym.name in patched or sym.name in idx.foreign_attr_stores:
+                continue
+            if target.is_method:
+                info = idx.class_info(target.fq.rpartition(".")[0])
+                if info is None or sym.name in info[1].class_attrs | info[1].instance_attrs:
+                    continue  # `load = sync(load)` in the class body, or `self.load = ...`
+                if cls and _may_dispatch_elsewhere(idx, cls, sym.name, sym.call_result):
+                    continue
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{target.label}` is async ({sym.path}:{sym.line}), but this call does not await it",
+                f"Write `await {target.label}(...)`; outside an async function, `asyncio.run({target.label}(...))`.",
+                target.fq,
+            )
 
 def _async_changes(ctx: CheckContext) -> dict[str, Symbol]:
     """fq of every callable that became async, or stopped being async -> its new symbol."""
