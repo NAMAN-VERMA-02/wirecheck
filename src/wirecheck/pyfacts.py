@@ -454,6 +454,141 @@ def _never_awaitable(node: ast.expr | None, plain_names: Container[str] = ()) ->
     return False
 
 
+def _normal_exit_paths(body: list[ast.stmt]) -> tuple[bool, bool] | None:
+    """(Can fall through, can return normally); None for uncertain flow."""
+    falls_through = True
+    returns = False
+    for stmt in body:
+        if not falls_through:
+            break
+        if isinstance(stmt, ast.Return):
+            returns = True
+            falls_through = False
+        elif isinstance(stmt, ast.Raise):
+            falls_through = False
+        elif isinstance(stmt, ast.If):
+            left = _normal_exit_paths(stmt.body)
+            right = _normal_exit_paths(stmt.orelse)
+            if left is None or right is None:
+                return None
+            if isinstance(stmt.test, ast.Constant):
+                left = right = left if bool(stmt.test.value) else right
+            falls_through = left[0] or right[0]
+            returns = returns or left[1] or right[1]
+        elif isinstance(
+            stmt, (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Match)
+        ):
+            return None
+    return falls_through, returns
+
+
+def returns_only_none(node: FunctionNode) -> bool:
+    """Whether a plain function's explicit returns and fall-through produce only None.
+    Nested scopes are ignored; decorated, async, stub and generator functions are excluded.
+    """
+    if isinstance(node, ast.AsyncFunctionDef) or node.decorator_list or stub_kind(node) or is_generator(node):
+        return False
+    paths = _normal_exit_paths(node.body)
+    if paths is None or not any(paths):
+        return False
+    return all(
+        sub.value is None or isinstance(sub.value, ast.Constant) and sub.value.value is None
+        for sub in _walk_own(node.body)
+        if isinstance(sub, ast.Return)
+    )
+
+
+def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
+    """`id(call)` -> all (use kind, line) pairs for direct and simply stored calls."""
+    bindings: dict[tuple[int, str], list[ast.Call]] = {}
+    stores: Counter[tuple[int, str]] = Counter()
+    loads: Counter[tuple[int, str]] = Counter()  # every read of a name, and the reads that need a value
+    bases: Counter[tuple[int, str]] = Counter()
+    protected: set[int] = set()
+    declared_elsewhere: set[str] = set()
+    scopes: dict[int, int] = {}
+    todo: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while todo:
+        node, scope = todo.pop()
+        scopes[id(node)] = scope
+        if isinstance(node, (ast.Try, ast.TryStar)) and any(
+            h.type is None or _names_exception(h.type, {"AttributeError", "TypeError", "Exception", "BaseException"})
+            for h in node.handlers
+        ):
+            protected.update(id(sub) for sub in _walk_own(node.body))
+        if isinstance(node, (ast.With, ast.AsyncWith)) and (
+            suppresses_attribute_error(node) or expects_attribute_error(node) or expects_call_error(node)
+        ):
+            protected.update(id(sub) for sub in _walk_own(node.body))
+        match node:
+            case ast.Attribute(value=ast.Name(id=name)) | ast.Subscript(value=ast.Name(id=name)):
+                bases[(scope, name)] += 1
+            case (
+                ast.For(iter=ast.Name(id=name))
+                | ast.AsyncFor(iter=ast.Name(id=name))
+                | ast.comprehension(iter=ast.Name(id=name))
+            ):
+                bases[(scope, name)] += 1
+        match node:
+            case ast.Name(id=name, ctx=ast.Load()):
+                loads[(scope, name)] += 1
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+                stores[(scope, name)] += 1
+            case ast.arg(arg=name):
+                stores[(scope, name)] += 1
+            case ast.ExceptHandler(name=name) if name is not None:
+                stores[(scope, name)] += 1
+            case ast.MatchAs(name=name) | ast.MatchStar(name=name) if name is not None:
+                stores[(scope, name)] += 1
+            case ast.MatchMapping(rest=name) if name is not None:
+                stores[(scope, name)] += 1
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                stores[(scope, name)] += 1
+            case ast.alias(name=name, asname=asname):
+                stores[(scope, asname or name.split(".", 1)[0])] += 1
+            case ast.Global(names=names) | ast.Nonlocal(names=names):
+                declared_elsewhere.update(names)
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call() as call):
+                bindings.setdefault((scope, name), []).append(call)
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.Call() as call):
+                bindings.setdefault((scope, name), []).append(call)
+        child_scope = id(node) if isinstance(node, _SCOPE_NODES) else scope
+        todo.extend((child, child_scope) for child in ast.iter_child_nodes(node))
+
+    uses: dict[int, list[tuple[str, int]]] = {}
+
+    def record(expr: ast.expr, kind: str, line: int, scope: int) -> None:
+        call: ast.Call | None = expr if isinstance(expr, ast.Call) else None
+        if isinstance(expr, ast.Name):
+            key = (scope, expr.id)
+            # Any other read may be a check: `if s:`, `isinstance(s, dict)`, `match s:`.
+            if expr.id not in declared_elsewhere and stores[key] == 1 and loads[key] == bases[key]:
+                assigned = bindings.get(key, [])
+                if len(assigned) == 1:
+                    call = assigned[0]
+        if call is not None and (call.lineno, call.col_offset) <= (expr.lineno, expr.col_offset):
+            uses.setdefault(id(call), []).append((kind, line))
+
+    todo_nodes: list[ast.AST] = [tree]
+    while todo_nodes:
+        node = todo_nodes.pop()
+        scope = scopes[id(node)]
+        if id(node) in protected:
+            todo_nodes.extend(ast.iter_child_nodes(node))
+            continue
+        match node:
+            case ast.Attribute(value=value, attr=attr, lineno=line) if not hasattr(None, attr):
+                record(value, "attribute", line, scope)
+            case ast.Subscript(value=value, lineno=line):
+                record(value, "subscript", line, scope)
+            case ast.For(iter=iterable, lineno=line) | ast.AsyncFor(iter=iterable, lineno=line):
+                record(iterable, "iteration", line, scope)
+            case ast.comprehension(iter=iterable):
+                record(iterable, "iteration", iterable.lineno, scope)
+        todo_nodes.extend(ast.iter_child_nodes(node))
+    return uses
+
+
 def call_result(node: FunctionNode) -> str:
     """`Symbol.call_result` for an undecorated function, or one whose decorators keep its result."""
     returns: list[ast.Return] = []
