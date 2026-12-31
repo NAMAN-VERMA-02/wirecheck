@@ -22,6 +22,7 @@ from .model import (
     EarlyUse,
     HiddenUse,
     ImportRef,
+    LenCall,
     Marker,
     MemberAccess,
     Module,
@@ -1312,6 +1313,17 @@ class _Collector(ast.NodeVisitor):
                     arg_type = self._receiver_type(first)
             self.mod.name_calls.append(NameCall(callee, site, arg_type))
             self.call_scopes.append(self.scope)
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "len"
+            and self.scope.binder("len") is None  # the builtin, not a project name that hides it
+            and not self.try_depth  # a `try` may catch the TypeError on purpose
+            and len(node.args) == 1
+            and not node.keywords
+            and site.checkable
+            and (typ := self._receiver_type(node.args[0]))
+        ):
+            self.mod.len_calls.append(LenCall(_receiver_text(node.args[0]) or "?", typ, node.lineno))
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
