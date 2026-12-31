@@ -776,12 +776,81 @@ def missing_url_for_views(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+def _uvicorn_run_names(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Return (direct `run` names, `uvicorn` module aliases) imported in `tree`."""
+    run_names: set[str] = set()
+    uvicorn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "uvicorn":
+            for alias in node.names:
+                if alias.name == "run":
+                    run_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "uvicorn":
+                    uvicorn_aliases.add(alias.asname or alias.name)
+    return run_names, uvicorn_aliases
+
+
+def _is_uvicorn_run_call(node: ast.Call, run_names: set[str], uvicorn_aliases: set[str]) -> bool:
+    if isinstance(node.func, ast.Name) and node.func.id in run_names:
+        return True
+    return (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in uvicorn_aliases
+    )
+
+
+def unresolved_uvicorn_targets(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: `uvicorn.run("module:name")` referencing a project target that does not exist."""
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        run_names, uvicorn_aliases = _uvicorn_run_names(tree)
+        if not run_names and not uvicorn_aliases:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not _is_uvicorn_run_call(node, run_names, uvicorn_aliases):
+                continue
+            if not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, node.lineno)):
+                continue
+            arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "app"), None)
+            raw = _const_str(arg)
+            if not raw or ":" not in raw:
+                continue
+            module, _, attr = (part.strip() for part in raw.partition(":"))
+            if not module or not attr:
+                continue
+            # Support factory calls like `app.main:create_app()`
+            attr = attr[:-2] if attr.endswith("()") else attr
+            if not all(part.isidentifier() for part in (*module.split("."), *attr.split("."))):
+                continue
+            target = f"{module}.{attr}"
+            problem = _missing_patch_target(ctx, target, allow_builtin=False)
+            if problem is not None:
+                message, hint, missing = problem
+                yield finding("WC101", Severity.ERROR, mod, node.lineno, message, hint, missing)
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_django_settings_paths(ctx)
     yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
     yield from missing_url_for_views(ctx)
+    yield from unresolved_uvicorn_targets(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
@@ -836,6 +905,62 @@ def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool
             continue
         return _missing_class_member(ctx, ref.fq, parts[i + 1]) if ref.kind == "class" else None
     return None
+
+
+_DJANGO_LIST_SETTINGS = frozenset({"INSTALLED_APPS", "MIDDLEWARE"})
+_DJANGO_STR_SETTINGS = frozenset({"ROOT_URLCONF", "WSGI_APPLICATION"})
+
+
+def _django_setting_strings(node: ast.AST) -> list[tuple[int, str]]:
+    """Return (lineno, dotted_path) strings from a Django setting assignment."""
+    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or node.value is None:
+        return []
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    names = {t.id for t in targets if isinstance(t, ast.Name)}
+    if names & _DJANGO_STR_SETTINGS:
+        raw = _const_str(node.value)
+        return [(node.value.lineno, raw)] if raw else []
+    if names & _DJANGO_LIST_SETTINGS and isinstance(node.value, (ast.List, ast.Tuple)):
+        return [(elt.lineno, val) for elt in node.value.elts if (val := _const_str(elt)) is not None]
+    return []
+
+
+def _outside_functions(tree: ast.AST) -> Iterator[ast.AST]:
+    """Module and class level statements: a local variable is not a Django setting."""
+    for node in ast.iter_child_nodes(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            yield node
+            yield from _outside_functions(node)
+
+
+def unresolved_django_settings_paths(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: wrong dotted paths in Django's INSTALLED_APPS, MIDDLEWARE, ROOT_URLCONF, WSGI_APPLICATION."""
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None or mod.is_test:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        for node in _outside_functions(tree):
+            for line, raw in _django_setting_strings(node):
+                if not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, line)):
+                    continue
+                dotted = raw.strip()
+                if not dotted or not all(part.isidentifier() for part in dotted.split(".")):
+                    continue
+                problem = _missing_patch_target(ctx, dotted, allow_builtin=False)
+                if problem is None:
+                    continue
+                message, hint, missing = problem
+                package, _, name = missing.rpartition(".")
+                parent = ctx.index.resolve(package)
+                if parent is not None and (ctx.index.root / parent.path).with_name(name).is_dir():
+                    continue  # an app without Python files, only with templates or static files
+                yield finding("WC101", Severity.ERROR, mod, line, message, hint, missing)
 
 
 def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, str, str] | None:
