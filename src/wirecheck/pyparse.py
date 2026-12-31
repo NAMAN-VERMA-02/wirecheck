@@ -42,6 +42,48 @@ _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
 _NO_COVER_RE = re.compile(r"#\s*pragma\s*:\s*no\s+cover\b", re.IGNORECASE)
 
 
+_FIND_SPEC_CALLS = frozenset({"find_spec", "util.find_spec", "importlib.util.find_spec"})
+
+
+def _find_spec_name(node: ast.expr) -> str | None:
+    """Top-level package name from a positive `find_spec("pkg")` call, if known statically."""
+    if not isinstance(node, ast.Call):
+        return None
+    if pyfacts.dotted(node.func) == "bool" and len(node.args) == 1 and not node.keywords:
+        return _find_spec_name(node.args[0])
+    if pyfacts.dotted(node.func) not in _FIND_SPEC_CALLS:
+        return None
+    arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        top = arg.value.split(".", 1)[0]
+        if top.isidentifier():
+            return top
+    return None
+
+
+def _is_none_const(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _find_spec_packages(test: ast.expr) -> set[str]:
+    """Top-level package names positively checked by `find_spec(...)` in an `if` condition."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        pkgs: set[str] = set()
+        for value in test.values:
+            pkgs |= _find_spec_packages(value)
+        return pkgs
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.IsNot, ast.NotEq)):
+        left, right = test.left, test.comparators[0]
+        if _is_none_const(right) and (name := _find_spec_name(left)):
+            return {name}
+        if _is_none_const(left) and (name := _find_spec_name(right)):
+            return {name}
+        return set()
+    if name := _find_spec_name(test):
+        return {name}
+    return set()
+
+
 def _names_name_error(node: ast.expr | None) -> bool:
     """Check if an exception type or tuple contains NameError.
 
@@ -411,6 +453,15 @@ class _Collector(ast.NodeVisitor):
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
         self.annotation_depth = 0
         self.name_error_depth = 0  # inside `try: ... except NameError` and friends
+        self.find_spec_guards: list[set[str]] = []  # packages probed by enclosing `find_spec(...)` checks
+
+    def _is_optional_import(self, module: str, level: int) -> bool:
+        if self.try_depth > 0:
+            return True
+        if level != 0 or not module:
+            return False
+        top = module.split(".", 1)[0]
+        return any(top in pkgs for pkgs in self.find_spec_guards)
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -831,7 +882,7 @@ class _Collector(ast.NodeVisitor):
                     name=None,
                     alias=alias.asname or alias.name,
                     line=node.lineno,
-                    in_try=self.try_depth > 0,
+                    in_try=self._is_optional_import(alias.name, 0),
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
@@ -856,7 +907,7 @@ class _Collector(ast.NodeVisitor):
                         line=node.lineno,
                         level=node.level,
                         is_star=True,
-                        in_try=self.try_depth > 0,
+                        in_try=self._is_optional_import(target, node.level),
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                         version_checked=self.version_depth > 0,
@@ -873,7 +924,7 @@ class _Collector(ast.NodeVisitor):
                     alias=local,
                     line=node.lineno,
                     level=node.level,
-                    in_try=self.try_depth > 0,
+                    in_try=self._is_optional_import(target, node.level),
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
@@ -989,12 +1040,15 @@ class _Collector(ast.NodeVisitor):
             self.mod.is_entry = True
         is_debug = pyfacts.is_debug_guard(test)
         versioned = self._reads_version(test)
+        spec_pkgs = _find_spec_packages(test)
         self.visit(test)
         self.version_depth += versioned
         if is_tc:
             self.type_checking_depth += 1
         if is_debug:
             self.debug_depth += 1
+        if spec_pkgs:
+            self.find_spec_guards.append(spec_pkgs)
         main_guard = is_main and not self.func_depth
         if main_guard:
             self.main_depth += 1
@@ -1002,6 +1056,8 @@ class _Collector(ast.NodeVisitor):
             self.visit(stmt)
         if main_guard:
             self.main_depth -= 1
+        if spec_pkgs:
+            self.find_spec_guards.pop()
         if is_debug:
             self.debug_depth -= 1
         if is_tc:

@@ -819,6 +819,41 @@ def test_wc102_silent_for_sibling_script_module(repo):
 
 
 @pytest.mark.parametrize(
+    "code",
+    [
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg"):\n    import fake_opt_pkg\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg") is not None:\n    import fake_opt_pkg\n',
+        'import importlib.util\nif None is not importlib.util.find_spec("fake_opt_pkg"):\n    from fake_opt_pkg import run\n',
+        'from importlib.util import find_spec\nif find_spec("fake_opt_pkg") != None:\n    import fake_opt_pkg\n',
+        'import importlib.util\nif bool(importlib.util.find_spec("fake_opt_pkg")):\n    import fake_opt_pkg\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg.sub"):\n    from fake_opt_pkg.sub import fn\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_a") and importlib.util.find_spec("fake_opt_b"):\n    import fake_opt_a\n    import fake_opt_b\n',
+        'from importlib.util import find_spec\nif find_spec(name="fake_opt_pkg"):\n    import fake_opt_pkg\n',
+    ],
+)
+def test_wc102_silent_behind_find_spec(repo, code):
+    repo.write({"app/api.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'import importlib.util\nif importlib.util.find_spec("other_pkg"):\n    import fake_opt_pkg\n',
+        'import importlib.util\nif not importlib.util.find_spec("fake_opt_pkg"):\n    import fake_opt_pkg\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg") is None:\n    import fake_opt_pkg\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg") or True:\n    import fake_opt_pkg\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg"):\n    pass\nelse:\n    import fake_opt_pkg\n',
+        'import importlib.util\nif importlib.util.find_spec("fake_opt_pkg"):\n    pass\nimport fake_opt_pkg\n',
+    ],
+)
+def test_wc102_reports_find_spec_near_misses(repo, code):
+    repo.write({"app/api.py": code})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == "fake_opt_pkg"
+
+
+@pytest.mark.parametrize(
     "module, version, hint",
     [
         ("imp", "3.12", "importlib"),
