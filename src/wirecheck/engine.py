@@ -319,7 +319,11 @@ def run_check(
         changes,
         added_lines={p: v for p, v in changes.added_lines.items() if kept(p)},
         new_files={p for p in changes.new_files if kept(p)},
-        deleted_files={p for p in changes.deleted_files if p.endswith(".py") or gitdiff.is_workflow(p)}
+        deleted_files={
+            p
+            for p in changes.deleted_files
+            if p.endswith(".py") or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p)
+        }
         | set(removed_workflows),
         renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
         base_sources={**{p: v for p, v in changes.base_sources.items() if kept(p)}, **removed_workflows},

@@ -305,6 +305,9 @@ def test_test_facts_count_assertions_and_skips():
     [
         ("# TODO: handle errors", "TODO"),
         ("# todo later", "TODO"),
+        ("# TODO: refund", "TODO"),
+        ("# TODO refund", "TODO"),
+        ("# XXX this leaks", "XXX/HACK"),
         ("# In a real implementation this would call the API", "in a real implementation"),
         ("# For simplicity we return a fixed value", "for simplicity"),
         ("# placeholder until the service exists", "placeholder"),
@@ -362,6 +365,9 @@ def test_give_up_markers(text, label):
         "# compute the total",
         "# xxx_prefix is a variable name",
         "# Todoist integration",
+        "# phone format XXX-XXX-XXXX",
+        "# see TODO.md for the plan",
+        "# the TODO list page of the app",
         "# use SQL placeholders for parameters",
         "# the input shows placeholder text",
         "Return functions whose body is only a placeholder.",
@@ -403,6 +409,14 @@ def test_give_up_markers(text, label):
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
     assert pyfacts.give_up_markers(text) == []
+
+
+def test_give_up_matches_skip_examples_before_real_markers():
+    text = "See TODO.md and XXX-XXX-XXXX. TODO: refund. XXX this leaks"
+    assert pyfacts.give_up_matches(text) == [
+        ("TODO", text.index("TODO:")),
+        ("XXX/HACK", text.index("XXX this")),
+    ]
 
 
 def test_markers_from_comments_and_docstrings():

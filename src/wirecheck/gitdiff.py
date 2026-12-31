@@ -95,7 +95,7 @@ def is_recipe_file(path: str) -> bool:
     return path.rsplit("/", 1)[-1].lower() in {"makefile", "justfile"}
 
 
-_PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
+_PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc"})
 
 
 def is_pytest_settings(path: str) -> bool:

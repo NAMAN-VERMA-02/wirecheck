@@ -75,7 +75,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "TODO",
         re.compile(
             # Distinguish todo-domain nouns from unfinished-work markers.
-            r"(?<![A-Za-z])(?:"
+            r"(?<![A-Za-z])(?!TODO\.md\b)(?:"
             r"(?<!\ba )(?<!\bthe )TODO"
             r"|TODO(?![ \t]+(?:items?|lists?|apps?|tasks?)\b)"
             r"|FIXME)(?![A-Za-z])"
@@ -86,7 +86,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "XXX/HACK",
         re.compile(
-            r"(?<![A-Za-z])(?:XXX|HACK)(?![A-Za-z])"
+            # Skip both three-letter groups in the phone placeholder XXX-XXX-XXXX.
+            r"(?<![A-Za-z])(?:(?<!XXX-)XXX(?!-XXX-XXXX\b)|HACK)(?![A-Za-z])"
             r"|(?i:\bquick hack until (?:the )?api is ready\b)"
         ),
     ),

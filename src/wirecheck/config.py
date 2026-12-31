@@ -162,7 +162,8 @@ RULE_DOCS = {
     "Also a wrong name after `super()`, and an assignment to a property that has no setter.",
     "WC201": "A project function, method or class is called with arguments it does not accept: an unknown "
     "keyword, too many positional arguments, or a missing required argument. "
-    "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`.",
+    "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`. "
+    "Also reports calls to a project module.",
     "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
     "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`. "
     "Also mismatched async usage and instantiated subclasses missing a newly required abstract method.",
@@ -386,7 +387,9 @@ def load_config(root: Path, *, staged: bool = False, rev: str | None = None) -> 
             print(f"wirecheck: ignoring pyproject.toml, which is not valid TOML ({exc})", file=sys.stderr)
             return cfg
         try:
-            _apply(cfg, data.get("tool", {}).get("wirecheck", {}))
+            tool = data.get("tool")
+            if isinstance(tool, dict):
+                _apply(cfg, tool.get("wirecheck", {}))
         except ValueError as exc:
             raise SystemExit(f"wirecheck: invalid [tool.wirecheck] settings: {exc}") from exc
     return cfg
