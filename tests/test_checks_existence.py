@@ -1991,7 +1991,6 @@ def test_wc104_reports_get_config_in_other_files(repo, path):
     assert f.symbol == "get_config"
 
 
-
 def test_wc105_silent_about_a_name_a_nested_function_rebinds(repo):
     repo.write(
         {

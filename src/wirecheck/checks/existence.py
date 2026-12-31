@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import ast
-import fnmatch
 import builtins
+import fnmatch
 import os
 import re
 import sys
