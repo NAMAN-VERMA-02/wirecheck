@@ -21,6 +21,7 @@ import tomllib
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from .gitdiff import StagedTree, _git, decode_text, read_blobs
 
@@ -359,12 +360,52 @@ def _names_from_requirements(lines: list[str]) -> set[str]:
     out: set[str] = set()
     for raw in lines:
         line = raw.split("#", 1)[0].strip()
-        if not line or line.startswith(("-", "git+", "http:", "https:", "file:")):
-            # `-e git+...#egg=name` style
-            m = re.search(r"#egg=([A-Za-z0-9._-]+)", raw)
+        if not line:
+            continue
+
+        if not line.startswith(("-", "git+", "http:", "https:", "file:")):
+            m = _REQ_NAME_RE.match(line)
             if m:
                 out.add(normalise(m.group(1)))
             continue
+
+        m = re.search(r"#egg=([A-Za-z0-9._-]+)", raw)
+        if m:
+            out.add(normalise(m.group(1)))
+            continue
+
+        url = line.removeprefix("-e ").removeprefix("--editable ").strip()
+        if url.startswith(("git+", "https://", "http://")):
+            is_git = url.startswith("git+")
+            try:
+                parsed = urlsplit(url.removeprefix("git+"))
+                url_path = parsed.path
+                if is_git:
+                    # Revisions may contain slashes, e.g. @feature/test.
+                    url_path = url_path.rsplit("@", 1)[0]
+
+                parts = [part for part in url_path.split("/") if part]
+                is_archive = (
+                    parsed.hostname in {"github.com", "www.github.com"}
+                    and len(parts) >= 4
+                    and parts[2] == "archive"
+                )
+
+                if is_git or is_archive:
+                    if is_archive:
+                        parts = parts[:2]
+                    if len(parts) >= 2:
+                        repo = parts[-1].removesuffix(".git")
+                        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", repo):
+                            out.add(normalise(repo))
+            except ValueError:
+                # Invalid URLs cannot establish a dependency name.
+                pass
+            continue
+
+        if line.startswith(("-", "file:")):
+            continue
+
         m = _REQ_NAME_RE.match(line)
         if m:
             out.add(normalise(m.group(1)))
