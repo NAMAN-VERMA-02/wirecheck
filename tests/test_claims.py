@@ -972,6 +972,30 @@ def test_type_hint_non_python_is_unknown():
     assert findings == []
 
 
+@pytest.mark.parametrize(
+    ("added", "status"),
+    [
+        (["def save(x: int): return x"], "backed"),
+        (["def first[T](x: T) -> T:"], "backed"),
+        ([") -> bool:"], "unknown"),
+        (["    self, x: int, y: int"], "unknown"),
+        (["def save(", "def load(x):", "    return x"], "unknown"),
+        (["def save(x):", "    for y in x:", "        print(y)"], "unbacked"),
+    ],
+)
+def test_type_hint_claim_on_a_part_of_a_signature(added, status):
+    verdicts, _ = C.check_report("Added type hints", ev(C.FileDiff("app.py", added=added)))
+    assert [v.status for v in verdicts] == [status]
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Added type hint support to the parser", "Added type hints documentation", "Added type annotation parsing"],
+)
+def test_type_hint_words_about_something_else_are_not_a_claim(message):
+    assert "type_hints" not in [c.kind for c in C.extract_claims(message)]
+
+
 # -------------------------------------------------------------- transcript
 def _transcript(tmp_path, *entries) -> str:
     p = tmp_path / "t.jsonl"
@@ -2355,27 +2379,3 @@ def test_only_files_ignores_lock_file_as_extra_change():
 
 def test_only_files_unbacked_when_no_files_changed():
     assert bad("Only `app/a.py` was changed.", ev()) == ["WC601"]
-
-
-@pytest.mark.parametrize(
-    ("added", "status"),
-    [
-        (["def save(x: int): return x"], "backed"),
-        (["def first[T](x: T) -> T:"], "backed"),
-        ([") -> bool:"], "unknown"),
-        (["    self, x: int, y: int"], "unknown"),
-        (["def save(", "def load(x):", "    return x"], "unknown"),
-        (["def save(x):", "    for y in x:", "        print(y)"], "unbacked"),
-    ],
-)
-def test_type_hint_claim_on_a_part_of_a_signature(added, status):
-    verdicts, _ = C.check_report("Added type hints", ev(C.FileDiff("app.py", added=added)))
-    assert [v.status for v in verdicts] == [status]
-
-
-@pytest.mark.parametrize(
-    "message",
-    ["Added type hint support to the parser", "Added type hints documentation", "Added type annotation parsing"],
-)
-def test_type_hint_words_about_something_else_are_not_a_claim(message):
-    assert "type_hints" not in [c.kind for c in C.extract_claims(message)]
