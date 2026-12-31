@@ -11,7 +11,7 @@ from itertools import chain
 from pathlib import PurePosixPath
 
 from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
-from ..model import CallSite, Finding, ImportRef, Module, ParamSpec, Severity, Symbol
+from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 from .wiring import _read_text
@@ -96,6 +96,30 @@ def _method_target(idx: ProjectIndex, class_fq: str, name: str, via_instance: bo
     return Target(f"{owner_name}.{name}", spec, skip, "call", sym, f"{owner}.{name}", via_instance, True)
 
 
+def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
+    """What `super().__init__(...)` runs, when the one base class and its constructor are known."""
+    name = acc.type_expr.removeprefix("@super:")
+    init = m.symbols.get(f"{name}.__init__")
+    if init is None or not init.line <= acc.line <= init.end_line:
+        return None  # `__new__` or a classmethod passes the object itself as the first argument
+    base = idx.super_class(m, name)
+    if base is None:
+        return None
+    for fq in (base, *_ancestors(idx, base)):
+        mod, info = idx.class_info(fq)  # type: ignore[misc]
+        if any(imp.alias == info.name for imp in mod.imports):
+            return None  # a fallback for a failed import: the imported class may be the one that runs
+        if "__init__" in info.methods:
+            break
+        if "__init__" in info.class_attrs or len(idx.class_bases(fq)) > 1:
+            return None  # made at run time, or the order of several bases decides which one runs
+        if any(b.split("[")[0].endswith("Protocol") for b in info.bases):
+            return None  # Python gives a protocol an `__init__` that accepts anything
+    mod, info = idx.class_info(base)  # type: ignore[misc]
+    target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    return replace(target, label=f"{target.label}.__init__") if target is not None else None
+
+
 def resolve_name_call(idx: ProjectIndex, m: Module, callee: str) -> Target | None:
     """What `callee(...)` calls, when it is a project callable with a trustworthy signature."""
     ref = idx.resolve_dotted(m, callee)
@@ -160,6 +184,11 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
+        if acc.attr == "__init__" and acc.type_expr.startswith("@super:"):
+            target = _super_init_target(idx, m, acc)
+            if target is not None:
+                yield acc.call, target
+            continue
         cls = idx.resolve_type(m, acc.type_expr)
         if cls is None:
             continue
@@ -168,10 +197,123 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
             yield acc.call, target
 
 
+def _none_result_misuses(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: calls whose known-None result is newly used as an attribute, subscript or iterable."""
+    idx = ctx.index
+    usage_names = {
+        "attribute": "attribute access",
+        "subscript": "subscripting",
+        "iteration": "iteration",
+    }
+    for m in ctx.changed_modules():
+        if m.is_test:
+            continue  # the function may be patched, and a wrong use fails the test itself
+        for call, target in _call_targets(ctx, m):
+            sym = target.sym
+            if sym is None or not sym.returns_only_none or (sym.kind != "function" and not target.is_method):
+                continue
+            if sym.name in idx.foreign_attr_stores:
+                continue
+            if target.is_method:
+                owner, _, name = target.fq.rpartition(".")
+                overridden = False
+                for child in idx.descendants(owner):
+                    child_info = idx.class_info(child)
+                    if child_info is not None and name in child_info[1].own_members():
+                        overridden = True
+                        break
+                if overridden:
+                    continue
+            for kind, line in call.none_result_uses:
+                if ctx.is_new_line(m, line):
+                    usage = usage_names[kind]
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        line,
+                        f"`{target.label}(...)` returns None; its result is used for {usage}",
+                        f"{signature_hint(target.label, _display_spec(target), sym)}. "
+                        "Use a value that supports this operation, or make the function return one.",
+                        target.fq,
+                    )
+
+
+def _uses_module_registry(m: Module) -> bool:
+    # A read can be followed by a write through an alias, or by changing a module's __class__.
+    return "modules" in m.referenced_names or any(imp.module == "sys" and imp.name == "modules" for imp in m.imports)
+
+
+def _known_module_call(idx: ProjectIndex, m: Module, callee: str, imp: ImportRef) -> Module | None:
+    """Resolve a directly imported module without guessing about package attributes."""
+    ref = idx.resolve_dotted(m, callee)
+    if ref is None or ref.kind != "module":
+        return None
+    edge_count = 0
+    if imp.name is not None:
+        if callee != imp.alias or ref.fq != f"{imp.module}.{imp.name}":
+            return None
+        edge_count = 1
+    elif "." in callee:
+        if imp.alias != imp.module or not (callee == imp.module or imp.module.startswith(callee + ".")):
+            return None
+        edge_count = callee.count(".")
+
+    parts = ref.fq.split(".")
+    for depth in range(1, len(parts) + 1):
+        mod = idx.modules.get(".".join(parts[:depth]))
+        if mod is None:  # namespace package
+            continue
+        if mod.parse_error or _uses_module_registry(mod) or mod.referenced_names & {"globals", "setattr"}:
+            return None
+        if len(parts) - edge_count <= depth < len(parts):
+            member = parts[depth]
+            if (
+                mod.has_module_getattr
+                or mod.has_star_import
+                or member in mod.top_bound
+                or member in idx.foreign_attr_stores
+            ):
+                return None
+    return idx.modules[ref.fq]
+
+
+def _calls_to_modules(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    if m.language != "python" or m.has_star_import or _uses_module_registry(m):
+        return
+    idx = ctx.index
+    base = ctx.base_modules.get(m.path)
+    for nc in m.name_calls:
+        call = nc.call
+        if call.expects_error:
+            continue
+        root = nc.callee.split(".", 1)[0]
+        imp = idx._import_binding(m, root)
+        if imp is None or imp.in_function or imp.type_checking or imp.in_try:
+            continue
+        if not ctx.changes.touches(m.path, call.line, call.end_line or call.line):
+            old = idx._import_binding(base, root) if base is not None else None
+            if old is not None and (old.module, old.name, old.alias) == (imp.module, imp.name, imp.alias):
+                continue
+        target = _known_module_call(idx, m, nc.callee, imp)
+        if target is not None:
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                call.line,
+                f"`{nc.callee}` is the project module `{target.name}`, which is not callable",
+                f"Import a callable from `{target.name}` ({target.path}), or call one of its members explicitly.",
+                target.name,
+            )
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: new calls to project callables with arguments they do not accept."""
+    """WC201: calls to modules or calls with incompatible arguments."""
+    yield from _none_result_misuses(ctx)
     yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
+        yield from _calls_to_modules(ctx, m)
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
                 continue
