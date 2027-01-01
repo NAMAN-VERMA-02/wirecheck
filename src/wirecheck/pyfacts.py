@@ -189,6 +189,14 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "skipping validation for now",
         re.compile(r"\bskip(?:ping)? validation for now\b(?!-)", re.IGNORECASE),
     ),
+    ("logic goes here", re.compile(r"\blogic goes here\b", re.IGNORECASE)),
+    ("implementation goes here", re.compile(r"\bimplementation goes here\b", re.IGNORECASE)),
+    ("add error handling here", re.compile(r"\badd error handling here\b", re.IGNORECASE)),
+    ("needs to be implemented", re.compile(r"\bneeds? to be implemented\b(?!\s+by\b)", re.IGNORECASE)),
+    (
+        "to be implemented",
+        re.compile(r"(?<!\bneeds )(?<!\bneed )\bto be implemented\b(?!\s+by\b)", re.IGNORECASE),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")

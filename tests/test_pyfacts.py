@@ -410,6 +410,11 @@ def test_test_facts_count_assertions_and_skips():
         ("# Add your code here", "your code goes here"),
         ("# the real call would go here", "real call would go here"),
         ("# skipping validation for now", "skipping validation for now"),
+        ("# logic goes here", "logic goes here"),
+        ("# implementation goes here", "implementation goes here"),
+        ("# add error handling here", "add error handling here"),
+        ("# needs to be implemented", "needs to be implemented"),
+        ("# to be implemented", "to be implemented"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -462,6 +467,9 @@ def test_give_up_markers(text, label):
         "# your code here runs in a sandbox",
         "# if your code here raises, the hook retries",
         "# skip validation for now-deleted rows",
+        "# the parser adds error handling here",
+        "# methods to be implemented by a subclass",
+        "# a plugin needs to be implemented by a subclass",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):

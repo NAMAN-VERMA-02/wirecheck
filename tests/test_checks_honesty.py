@@ -743,6 +743,39 @@ def test_wc402_give_up_phrases(repo):
     assert len(found) == 2 and all(f.severity.value == "warning" for f in found)
 
 
+def test_wc402_more_give_up_phrases(repo):
+    repo.write(
+        _pay(
+            """
+            def refund(order):
+                # logic goes here
+                # implementation goes here
+                # add error handling here
+                # needs to be implemented
+                # to be implemented
+                return {"status": "ok"}
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 5
+    assert all(f.severity.value == "warning" for f in found)
+
+
+def test_wc402_normal_sentences_with_those_phrases_stay_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def refund(order):
+                # the parser adds error handling here
+                # methods to be implemented by a subclass
+                return {"status": "ok"}
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"])}).commit("note")
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"]) + "\n# TODO: add currency\n"})
