@@ -288,3 +288,17 @@ def test_works_with_counts_missing(tmp_path):
 
     assert report.counts_of(Bare()) == {"error": 1, "warning": 0, "info": 0}
     assert "1 error" in report.render(Bare(), "text")
+
+
+def test_summary_line_without_stats(tmp_path):
+    class BareEmpty:
+        root = tmp_path
+        base = None
+        findings = []
+        files_checked = []
+        duration_s = 0.0
+
+        def counts(self):
+            return {"error": 0, "warning": 0, "info": 0}
+
+    assert "no findings, because no Python file changed" in report.summary_line(BareEmpty())
