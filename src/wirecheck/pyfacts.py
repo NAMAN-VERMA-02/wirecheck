@@ -995,6 +995,40 @@ _CONTEXT_ASSERT_METHODS = {
 }
 
 
+_MOCK_PATCH_NAMES = frozenset({"patch", "mock.patch", "unittest.mock.patch"})
+
+
+def _mock_patch_target(call: ast.Call, aliases: dict[str, str], shadowed: set[str]) -> str:
+    """Dotted string target of `patch("pkg.mod.fn", ...)` or `patch.object(mod, "fn", ...)`, else ""."""
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return ""
+    raw_func = dotted(call.func)
+    resolved_func = _resolve_call_target(call.func, aliases, shadowed) or raw_func
+    kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+    if resolved_func in _MOCK_PATCH_NAMES:
+        target_node = call.args[0] if call.args else kw.get("target")
+        if not (isinstance(target_node, ast.Constant) and isinstance(target_node.value, str)):
+            return ""
+        target = target_node.value
+    elif resolved_func.endswith(".object") and resolved_func.removesuffix(".object") in _MOCK_PATCH_NAMES:
+        if len(call.args) < 2 and not (len(call.args) == 1 and "attribute" in kw):
+            return ""
+        obj_node = call.args[0]
+        attr_node = call.args[1] if len(call.args) >= 2 else kw["attribute"]
+        if not (isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str)):
+            return ""
+        obj_name = _resolve_call_target(obj_node, aliases, shadowed) or dotted(obj_node)
+        if not obj_name or not attr_node.value.isidentifier():
+            return ""
+        target = f"{obj_name}.{attr_node.value}"
+    else:
+        return ""
+    parts = target.split(".")
+    if len(parts) < 2 or not all(p.isidentifier() for p in parts):
+        return ""
+    return target
+
+
 def _monkeypatch_target(call: ast.Call) -> str:
     """Dotted string target of `monkeypatch.setattr("pkg.mod.func", value)`, or "" if dynamic/ambiguous."""
     if dotted(call.func) != "monkeypatch.setattr":
@@ -1296,12 +1330,25 @@ def patched_self_calls(
                     if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
                 }
                 child_raises = in_raises or _is_raises_context(stmt)
-                if _is_monkeypatch_context(stmt) or child_raises != in_raises:
+                with_patches = {
+                    t
+                    for item in stmt.items
+                    if isinstance(item.context_expr, ast.Call)
+                    and (t := _mock_patch_target(item.context_expr, aliases, shadowed))
+                }
+                if _is_monkeypatch_context(stmt) or child_raises != in_raises or with_patches:
                     child_tainted = dict(tainted)
                     child_aliases = dict(aliases)
                     child_shadowed = set(shadowed)
                     _invalidate_names(bound, child_tainted, child_aliases, child_shadowed)
-                    walk_block(stmt.body, set(patched), child_tainted, child_aliases, child_shadowed, child_raises)
+                    walk_block(
+                        stmt.body,
+                        set(patched) | with_patches,
+                        child_tainted,
+                        child_aliases,
+                        child_shadowed,
+                        child_raises,
+                    )
                     _invalidate_names(bound | _assigned_targets(stmt.body), tainted, aliases, shadowed)
                 else:
                     _invalidate_names(bound, tainted, aliases, shadowed)
@@ -1335,7 +1382,12 @@ def patched_self_calls(
                     _invalidate_names(pbound, tainted, aliases, shadowed)
                 _invalidate_names(_assigned_targets(all_case_stmts), tainted, aliases, shadowed)
 
-    walk_block(node.body, set(), {}, base_aliases, base_shadowed)
+    initial_patched = {
+        t
+        for dec in node.decorator_list
+        if isinstance(dec, ast.Call) and (t := _mock_patch_target(dec, base_aliases, base_shadowed))
+    }
+    walk_block(node.body, initial_patched, {}, base_aliases, base_shadowed)
     return sorted(hits)
 
 
