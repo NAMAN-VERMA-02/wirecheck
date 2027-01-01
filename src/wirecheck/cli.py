@@ -233,6 +233,12 @@ def cmd_map(args: argparse.Namespace) -> int:
 
     root = _root(args.root)
     _load_config(root, warn_unknown=False)
+    if args.focus:
+        from .engine import _missing_paths
+
+        missing = _missing_paths(root, args.focus, set())
+        if missing:
+            raise UsageError("no such path: " + ", ".join(missing))
     index, _conv, _cfg = load_contracts(root)
     sys.stdout.write(render_map(index, args.task or "", budget_tokens=args.budget, focus=args.focus or None))
     return EXIT_OK

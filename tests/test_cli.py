@@ -333,6 +333,14 @@ def test_context_map_contracts(project, capsys):
     assert capsys.readouterr().out.startswith("# Project conventions")
 
 
+def test_map_focus_unknown_path_is_usage_error(project, capsys):
+    assert cli.main(["map", "--root", str(project), "--focus", "app/stroe.py"]) == 2
+    err = capsys.readouterr().err
+    assert "no such path" in err and "app/stroe.py" in err
+    assert cli.main(["map", "--root", str(project), "--focus", "app/a.py", "--task", "run"]) == 0
+    assert capsys.readouterr().out.startswith("app/a.py:")
+
+
 def test_install_commands(project, capsys):
     assert cli.main(["install", "claude", "--root", str(project)]) == 0
     settings = json.loads((project / ".claude" / "settings.json").read_text())
