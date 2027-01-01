@@ -1894,7 +1894,11 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for nodes_root in nodes:
         for node in ast.walk(nodes_root):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or len(node.args) < 2:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
+                out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+            if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
