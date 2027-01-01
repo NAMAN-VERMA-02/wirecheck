@@ -299,6 +299,38 @@ def test_pixi_dependency_is_not_reported_as_undeclared(tmp_path):
     assert f.symbol == "second_fake_pkg"
 
 
+def test_flit_dependencies_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.flit.metadata]
+                module = "app"
+                requires = ["httpx>=0.27"]
+
+                [tool.flit.metadata.requires-extra]
+                test = ["respx"]
+            """,
+        },
+    )
+    assert declared_distributions(tmp_path) == {"httpx", "respx"}
+
+
+def test_flit_other_metadata_is_not_a_dependency(tmp_path):
+    write(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.flit.metadata]
+                module = "app"
+                description = "not a dependency"
+                requires-python = ">=3.9"
+            """,
+        },
+    )
+    assert declared_distributions(tmp_path) == set()
+
+
 @pytest.mark.parametrize(("manifest", "prefix"), [("pyproject.toml", "tool.hatch."), ("hatch.toml", "")])
 def test_hatch_dependencies_from_all_environments(tmp_path, manifest, prefix):
     write(

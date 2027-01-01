@@ -958,6 +958,15 @@ def _parse_manifests(files: dict[str, str], *, dev: bool = True) -> set[str]:
         build = data.get("build-system", {}).get("requires", [])
         names |= _walk_dep_tables(build)
         names |= _pixi_dependencies(tool.get("pixi", {}))
+        flit = tool.get("flit", {})
+        if isinstance(flit, dict):
+            metadata = flit.get("metadata", {})
+            if isinstance(metadata, dict):
+                names |= _walk_dep_tables(metadata.get("requires", []))
+                requires_extra = metadata.get("requires-extra", {})
+                if isinstance(requires_extra, dict):
+                    for group in requires_extra.values():
+                        names |= _walk_dep_tables(group)
     if "pixi.toml" in files:
         with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
             names |= _pixi_dependencies(tomllib.loads(files["pixi.toml"]))
