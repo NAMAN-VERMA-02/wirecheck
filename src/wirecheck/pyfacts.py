@@ -198,9 +198,10 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "would normally call",
+        # Only side effects: "would normally use" often describes correct code.
         re.compile(
             r"\bwould (?:normally|usually|ordinarily) "
-            r"(?:call|use|do|send|run|fetch|upload|save|write|connect|hit|read|return)\b",
+            r"(?:call|send|run|fetch|upload|save|write|connect|hit)\b",
             re.IGNORECASE,
         ),
     ),
@@ -208,15 +209,14 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "in production you would",
         re.compile(
             r"\bin production,? you(?:'d| would) "
-            r"(?:call|use|do|send|run|fetch|upload|save|write|connect|hit|read)\b",
+            r"(?:call|send|run|fetch|upload|save|write|connect|hit)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "skip auth for now",
         re.compile(
-            r"\bskip(?:ping)? (?:the )?"
-            r"(?:auth(?:entication)?|authori[sz]ation|validation|verification|login|security|checks?) for now\b(?!-)",
+            r"\bskip(?:ping)? (?:the )?(?:auth(?:entication)?|authori[sz]ation|login|security|checks?) for now\b(?!-)",
             re.IGNORECASE,
         ),
     ),

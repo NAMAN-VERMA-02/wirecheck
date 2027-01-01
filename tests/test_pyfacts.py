@@ -467,8 +467,10 @@ def test_give_up_markers(text, label):
         "# if your code here raises, the hook retries",
         "# skip validation for now-deleted rows",
         "# in production the cache is larger",
+        "# in production you would use Redis",
         "# users can skip auth for public pages",
         "# would usually be enough",
+        "# the client would normally return the cached value",
         "# pretend this is a real browser",
     ],
 )
