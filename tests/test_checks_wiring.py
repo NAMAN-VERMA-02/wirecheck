@@ -492,7 +492,9 @@ def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
     assert not findings_for(short.check(), "WC304")
 
 
-@pytest.mark.parametrize("template_name", [".env.example", ".env.sample", ".env.template"])
+@pytest.mark.parametrize(
+    "template_name", [".env.example", ".env.sample", ".env.template", ".env.dist", "env.example", ".env.local.example"]
+)
 def test_wc304_new_env_var_missing_from_env_template(tmp_path, template_name):
     repo = (
         Repo(tmp_path)
@@ -641,6 +643,12 @@ def test_wc304_silent_when_env_read_moved_across_files(tmp_path):
 
 def test_wc304_silent_without_env_template_file(repo):
     repo.write({"app/core.py": "import os\n\nKEY = os.environ['STRIPE_KEY']\n"})
+    assert not findings_for(repo.check(), "WC304")
+
+
+def test_wc304_real_dotenv_is_not_read_as_template(tmp_path):
+    repo = Repo(tmp_path).write({".env": "APP_ENV=dev\n", "app/__init__.py": "", "app/cfg.py": ""}).commit()
+    repo.write({"app/cfg.py": "import os\n\nKEY = os.environ['STRIPE_KEY']\n"})
     assert not findings_for(repo.check(), "WC304")
 
 
