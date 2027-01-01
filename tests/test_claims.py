@@ -47,6 +47,34 @@ All tests pass.
     assert ("tests_pass", "", "") in got
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Added logging to `app/pay.py`.",
+        "Removed the unused import from `app/pay.py`.",
+        "Fixed the crash in `app/pay.py`.",
+    ],
+)
+def test_change_inside_a_file_only_requires_a_diff_for_that_file(message):
+    assert kinds(message) == [("file", "change", "app/pay.py")]
+    assert bad(message, ev(C.FileDiff("app/pay.py", added=["# unrelated edit"]))) == []
+    assert bad(message, ev(SRC)) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Similar to `app/pay.py`",
+        "See `app/pay.py`",
+        "No changes in `app/pay.py`",
+        "Added logging similar to `app/pay.py`.",
+        "Added a link to `app/pay.py`.",
+    ],
+)
+def test_file_reference_is_not_a_change(message):
+    assert kinds(message) == []
+
+
 def test_only_the_object_of_the_verb_is_a_claim():
     # `fetch_data` already exists: adding retries *to* it says nothing about it being new.
     assert kinds("Added retries to `fetch_data`") == []
@@ -186,7 +214,7 @@ def test_type_hint_claims_without_backticked_names():
 - Added type hints for the public API
 - Added type hints to app/a.py
 """
-    assert kinds(msg) == [("type_hints", "add", "")]
+    assert kinds(msg) == [("type_hints", "add", ""), ("file", "change", "app/a.py")]
 
 
 def test_type_hint_plans_and_negations_are_not_claims():

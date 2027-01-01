@@ -1226,6 +1226,11 @@ _PATH = re.compile(rf"`?((?:(?<![\w./@*-])/)?(?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?
 _PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
+_CHANGE_IN_FILE = re.compile(
+    r"^(?:(?:I|We|This PR|This change)\s+)?"
+    r"(?:Added\s+.+?\s+to|Removed\s+.+?\s+from|Fixed\s+.+?\s+in)\s+$",
+    re.IGNORECASE,
+)
 _STOP_WORDS = re.compile(
     r"\b(to|in|into|for|from|of|on|at|with|within|inside|under|via|by|when|so|because|that|which|"
     r"where|across|around|after|before|using|through|against|between|per)\b",
@@ -1832,6 +1837,14 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             name = _symbol_name(nm.group(1))
             if name:
                 add(Claim("symbol", no, st, verb="add", target=name))
+        # "Added logging to x.py" says x.py changed, not that it was created.
+        clause = _first_clause(st)
+        for path, pos, _ in _iter_paths(clause):
+            prefix = clause[:pos]
+            if _CHANGE_IN_FILE.fullmatch(prefix) and not re.search(
+                r"\b(?:similar|links?|references?|pointers?|paths?)\s+to\s+$", prefix, re.I
+            ):
+                add(Claim("file", no, st, verb="change", target=path))
         if not verb_m:
             continue
         word, rest = verb_m.group(1).lower(), verb_m.group(2)
