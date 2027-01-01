@@ -888,6 +888,13 @@ def test_wc402_debugger_calls_silent_in_old_lines(repo):
     assert not findings_for(repo.check(), "WC402")
 
 
+def test_wc402_old_debugger_call_in_test_stays_silent(repo):
+    old_tests = dedent(BASE["tests/test_pay.py"]) + "\n\ndef test_dbg():\n    breakpoint()\n"
+    repo.write({"tests/test_pay.py": old_tests}).commit("old")
+    repo.write({"tests/test_pay.py": old_tests + "\n\ndef test_double():\n    assert charge(2) == 200\n"})
+    assert not findings_for(repo.check(), "WC402")
+
+
 def test_wc402_debugger_call_in_test_is_reported(repo):
     repo.write(
         {
