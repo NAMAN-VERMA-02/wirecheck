@@ -625,6 +625,28 @@ def test_wc201_super_init(repo, bases, call, problem):
     assert "Signature:" in f.hint and "app/child.py" in f.hint
 
 
+@pytest.mark.parametrize("allocator", ["", "    def __new__(cls, token):\n        return object.__new__(cls)\n\n"])
+@pytest.mark.parametrize("argument", ["", '"a"'])
+def test_wc201_super_init_with_custom_allocator(repo, allocator, argument):
+    code = (
+        f"class Base:\n{allocator}"
+        "    def __init__(self, name):\n"
+        "        self.name = name\n\n\n"
+        "class Child(Base):\n"
+        "    def __init__(self):\n"
+        f"        super().__init__({argument})\n\n\n"
+        "Child()\n"
+    )
+    repo.write({"app/child.py": code})
+    findings = findings_for(repo.check(), "WC201")
+    if argument:
+        assert findings == []
+    else:
+        (finding,) = findings
+        assert code.splitlines()[finding.line - 1].strip() == "super().__init__()"
+        assert "missing required argument `name`" in finding.message
+
+
 @pytest.mark.parametrize(
     "code",
     [
@@ -3290,3 +3312,82 @@ def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, 
 )
 def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
     assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)
+
+
+def _for_loop_findings(tmp_path, caller: str, defs: str | None = None) -> list:
+    if defs is None:
+        defs = (
+            "async def rows():\n    yield 1\n\n\n"
+            "def load():\n    return [1]\n\n\n"
+            "def pair():\n    return (1, 2)\n\n\n"
+            "def mapping():\n    return {'a': 1}\n\n\n"
+            "def text():\n    return 'abc'\n"
+        )
+    r = Repo(tmp_path / "for-loops")
+    r.write({"app/__init__.py": "", "app/data.py": defs, "app/use.py": ""})
+    r.commit("base")
+    r.write({"app/use.py": caller})
+    return findings_for(r.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("caller", "expected"),
+    [
+        ("from app.data import rows\nasync def f():\n    for r in rows():\n        print(r)\n", "async for"),
+        ("from app.data import rows\nasync def f():\n    return [r for r in rows()]\n", "async for"),
+        ("from app.data import load\nasync def f():\n    async for x in load():\n        print(x)\n", "use `for`"),
+        ("from app.data import pair\nasync def f():\n    return [x async for x in pair()]\n", "use `for`"),
+        (
+            "from app.data import mapping\nasync def f():\n    async for k in mapping():\n        print(k)\n",
+            "use `for`",
+        ),
+        ("from app.data import text\nasync def f():\n    async for ch in text():\n        print(ch)\n", "use `for`"),
+    ],
+)
+def test_wc201_for_and_async_for_mismatch(tmp_path, caller, expected):
+    (f,) = _for_loop_findings(tmp_path, caller)
+    assert f.path == "app/use.py"
+    assert expected in f.message
+    assert "app/data.py:" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("defs", "caller"),
+    [
+        (None, "from app.data import rows\nasync def f():\n    async for r in rows():\n        print(r)\n"),
+        (None, "from app.data import load\nasync def f():\n    for x in load():\n        print(x)\n"),
+        (None, "from app.data import rows\nasync def f():\n    return [r async for r in rows()]\n"),
+        (
+            "def wrap(fn):\n    return fn\n\n\n@wrap\nasync def rows():\n    yield 1\n",
+            "from app.data import rows\nfor r in rows():\n    print(r)\n",
+        ),
+        (
+            "def wrap(fn):\n    return fn\n\n\n@wrap\ndef load():\n    return [1]\n",
+            "from app.data import load\nasync def f():\n    async for x in load():\n        print(x)\n",
+        ),
+        (
+            "def load(src):\n    return src\n",
+            "from app.data import load\nasync def f(src):\n    async for x in load(src):\n        print(x)\n",
+        ),
+        (
+            "async def rows():\n    yield 1\n",
+            "from app.data import rows\ndef f(rows):\n    for r in rows():\n        print(r)\n",
+        ),
+        (
+            "async def rows():\n    yield 1\n",
+            "from app.data import rows\ntry:\n    for r in rows():\n        pass\nexcept TypeError:\n    pass\n",
+        ),
+    ],
+    ids=[
+        "correct-async-for",
+        "correct-for",
+        "correct-async-comp",
+        "decorated-async-gen",
+        "decorated-sync-fn",
+        "unknown-return",
+        "shadowed-param",
+        "caught-type-error",
+    ],
+)
+def test_wc201_for_and_async_for_near_misses_stay_silent(tmp_path, defs, caller):
+    assert not _for_loop_findings(tmp_path, caller, defs)

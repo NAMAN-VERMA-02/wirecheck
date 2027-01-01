@@ -820,8 +820,10 @@ class ProjectIndex:
             return None
         return owner, spec, info.method_kinds.get(name, "instance"), sym
 
-    def constructor_spec(self, class_fq: str, _seen: frozenset[str] = frozenset()) -> tuple[ParamSpec, str] | None:
-        """Parameters accepted by `Class(...)`, and how to bind them; None when unknowable.
+    def constructor_spec(
+        self, class_fq: str, _seen: frozenset[str] = frozenset(), *, direct_init: bool = False
+    ) -> tuple[ParamSpec, str] | None:
+        """Parameters accepted by `Class(...)` or a direct initializer call; None when unknowable.
 
         Returns (spec, mode) where mode is "init" (bind skipping self), "fields" (only reject
         unknown keywords and surplus positionals), "dict" (a TypedDict: only reject unknown
@@ -831,7 +833,7 @@ class ProjectIndex:
         if entry is None or class_fq in _seen:
             return None
         mod, info = entry
-        if info.dynamic or "__new__" in info.methods:
+        if info.dynamic or (not direct_init and "__new__" in info.methods):
             return None
         if "__init__" in info.methods:
             sym = mod.symbols.get(f"{info.name}.__init__")
@@ -852,7 +854,7 @@ class ProjectIndex:
                 if b.kind == "builtin" and b.fq in _DICT_BASES:
                     mode = "dict"  # a TypedDict also takes a mapping positionally
                 if b.kind == "class":
-                    parent = self.constructor_spec(b.fq, _seen | {class_fq})
+                    parent = self.constructor_spec(b.fq, _seen | {class_fq}, direct_init=direct_init)
                     if parent is None or parent[1] not in ("fields", "dict"):
                         return None
                     if parent[1] == "dict":
@@ -875,7 +877,7 @@ class ProjectIndex:
         for b in bases:
             if b is None or b.kind == "builtin":
                 return None
-            parent = self.constructor_spec(b.fq, _seen | {class_fq})
+            parent = self.constructor_spec(b.fq, _seen | {class_fq}, direct_init=direct_init)
             if parent is None:
                 return None
             return parent
