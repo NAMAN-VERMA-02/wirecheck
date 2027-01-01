@@ -351,7 +351,10 @@ def _used_as_value(node: ast.AST) -> list[ast.expr]:
         case ast.Compare(left=left, comparators=others):
             return [left, *others]
         case (
-            ast.UnaryOp(operand=value) | ast.For(iter=value) | ast.AsyncFor(iter=value) | ast.comprehension(iter=value)
+            ast.UnaryOp(operand=value)
+            | ast.For(iter=value)
+            | ast.AsyncFor(iter=value)
+            | ast.comprehension(iter=value)
         ):
             return _truth_parts(value)
         case ast.If(test=value) | ast.While(test=value) | ast.IfExp(test=value) | ast.Assert(test=value):
@@ -563,16 +566,6 @@ def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
                 bindings.setdefault((scope, name), []).append(call)
             case ast.AnnAssign(target=ast.Name(id=name), value=ast.Call() as call):
                 bindings.setdefault((scope, name), []).append(call)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            pos = node.args.posonlyargs + node.args.args
-            defaults = node.args.defaults
-            offset = len(pos) - len(defaults)
-            for arg, default in zip(pos[offset:], defaults, strict=True):
-                if isinstance(default, ast.Call) and isinstance(default.func, ast.Name) and default.func.id == "Depends" and len(default.args) == 1:
-                    inner = default.args[0]
-                    # Depends(get_db()) -> bind to inner call; Depends(get_db) -> bind to Depends call itself,
-                    # pyparse turns the latter into a synthetic get_db call sharing its uses.
-                    bindings.setdefault((id(node), arg.arg), []).append(inner if isinstance(inner, ast.Call) else default)
         child_scope = id(node) if isinstance(node, _SCOPE_NODES) else scope
         todo.extend((child, child_scope) for child in ast.iter_child_nodes(node))
 
