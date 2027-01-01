@@ -295,6 +295,7 @@ class Module:
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
     symbols: dict[str, Symbol] = field(default_factory=dict)  # qualname -> Symbol
     module_lambdas: dict[str, ParamSpec | None] = field(default_factory=dict)  # None when rebound
+    module_types: dict[str, str] = field(default_factory=dict)  # single top-level binding -> receiver type
     imports: list[ImportRef] = field(default_factory=list)
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)

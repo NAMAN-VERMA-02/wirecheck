@@ -516,7 +516,15 @@ class _Collector(ast.NodeVisitor):
 
     def _receiver_type(self, node: ast.expr) -> str:
         if isinstance(node, ast.Name):
-            return self._lookup(node.id)
+            typ = self._lookup(node.id)
+            if typ:
+                return typ
+            if node.id not in self._shadowed_imports() and any(
+                imp.name is not None and imp.alias == node.id and not imp.is_star
+                for imp in self.mod.imports
+            ):
+                return f"@import:{node.id}"
+            return ""
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owner = self._lookup(node.value.id)
             if owner.startswith("@class:"):
@@ -1601,7 +1609,8 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
-    collector.envs.append(pyfacts.local_types(None, tree.body))
+    mod_types = pyfacts.local_types(None, tree.body)
+    collector.envs.append(mod_types)
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:
@@ -1621,6 +1630,8 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         collector.visit(stmt)
     for bound_name in mod.module_lambdas.keys() & (collector.module_rebound | collector.rebound):
         mod.module_lambdas[bound_name] = None
+    rebound = collector.module_rebound | collector.rebound
+    mod.module_types = {k: v for k, v in mod_types.items() if v and k not in rebound}
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
             sym.returns_only_none = sym.returns_plain_value = False

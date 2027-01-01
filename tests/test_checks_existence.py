@@ -2764,3 +2764,37 @@ def test_wc104_multiline_statement_ignore(repo, first):
     for _ in range(2):
         (f,) = findings_for(repo.check(use_cache=True), "WC104")
         assert "`unrelated`" in f.message
+
+
+def test_wc105_imported_module_object_catches_missing_method(repo):
+    repo.write(
+        {
+            "app/shared.py": "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "app/pay.py": "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`cart.totl`" in f.message and "total" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("shared", "pay"),
+    [
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\ncart = object()\n",
+            "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        ),
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n\ndef reset():\n    global cart\n    cart = Cart()\n",
+            "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        ),
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "from app.shared import cart\ncart = object()\n\ndef run():\n    return cart.totl()\n",
+        ),
+    ],
+    ids=["reassigned-in-owner", "global-rebind-in-owner", "reassigned-in-importer"],
+)
+def test_wc105_imported_module_object_silent_when_reassigned(repo, shared, pay):
+    repo.write({"app/shared.py": shared, "app/pay.py": pay})
+    assert not findings_for(repo.check(), "WC105")
