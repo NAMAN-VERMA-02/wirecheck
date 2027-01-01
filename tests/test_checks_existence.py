@@ -3087,3 +3087,66 @@ def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
         }
     )
     assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "export", ['__all__ = ["save_all"]', '__all__ = ("save_all",)', '__all__ = []\n__all__ += ["save_all"]']
+)
+def test_wc101_new_dunder_all_name(repo, export):
+    repo.write({"app/store.py": export + "\ndef save_everything(): pass\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/store.py"
+    assert f.line == len(export.splitlines())
+    assert f.symbol == "app.store.save_all"
+    assert "__all__" in f.message and "save_all" in f.message
+    assert "save_all" in f.hint
+
+
+def test_wc101_new_dunder_all_name_on_existing_line(repo):
+    repo.write({"app/store.py": '__all__ = ["old_missing", "load"]\ndef load(): pass\n'}).commit()
+    repo.write({"app/store.py": '__all__ = ["old_missing", "load", "new_missing"]\ndef load(): pass\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.symbol == "app.store.new_missing"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "\ndef save_all(): pass\n",
+        "\nfrom requests import get as save_all\n",
+        "\nfrom requests import *\n",
+        "\ndef __getattr__(name): return None\n",
+        "\nimport lazy\n__getattr__, __dir__, _ = lazy.attach(__name__)\n",
+        "\nfrom app.users import get_user\n__all__ += extra_exports\n",
+        '\n__all__.remove("save_all")\n',
+        '\nglobals()["save_all"] = lambda: None\n',
+        "\ntry:\n    from fast import save_all\nexcept ImportError:\n    save_all = None\n",
+    ],
+)
+def test_wc101_new_dunder_all_name_silent(repo, tail):
+    repo.write({"app/store.py": '__all__ = ["save_all"]\n' + tail})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_existing_dunder_all_name_unchanged(repo):
+    repo.write({"app/store.py": '__all__ = ["missing"]\n'}).commit()
+    repo.write({"app/store.py": '__all__ = ["missing"]\nvalue = 1\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_dunder_all_removed_binding_is_wc203(repo):
+    repo.write({"app/store.py": '__all__ = ["load"]\ndef load(): pass\n'}).commit()
+    repo.write({"app/store.py": '__all__ = ["load", "new"]\nnew = 1\n'})
+    result = repo.check()
+    assert not findings_for(result, "WC101")
+    assert findings_for(result, "WC203")
+
+
+def test_wc101_dunder_all_submodule_export(repo):
+    repo.write(
+        {
+            "app/pkg/__init__.py": '__all__ = ["child"]\n',
+            "app/pkg/child.py": "value = 1\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
