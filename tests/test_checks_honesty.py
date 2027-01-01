@@ -877,13 +877,43 @@ def test_wc402_debugger_calls_reported(repo, snippet, expected):
     assert f.severity.value == "warning" and expected in f.message
 
 
-def test_wc402_debugger_calls_silent_in_tests_and_old_lines(repo):
+def test_wc402_debugger_calls_silent_in_old_lines(repo):
     repo.write(_pay("def refund(order):\n    breakpoint()\n    return order\n")).commit("old")
     repo.write(
         {
             "app/pay.py": dedent(BASE["app/pay.py"])
             + "\n\ndef refund(order):\n    if order:\n        breakpoint()\n    return order\n",
-            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + "\n\ndef test_dbg():\n    breakpoint()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_call_in_test_is_reported(repo):
+    repo.write(
+        {
+            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"])
+            + "\n\ndef test_total():\n    breakpoint()\n    assert charge(1) == 100\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC402")
+    assert f.path == "tests/test_pay.py" and "breakpoint()" in f.message
+
+
+def test_wc402_todo_in_test_stays_silent(repo):
+    repo.write(
+        {
+            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + "\n\n# TODO: add a case for zero\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_test_that_patches_breakpoint_stays_silent(repo):
+    repo.write(
+        {
+            "tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + "\n\ndef test_debugger_hook(monkeypatch):\n"
+            '    monkeypatch.setattr("builtins.breakpoint", lambda *a, **k: None)\n'
+            "    assert charge(1) == 100\n",
         }
     )
     assert not findings_for(repo.check(), "WC402")

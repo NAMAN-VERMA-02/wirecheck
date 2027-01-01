@@ -312,7 +312,8 @@ def _debugger_lines(m: Module) -> list[tuple[int, str]]:
 
 def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     """WC402: new comments/docstrings that admit unfinished work, or leftover debugger calls."""
-    changed = [m for m in ctx.changed_modules() if not m.is_test]
+    changed_all = list(ctx.changed_modules())
+    changed = [m for m in changed_all if not m.is_test]
     before = Counter(
         text
         for base in ctx.base_modules.values()
@@ -323,12 +324,9 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
     moved = before - kept
     is_debugger = _is_debugger_project(ctx)
     dbg_before = Counter(
-        label
-        for base in ctx.base_modules.values()
-        if base is not None and not base.is_test
-        for _, label in _debugger_lines(base)
+        label for base in ctx.base_modules.values() if base is not None for _, label in _debugger_lines(base)
     )
-    dbg_kept = Counter(label for m in changed for line, label in _debugger_lines(m) if not ctx.is_new_line(m, line))
+    dbg_kept = Counter(label for m in changed_all for line, label in _debugger_lines(m) if not ctx.is_new_line(m, line))
     dbg_moved = dbg_before - dbg_kept
     for m in changed:
         stub_spans = [(s.line, s.end_line) for s in m.symbols.values() if s.stub]
@@ -354,8 +352,9 @@ def give_up_markers(ctx: CheckContext) -> Iterator[Finding]:
                 f"Flagged as {', '.join(repr(x) for x in labels)}. "
                 "Finish the work now, or state clearly in your report what is left undone.",
             )
-        if is_debugger:
-            continue
+    if is_debugger:
+        return
+    for m in changed_all:
         for line, label in _debugger_lines(m):
             if not ctx.is_new_line(m, line):
                 continue
