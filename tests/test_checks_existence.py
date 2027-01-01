@@ -926,8 +926,13 @@ def test_wc102_silent_for_version_and_platform_guards(repo, code):
     ("code", "expected"),
     [
         (
-            "import sys\nif sys.version_info >= (3, 14):\n    import annotationlib_fake\nimport always_missing_fake\n",
+            "import sys\nif sys.version_info >= (3, 14):\n    import annotationlib_fake\n"
+            "else:\n    annotationlib_fake = None\nimport always_missing_fake\n",
             "always_missing_fake",
+        ),
+        (
+            "import sys\nif sys.version_info >= (3, 14):\n    import no_fallback_fake\n",
+            "no_fallback_fake",
         ),
         (
             'class Obj:\n    name = "nt"\nobj = Obj()\nif obj.name == "nt":\n    import not_platform_fake\n',

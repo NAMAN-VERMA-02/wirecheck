@@ -1159,7 +1159,10 @@ class _Collector(ast.NodeVisitor):
                 return True
         return False
 
-    def _reads_env(self, node: ast.AST) -> bool:
+    def _reads_platform(self, node: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Attribute) and pyfacts.dotted(sub) in _PLATFORM_READS for sub in ast.walk(node))
+
+    def _reads_env_version(self, node: ast.AST) -> bool:
         for sub in ast.walk(node):
             name = sub.id if isinstance(sub, ast.Name) else sub.attr if isinstance(sub, ast.Attribute) else ""
             if (
@@ -1167,8 +1170,6 @@ class _Collector(ast.NodeVisitor):
                 or name in self.version_flags
                 or _VERSION_FLAG.search(name)
             ):
-                return True
-            if isinstance(sub, ast.Attribute) and pyfacts.dotted(sub) in _PLATFORM_READS:
                 return True
         return False
 
@@ -1187,7 +1188,12 @@ class _Collector(ast.NodeVisitor):
             self.mod.is_entry = True
         is_debug = pyfacts.is_debug_guard(test)
         versioned = self._reads_version(test)
-        env_guarded = self._reads_env(test)
+        leaves = isinstance(node.body[-1], (ast.Raise, ast.Return)) or (
+            isinstance(node.body[-1], ast.Expr)
+            and isinstance(node.body[-1].value, ast.Call)
+            and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
+        )
+        env_guarded = self._reads_platform(test) or (self._reads_env_version(test) and (bool(node.orelse) or leaves))
         spec_pkgs = _find_spec_packages(test)
         pos_guards, neg_guards = pyfacts.file_existence_guards(
             test, imports=self.mod.imports, shadowed=self._shadowed_imports()
@@ -1230,11 +1236,6 @@ class _Collector(ast.NodeVisitor):
         self.guarded_paths = before_else_guards
         self.cwd_changed = body_cwd or else_cwd
         # `if sys.version_info < (3, 11): raise ...` leaves every later line behind the check too.
-        leaves = isinstance(node.body[-1], (ast.Raise, ast.Return)) or (
-            isinstance(node.body[-1], ast.Expr)
-            and isinstance(node.body[-1].value, ast.Call)
-            and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
-        )
         self.version_depth -= versioned and not leaves
         self.env_depth -= env_guarded and not leaves
         if neg_guards and pyfacts.terminates_scope(node.body[-1]):
