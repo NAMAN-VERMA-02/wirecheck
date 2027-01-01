@@ -2260,6 +2260,22 @@ def item_suppresses_file_error(
     )
 
 
+def item_suppresses_every_error(
+    item: ast.withitem,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    """True for `contextlib.suppress(Exception | BaseException)` (or an unshadowed import alias)."""
+    call = item.context_expr
+    if not (isinstance(call, ast.Call) and _is_contextlib_suppress(dotted(call.func), imports, shadowed)):
+        return False
+    for arg in call.args:
+        elts = arg.elts if isinstance(arg, ast.Tuple) else [arg]
+        if any(dotted(e).removeprefix("builtins.") in ("Exception", "BaseException") for e in elts):
+            return True
+    return False
+
+
 def suppresses_file_error(
     node: ast.With | ast.AsyncWith,
     imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,

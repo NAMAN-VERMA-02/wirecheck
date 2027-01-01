@@ -320,6 +320,7 @@ class Module:
     print_calls: list[int] = field(default_factory=list)
     bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`
     swallowed_excepts: list[int] = field(default_factory=list)  # `except Exception` whose body does nothing
+    suppressed_excepts: list[int] = field(default_factory=list)  # `with suppress(Exception)` blocks
     has_except: bool = False  # any `except`, whatever it catches
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
     file_suppressions: set[str] = field(default_factory=set)  # whole-file rule ids ("*" = all)

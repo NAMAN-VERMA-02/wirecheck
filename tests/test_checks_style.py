@@ -176,6 +176,60 @@ def test_except_that_handles_or_names_the_error_is_not_reported(repo, handler):
     assert not _swallow(repo, handler)
 
 
+SUPPRESS = """import contextlib
+from contextlib import suppress
+
+
+def store(order):
+    with {expr}:
+        order.save()
+"""
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "contextlib.suppress(Exception)",
+        "contextlib.suppress(BaseException)",
+        "suppress(Exception)",
+        "contextlib.suppress(builtins.Exception)",
+    ],
+)
+def test_suppress_every_error_is_reported(repo, expr):
+    repo.write({"app/store.py": SUPPRESS.format(expr=expr), "app/mod0.py": "import app.store\n" + _module(0)})
+    (f,) = findings_for(repo.check(), "WC503")
+    assert (f.path, f.line) == ("app/store.py", 6)
+    assert "suppress(Exception)" in f.message and "specific exception" in f.hint
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "contextlib.suppress(FileNotFoundError)",
+        "contextlib.suppress(KeyError, ValueError)",
+        "suppress(FileNotFoundError)",
+        "other.suppress(Exception)",
+    ],
+)
+def test_suppress_narrow_or_other_errors_is_not_reported(repo, expr):
+    repo.write({"app/store.py": SUPPRESS.format(expr=expr), "app/mod0.py": "import app.store\n" + _module(0)})
+    assert not findings_for(repo.check(), "WC503")
+
+
+def test_local_suppress_function_is_not_reported(repo):
+    source = """\
+def suppress(exc):
+    return exc
+
+
+def store(order):
+    with suppress(Exception):
+        order.save()
+"""
+    repo.write({"app/store.py": source, "app/mod0.py": "import app.store\n" + _module(0)})
+    assert not findings_for(repo.check(), "WC503")
+
+
 def test_broad_except_that_was_there_before_is_not_reported(repo):
     old = SWALLOW.format(handler="except Exception:\n            pass")
     repo.write({"app/store.py": old}).commit()
@@ -205,6 +259,18 @@ def test_broad_except_is_compared_with_the_habit_of_the_project(tmp_path, module
     repo = Repo(tmp_path).write({"pyproject.toml": PYPROJECT.format(extra=""), "app/__init__.py": "", **files}).commit()
     repo.write({"app/store.py": SWALLOWS})
     assert bool(findings_for(repo.check(), "WC503")) == reported
+
+
+def test_suppress_every_error_respects_the_habit_of_the_project(tmp_path):
+    pyproject = PYPROJECT.format(extra="")
+    named = "def load(x):\n    try:\n        return int(x)\n    except ValueError:\n        return 0\n"
+    suppress = "import contextlib\n\ndef load(x):\n    with contextlib.suppress(Exception):\n        x.close()\n"
+    for case, (modules, reported) in enumerate((([named] * 4 + [suppress], True), ([named] + [suppress] * 4, False))):
+        files = {"pyproject.toml": pyproject, "app/__init__.py": ""}
+        files.update({f"app/m{i}.py": source for i, source in enumerate(modules)})
+        repo = Repo(tmp_path / str(case)).write(files).commit()
+        repo.write({"app/store.py": suppress})
+        assert bool(findings_for(repo.check(), "WC503")) == reported
 
 
 def test_bare_except_is_reported_whatever_the_habit_with_broad_ones(tmp_path):

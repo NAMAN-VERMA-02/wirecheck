@@ -1103,6 +1103,11 @@ class _Collector(ast.NodeVisitor):
         probes = pyfacts.suppresses_attribute_error(node)
         expects = pyfacts.expects_call_error(node)
         shadowed = self._shadowed_imports()
+        if any(
+            pyfacts.item_suppresses_every_error(item, imports=self.mod.imports, shadowed=shadowed)
+            for item in node.items
+        ):
+            self.mod.suppressed_excepts.append(node.lineno)
         expects_file = pyfacts.expects_file_error(node, imports=self.mod.imports, shadowed=shadowed)
         expects_store = pyfacts.expects_attribute_error(node)
         may_fail = pyfacts.expects_import_error(node)
