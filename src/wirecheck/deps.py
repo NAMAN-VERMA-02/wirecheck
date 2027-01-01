@@ -267,6 +267,32 @@ def _tox_items(text: str) -> tuple[list[str], list[str]]:
         if section == "testenv" or section.startswith("testenv:"):
             lines.extend(raw_lines(section, "deps", set()))
 
+    return _tox_dependencies(lines)
+
+
+def _tox_toml_items(name: str, text: str) -> tuple[list[str], list[str]]:
+    """Read only literal dependencies, ignoring tox replacement objects."""
+    try:
+        config = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return [], []
+    if name == "pyproject.toml":
+        tool = config.get("tool")
+        if not isinstance(tool, dict) or not isinstance(tool.get("tox"), dict):
+            return [], []
+        config = tool["tox"]
+    envs = config.get("env", {})
+    tables = [config.get("env_run_base")]
+    if isinstance(envs, dict):
+        tables.extend(envs.values())
+    lines = []
+    for table in tables:
+        if isinstance(table, dict) and isinstance(table.get("deps"), list):
+            lines.extend(dep.strip() for dep in table["deps"] if isinstance(dep, str))
+    return _tox_dependencies(lines)
+
+
+def _tox_dependencies(lines: list[str]) -> tuple[list[str], list[str]]:
     specs: list[str] = []
     includes: list[str] = []
     for line in lines:
@@ -372,7 +398,9 @@ def _included_files(path: str, text: str) -> list[str]:
     """Requirements files that a manifest points to, relative to its directory."""
     name = PurePosixPath(path).name
     if name == "pyproject.toml":
-        return _setuptools_requirement_files(text)
+        return _setuptools_requirement_files(text) + _tox_toml_items(name, text)[1]
+    if name == "tox.toml":
+        return _tox_toml_items(name, text)[1]
     if name == "tox.ini":
         return _tox_items(text)[1]
     if name == "noxfile.py":
@@ -735,6 +763,7 @@ _MANIFEST_PATTERNS = (
     "setup.py",
     "Pipfile",
     "tox.ini",
+    "tox.toml",
     "noxfile.py",
     "environment*.yml",
     "environment*.yaml",
@@ -772,7 +801,8 @@ def _manifest_files_with_reqs(
                 if rel.endswith((".txt", ".in", ".lock")):
                     req_files.append((resolved, text))
                 if (
-                    rel.endswith((".txt", ".in", ".lock")) or rel in ("pyproject.toml", "tox.ini", "noxfile.py")
+                    rel.endswith((".txt", ".in", ".lock"))
+                    or rel in ("pyproject.toml", "tox.ini", "tox.toml", "noxfile.py")
                 ) and resolved not in seen:
                     seen.add(resolved)
                     pending.append((resolved, text))
@@ -885,7 +915,7 @@ def declared_distributions(root: Path) -> set[str]:
 
 #: Manifests that a `-r` line can name but that are never a requirements file.
 _NOT_REQUIREMENTS = frozenset(
-    {"setup.py", "setup.cfg", "pyproject.toml", "Pipfile", "tox.ini", "noxfile.py", "manifest.json"}
+    {"setup.py", "setup.cfg", "pyproject.toml", "Pipfile", "tox.ini", "tox.toml", "noxfile.py", "manifest.json"}
 )
 
 
@@ -969,8 +999,10 @@ def _parse_manifests(files: dict[str, str], *, dev: bool = True) -> set[str]:
         except (tomllib.TOMLDecodeError, OSError):
             hatch_envs = None  # cannot trust potentially superseded embedded declarations
     names |= _hatch_env_dependencies(hatch_envs)
-    if "tox.ini" in files:
-        tox_specs, tox_includes = _tox_items(files["tox.ini"])
+    for name in ("tox.ini", "tox.toml", "pyproject.toml"):
+        if name not in files:
+            continue
+        tox_specs, tox_includes = _tox_items(files[name]) if name == "tox.ini" else _tox_toml_items(name, files[name])
         names |= _names_from_requirements(tox_specs)
         dynamic_files.extend(tox_includes)
     if "noxfile.py" in files:
@@ -1102,7 +1134,12 @@ class DependencyOracle:
             groups.setdefault(parent, {})[name] = text
             if name.endswith((".txt", ".in", ".lock")):
                 staged_reqs.append((rel, text))
-            if name.endswith((".txt", ".in", ".lock")) or name in ("pyproject.toml", "tox.ini", "noxfile.py"):
+            if name.endswith((".txt", ".in", ".lock")) or name in (
+                "pyproject.toml",
+                "tox.ini",
+                "tox.toml",
+                "noxfile.py",
+            ):
                 visited.add((parent, rel))
                 pending.append((parent, rel, text))
         while pending:

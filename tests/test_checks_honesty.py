@@ -3455,3 +3455,30 @@ def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_c
     else:
         repo.write({"tests/test_param_names.py": fixture + test})
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '"""Intentionally empty."""',
+        "pass  # nothing to do",
+        "# no-op\n    pass",
+        '"""Does nothing."""\n    ...',
+    ],
+)
+def test_wc401_allows_a_body_that_says_it_is_empty_on_purpose(repo, body):
+    repo.write(_pay(f"def refund(order):\n    {body}\n"))
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "pass  # TODO: nothing to do yet",
+        "pass  # this is not intentionally empty",
+        '"""Refund the order."""',
+    ],
+)
+def test_wc401_still_reports_unfinished_bodies(repo, body):
+    repo.write(_pay(f"def refund(order):\n    {body}\n"))
+    assert findings_for(repo.check(), "WC401")
