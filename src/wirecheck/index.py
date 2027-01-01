@@ -765,7 +765,7 @@ class ProjectIndex:
         _, info = entry
         if info.dynamic or "__new__" in info.methods:
             return None
-        if name in info.own_members() or (name.startswith("__") and name.endswith("__")):
+        if name in info.own_members() or (name.startswith("__") and name.endswith("__") and name != "__getitem__"):
             return True
         unknown = False
         for base in self.class_bases(fq):
