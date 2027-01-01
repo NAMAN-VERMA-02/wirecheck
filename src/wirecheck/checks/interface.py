@@ -1923,12 +1923,162 @@ def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
                 todo.append(base.fq)
 
 
+# Fixtures that pytest and common plugins provide: removing a local override breaks nothing.
+_PLUGIN_FIXTURES = frozenset(
+    [
+        "request",
+        "tmp_path",
+        "tmp_path_factory",
+        "tmpdir",
+        "tmpdir_factory",
+        "monkeypatch",
+        "capsys",
+        "capfd",
+        "capsysbinary",
+        "capfdbinary",
+        "caplog",
+        "cache",
+        "pytestconfig",
+        "recwarn",
+        "doctest_namespace",
+        "record_property",
+        "record_xml_attribute",
+        "testdir",
+        "pytester",
+        "mocker",
+        "client",
+        "app",
+        "db",
+        "event_loop",
+        "faker",
+        "httpx_mock",
+        "respx_mock",
+        "requests_mock",
+        "benchmark",
+        "freezer",
+    ]
+)
+
+
+def _is_test_file(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _parse(source: str | None) -> ast.Module | None:
+    try:
+        return ast.parse(source or "")
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _current_source(ctx: CheckContext, path: str) -> str:
+    if ctx.changes.staged and path in ctx.changes.current_sources:
+        return ctx.changes.current_sources[path]
+    try:
+        return (ctx.changes.root / path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _fixtures(tree: ast.Module) -> set[str]:
+    """Names under which the file offers fixtures, honouring `@pytest.fixture(name=...)`."""
+    found = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            func = dec.func if isinstance(dec, ast.Call) else dec
+            if ast.unparse(func).rsplit(".", 1)[-1] != "fixture":
+                continue
+            given = [k.value for k in dec.keywords if k.arg == "name"] if isinstance(dec, ast.Call) else []
+            found.add(given[0].value if given and isinstance(given[0], ast.Constant) else node.name)
+    return found
+
+
+def _other_providers(tree: ast.Module) -> set[str] | None:
+    """Imported or assigned names that may be fixtures; None when anything could be provided."""
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(a.name == "*" for a in node.names):
+                return None
+            names.update(a.asname or a.name for a in node.names)
+        elif isinstance(node, ast.Assign):
+            targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if "pytest_plugins" in targets:
+                return None
+            names |= targets
+    return names
+
+
+def _fixture_uses(tree: ast.Module) -> Iterator[tuple[str, int]]:
+    """(fixture name, line) for test and fixture arguments and for `usefixtures`."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".usefixtures"):
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    yield arg.value, arg.lineno
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        decorators = [ast.unparse(d) for d in node.decorator_list]
+        if not (node.name.startswith("test") or any("fixture" in d for d in decorators)):
+            continue
+        # a parametrized argument gets its value from the mark, not from a fixture
+        marks = " ".join(d for d in decorators if "parametrize" in d)
+        for a in node.args.args + node.args.kwonlyargs:
+            if not re.search(rf"\b{a.arg}\b", marks):
+                yield a.arg, a.lineno
+
+
+def _deleted_fixtures(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203: a fixture that the change removes while tests still ask for it."""
+    removed: dict[str, set[str]] = {}  # file that lost fixtures -> their names
+    for path, source in ctx.changes.base_sources.items():
+        if not _is_test_file(path):
+            continue
+        before, after = _parse(source), _parse(_current_source(ctx, path))
+        if before is None or after is None:
+            continue
+        if gone := _fixtures(before) - _fixtures(after) - _PLUGIN_FIXTURES:
+            removed[path] = gone
+    if not removed:
+        return
+    trees = {m.path: _parse(_current_source(ctx, m.path)) for m in ctx.index.every_module() if _is_test_file(m.path)}
+    for path, tree in trees.items():
+        if tree is None:
+            continue
+        folder = path.rpartition("/")[0]
+        parts = folder.split("/") if folder else []
+        conftests = ["/".join([*parts[:i], "conftest.py"]) for i in range(len(parts) + 1)]
+        wanted = set()
+        for lost, names in removed.items():
+            lost_folder, _, lost_name = lost.rpartition("/")
+            reaches = not lost_folder or folder == lost_folder or folder.startswith(lost_folder + "/")
+            if path == lost or (lost_name == "conftest.py" and reaches):
+                wanted |= names
+        if not wanted:
+            continue
+        for provider in [tree, *(trees[c] for c in conftests if trees.get(c) is not None)]:
+            extra = _other_providers(provider)
+            if extra is None:
+                wanted = set()
+                break
+            wanted -= _fixtures(provider) | extra
+        for name, line in _fixture_uses(tree):
+            if name in wanted:
+                msg = f"uses the fixture `{name}`, which this change removes"
+                hint = f"Restore the fixture `{name}` or update this test."
+                yield finding("WC203", Severity.ERROR, path, line, msg, hint, name)
+
+
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
     yield from _dangling_data_files(ctx)
     yield from _still_started(ctx)
     yield from _dangling_methods(ctx)
+    yield from _deleted_fixtures(ctx)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
