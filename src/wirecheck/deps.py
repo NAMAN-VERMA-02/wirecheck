@@ -606,7 +606,9 @@ def _hatch_env_dependencies(envs: object) -> set[str]:
 
 def _is_conda_manifest(path: str) -> bool:
     name = PurePosixPath(path).name
-    return name.endswith((".yml", ".yaml")) and name.startswith(("environment", "conda"))
+    return name.endswith((".yml", ".yaml")) and (
+        name.startswith(("environment", "conda", "env-")) or name in ("env.yml", "env.yaml")
+    )
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -740,6 +742,10 @@ _MANIFEST_PATTERNS = (
     "environment*.yaml",
     "conda*.yml",
     "conda*.yaml",
+    "env.yml",
+    "env.yaml",
+    "env-*.yml",
+    "env-*.yaml",
     "*requirements*.txt",
     "*requirements*.in",
     "requirements*.lock",

@@ -1269,6 +1269,28 @@ def test_conda_extra_filenames_are_declared(tmp_path, filename):
     assert "conda-forge" not in names
 
 
+@pytest.mark.parametrize("filename", ["env.yml", "env.yaml", "env-dev.yml"])
+def test_conda_env_short_filenames_are_declared(tmp_path, filename):
+    write(
+        tmp_path,
+        {
+            filename: """
+                name: dev
+                dependencies:
+                  - polars=1.0
+                  - pip:
+                    - httpx
+                """,
+        },
+    )
+    assert declared_distributions(tmp_path) == {"polars", "httpx"}
+
+
+def test_env_yml_without_conda_dependencies_stays_silent(tmp_path):
+    write(tmp_path, {"env.yml": "services:\n  web:\n    image: nginx\n"})
+    assert declared_distributions(tmp_path) == set()
+
+
 def test_conda_lists_without_indentation_are_declared(tmp_path):
     write(
         tmp_path,
