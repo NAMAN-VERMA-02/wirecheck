@@ -205,7 +205,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(report.summary_line(result), file=sys.stderr)
     else:
         text = report.render(result, args.format, color=args.format == "text" and _use_color(args, sys.stdout))
-        sys.stdout.write(text)
+        if not (args.quiet and args.format == "text" and not result.findings):
+            sys.stdout.write(text)
     return EXIT_FINDINGS if failed(result, fail_on) else EXIT_OK
 
 
@@ -502,6 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--staged", action="store_true", help="check staged changes (for pre-commit)")
     c.add_argument("--files", nargs="+", metavar="FILE", help="no git: treat these files as entirely new")
     c.add_argument("--format", choices=FORMATS, default="text")
+    c.add_argument("--quiet", "-q", action="store_true", help="print nothing when there are no findings")
     c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
     c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
     c.add_argument(
