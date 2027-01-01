@@ -3,6 +3,8 @@
 ## Unreleased
 
 **New**
+- WC303 reports the same method and path declared in two files on one app or router that both import from the same
+  project module (#620).
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
   rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
   it to the `matcher`.
