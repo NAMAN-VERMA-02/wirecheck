@@ -3312,3 +3312,95 @@ def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, 
 )
 def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
     assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)
+
+
+def _swap_findings(tmp_path, before: str, after: str, caller: str) -> list:
+    r = Repo(tmp_path / "swap")
+    r.write({"app/__init__.py": "", "app/limits.py": before, "app/use.py": caller})
+    r.commit("base")
+    r.write({"app/limits.py": after})
+    return findings_for(r.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "caller", "expected"),
+    [
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT\nprint(LIMIT())\n",
+            "plain value",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app import limits\nprint(limits.LIMIT())\n",
+            "plain value",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT as lim\nprint(lim())\n",
+            "plain value",
+        ),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nx = LIMIT + 1\n", "function"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nok = LIMIT < 10\n", "function"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app import limits\nx = limits.LIMIT + 1\n", "function"),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT as lim\nx = lim + 1\n",
+            "function",
+        ),
+        (
+            "ITEMS = [1, 2]\n",
+            "def ITEMS():\n    return [1, 2]\n",
+            "from app.limits import ITEMS\nx = ITEMS[0]\n",
+            "function",
+        ),
+    ],
+)
+def test_wc202_function_value_swaps(tmp_path, before, after, caller, expected):
+    (f,) = _swap_findings(tmp_path, before, after, caller)
+    assert f.path == "app/use.py"
+    assert expected in f.message
+    assert "app/limits.py:" in f.message
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "caller"),
+    [
+        ("def LIMIT():\n    return 5\n", "LIMIT = lambda: 5\n", "from app.limits import LIMIT\nprint(LIMIT())\n"),
+        (
+            "def LIMIT():\n    return 5\n",
+            "def other(): return 5\nLIMIT = other\n",
+            "from app.limits import LIMIT\nprint(LIMIT())\n",
+        ),
+        ("def LIMIT():\n    return 5\n", "LIMIT = make()\n", "from app.limits import LIMIT\nprint(LIMIT())\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\ndef f(): return LIMIT\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nhandler = LIMIT\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nprint(LIMIT)\n"),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ndef f(LIMIT): return LIMIT + 1\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ntry:\n    x = LIMIT + 1\nexcept TypeError:\n    x = 0\n",
+        ),
+    ],
+    ids=[
+        "replaced-with-lambda",
+        "replaced-with-alias",
+        "replaced-with-factory-call",
+        "returned-as-reference",
+        "stored-as-reference",
+        "passed-as-argument",
+        "shadowed-param",
+        "caught-type-error",
+    ],
+)
+def test_wc202_function_value_swap_near_misses_stay_silent(tmp_path, before, after, caller):
+    assert not _swap_findings(tmp_path, before, after, caller)
