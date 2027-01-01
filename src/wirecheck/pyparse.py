@@ -258,6 +258,22 @@ def _has_docstring(node: ast.AST) -> bool:
     return ast.get_docstring(node, clean=False) is not None  # type: ignore[arg-type]
 
 
+_ON_PURPOSE_RE = re.compile(
+    r"(?<!not )(?<!not a )\b(intentionally (left )?(empty|blank)|nothing to do|no-op|does nothing)\b", re.IGNORECASE
+)
+
+
+def _says_empty(node: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> bool:
+    """A `pass`, `...` or docstring-only body with a docstring or comment that says it is meant to be empty."""
+    if pyfacts.stub_kind(node) not in ("pass", "ellipsis", "docstring"):
+        return False
+    if _ON_PURPOSE_RE.search(ast.get_docstring(node) or ""):
+        return True
+    # From the `def` line, so that a comment above `pass` counts too.
+    comments = (line.partition("#")[2] for line in lines[node.lineno - 1 : node.end_lineno])
+    return any(_ON_PURPOSE_RE.search(comment) for comment in comments)
+
+
 def _ignored_rules(bracket: str | None) -> set[str]:
     """Rule ids for the ids and names in the bracket of an ignore comment. Unknown ones silence nothing."""
     if bracket is None:
@@ -450,6 +466,7 @@ class _Scope:
 class _Collector(ast.NodeVisitor):
     def __init__(self, mod: Module, shadowed: set[str] | None = None, rebound: set[str] | None = None) -> None:
         self.mod = mod
+        self.source_lines: list[str] = []
         # A module that defines its own `list` / `str` / ... and a name some scope declares
         # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
         self.shadowed = shadowed or set()
@@ -629,6 +646,7 @@ class _Collector(ast.NodeVisitor):
                 arg_count=_arg_count(node),
                 has_docstring=_has_docstring(node),
                 annotated=_is_annotated(node),
+                says_empty=_says_empty(node, self.source_lines),
                 body_hash=digest,
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
@@ -1599,6 +1617,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
+    collector.source_lines = re.split(r"\r\n|\r|\n", source)
     collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))

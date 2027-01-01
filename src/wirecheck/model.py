@@ -83,6 +83,7 @@ class Symbol:
     signature: str = ""
     arg_count: int = 0
     has_docstring: bool = False
+    says_empty: bool = False  # an empty body whose docstring or comment says that is on purpose
     annotated: bool = False
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body

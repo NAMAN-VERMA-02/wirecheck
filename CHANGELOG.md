@@ -3,6 +3,8 @@
 ## Unreleased
 
 **New**
+- WC401 stays silent when the docstring or a comment says a body is empty on purpose, unless it also has a TODO
+  (#628).
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
   rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
   it to the `matcher`.
