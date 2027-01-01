@@ -94,7 +94,13 @@ def test_handshake_tools_and_calls(client, project):
 
     tools = client.request("tools/list")["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {"wirecheck_check", "wirecheck_context", "wirecheck_contracts", "wirecheck_lookup", "wirecheck_explain"}
+    assert names == {
+        "wirecheck_check",
+        "wirecheck_context",
+        "wirecheck_contracts",
+        "wirecheck_lookup",
+        "wirecheck_explain",
+    }
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
 
@@ -235,9 +241,7 @@ def test_mcp_explain_by_id_and_name_and_unknown_rule(client):
     client.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}})
     client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    by_id = client.request(
-        "tools/call", {"name": "wirecheck_explain", "arguments": {"rule": "WC303"}}
-    )["result"]
+    by_id = client.request("tools/call", {"name": "wirecheck_explain", "arguments": {"rule": "WC303"}})["result"]
     assert by_id["isError"] is False
     text = by_id["content"][0]["text"]
     assert text.startswith("WC303") and len(text) > 40
@@ -246,19 +250,13 @@ def test_mcp_explain_by_id_and_name_and_unknown_rule(client):
     assert docs.startswith("WC303 ") and "missed-registration" in docs
     names = __import__("wirecheck.report", fromlist=["rule_names"]).rule_names()
     name = next(iter(names.values()))
-    by_name = client.request(
-        "tools/call", {"name": "wirecheck_explain", "arguments": {"rule": name}}
-    )["result"]
-    assert by_name["isError"] is False and by_name["content"][0]["text"].startswith(names and next(
-        rid for rid, value in names.items() if value == name
-    ))
+    by_name = client.request("tools/call", {"name": "wirecheck_explain", "arguments": {"rule": name}})["result"]
+    assert by_name["isError"] is False and by_name["content"][0]["text"].startswith(
+        names and next(rid for rid, value in names.items() if value == name)
+    )
 
-    unknown = client.request(
-        "tools/call", {"name": "wirecheck_explain", "arguments": {"rule": "WC999"}}
-    )["result"]
+    unknown = client.request("tools/call", {"name": "wirecheck_explain", "arguments": {"rule": "WC999"}})["result"]
     assert unknown["isError"] is True and "unknown rule" in unknown["content"][0]["text"]
-    missing = client.request(
-        "tools/call", {"name": "wirecheck_explain", "arguments": {}}
-    )["result"]
+    missing = client.request("tools/call", {"name": "wirecheck_explain", "arguments": {}})["result"]
     assert missing["isError"] is True and "`rule` is required" in missing["content"][0]["text"]
     assert client.close() == 0
