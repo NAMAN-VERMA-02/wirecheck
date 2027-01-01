@@ -530,7 +530,7 @@ class ProjectIndex:
         return self._ref_names.get(name, set())
 
     def importers_of(self, target: str) -> set[str]:
-        """Modules that import `target` (as a module, from it, or one of its submodules)."""
+        """Modules and scripts that import `target` (as a module, from it, or one of its submodules)."""
         module = self.modules.get(target)
         sibling_dir = None
         if module is not None and "." in target and not module.is_package:
@@ -539,7 +539,7 @@ class ProjectIndex:
                 sibling_dir = parent
         bare_target = target.rsplit(".", 1)[-1]
         out: set[str] = set()
-        for m in self.modules.values():
+        for m in (*self.modules.values(), *self.scripts.values()):
             # Running a script adds its own directory to the import path.
             same_script_dir = sibling_dir is not None and _parent(m.path) == sibling_dir
             for imp in m.imports:

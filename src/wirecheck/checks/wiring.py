@@ -110,7 +110,7 @@ def _missed_hub(ctx: CheckContext, m: Module):
     if hub is None or m.name in _imports_of(ctx.index.modules.get(hub.hub_module)):
         return None
     idx = ctx.index
-    if any(i in idx.modules and not idx.modules[i].is_test for i in idx.importers_of(m.name)):
+    if _application_imports(idx, idx.importers_of(m.name)):
         return None  # used directly by other code: a helper, not a plugin
     return hub
 
