@@ -760,6 +760,67 @@ def test_wc303_duplicate_route_same_method_and_path(repo):
     assert "show_cart" in f.message and "cart" in f.message
 
 
+def test_wc303_duplicate_route_with_fastapi_keywords(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/cart", tags=["shop"])
+                def cart():
+                    return "cart"
+
+                @app.get("/cart", tags=["api"], status_code=200, summary="Show cart")
+                def show_cart():
+                    return "show_cart"
+            """),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "show_cart" in f.message and "cart" in f.message
+
+
+def test_wc303_silent_for_flask_matching_keywords(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/a", subdomain="one")
+                def a_one():
+                    return "one"
+
+                @app.get("/a", subdomain="two")
+                def a_two():
+                    return "two"
+
+                @app.get("/b", defaults={"page": 1})
+                def b_one():
+                    return "one"
+
+                @app.get("/b", defaults={"page": 2})
+                def b_two():
+                    return "two"
+
+                @app.get("/c", websocket=True)
+                def c_one():
+                    return "one"
+
+                @app.get("/c", websocket=True)
+                def c_two():
+                    return "two"
+
+                @app.get("/d", **options)
+                def d_one():
+                    return "one"
+
+                @app.get("/d", **options)
+                def d_two():
+                    return "two"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
 def test_wc303_silent_for_different_methods_or_non_string_path(repo):
     repo.write(
         {
