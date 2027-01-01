@@ -318,6 +318,35 @@ def test_explain(capsys, monkeypatch):
     assert cli.main(["explain", "WC999"]) == 2
 
 
+def test_explain_several_rules(capsys):
+    assert cli.main(["explain", "WC101"]) == 0
+    first = capsys.readouterr().out
+    assert cli.main(["explain", "WC102"]) == 0
+    second = capsys.readouterr().out
+    assert cli.main(["explain", "WC101", "unknown-package"]) == 0
+    out = capsys.readouterr().out
+    # The TypeScript note, when there is one, is printed once after the last rule.
+    note = cli._typescript_skip_note()
+    tail = f"\n{note}\n" if note else ""
+    assert out == first.removesuffix(tail) + "\n" + second
+
+
+def test_explain_unknown_rule_among_several_prints_only_the_error(capsys):
+    assert cli.main(["explain", "WC101", "WC999"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and "WC999" in captured.err
+
+
+def test_explain_links_the_page_of_each_rule_that_has_one(capsys):
+    from wirecheck.config import ALL_RULES
+
+    pages = Path(__file__).resolve().parents[1] / "docs" / "rules"
+    for rid in ALL_RULES:
+        assert cli.main(["explain", rid]) == 0
+        linked = f"/docs/rules/{rid}.md" in capsys.readouterr().out
+        assert linked == (pages / f"{rid}.md").is_file(), rid
+
+
 def test_context_map_contracts(project, capsys):
     assert cli.main(["context", "run things", "--root", str(project), "--budget", "300"]) == 0
     out = capsys.readouterr().out

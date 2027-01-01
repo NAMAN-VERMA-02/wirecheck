@@ -293,7 +293,7 @@ shop/repo.py:
 
 </details>
 
-`wirecheck explain WC105` explains one rule. `wirecheck contracts` shows what was learned from your repo, with
+`wirecheck explain WC105 WC201` explains the rules you name. `wirecheck contracts` shows what was learned from your repo, with
 the evidence.
 
 ## 📊 Numbers

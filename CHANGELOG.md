@@ -3,6 +3,7 @@
 ## Unreleased
 
 **New**
+- `wirecheck explain` takes several rules at once and prints the address of each rule's page (#660).
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
   rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
   it to the `matcher`.
