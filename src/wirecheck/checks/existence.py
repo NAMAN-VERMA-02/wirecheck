@@ -1673,9 +1673,11 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
             if cls is None or (cls, acc.attr) in reported:
                 continue
-            if acc.attr in idx.foreign_attr_stores or _defines_dunder(ctx, cls, acc.attr) or idx.is_mixin(cls):
+            if acc.attr in idx.foreign_attr_stores or idx.is_mixin(cls):
                 continue
-            if any(_defines_dunder(ctx, d, acc.attr) for d in idx.descendants(cls)):
+            if idx.class_has_member(cls, acc.attr) is not False:
+                continue  # defined, inherited, or unknowable: a decorator, `__new__`, an external base
+            if any(idx.class_has_member(d, acc.attr) is not False for d in idx.descendants(cls)):
                 continue  # a subclass may supply it
             owner, info = idx.class_info(cls)  # type: ignore[misc]
             if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
