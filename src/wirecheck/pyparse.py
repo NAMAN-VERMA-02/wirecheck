@@ -1457,22 +1457,34 @@ class _Collector(ast.NodeVisitor):
             self._file_error_lambdas.discard(id(guarded_lambda))
 
     def _import_module_literal(self, node: ast.Call) -> str | None:
-        """The string argument of importlib.import_module() when it is a literal."""
+        """The literal module argument of importlib.import_module(), __import__() or runpy.run_module()."""
         func = node.func
-        if isinstance(func, ast.Attribute) and func.attr == "import_module":
+        if isinstance(func, ast.Attribute):
             if not isinstance(func.value, ast.Name):
                 return None
-            importlib_names = {"importlib"} | {
-                imp.alias for imp in self.mod.imports if imp.module == "importlib" and imp.name is None
+            if func.attr == "import_module":
+                library = "importlib"
+            elif func.attr == "run_module":
+                library = "runpy"
+            else:
+                return None
+            library_names = {library} | {
+                imp.alias for imp in self.mod.imports if imp.module == library and imp.name is None
             }
-            if func.value.id not in importlib_names:
+            if func.value.id not in library_names:
                 return None
         elif isinstance(func, ast.Name):
-            direct = {
-                imp.alias for imp in self.mod.imports if imp.module == "importlib" and imp.name == "import_module"
-            }
-            if func.id not in direct:
-                return None
+            if func.id == "__import__":
+                if any("__import__" in env for env in self.envs):
+                    return None
+            else:
+                direct = {
+                    imp.alias
+                    for imp in self.mod.imports
+                    if (imp.module, imp.name) in {("importlib", "import_module"), ("runpy", "run_module")}
+                }
+                if func.id not in direct:
+                    return None
         else:
             return None
 

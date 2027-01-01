@@ -567,6 +567,42 @@ def test_wc101_silent_for_importlib_dynamic_relative_try_and_external_names(repo
     assert not findings_for(repo.check(), "WC101")
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        '__import__("app.nope")\n',
+        'import runpy\n\nrunpy.run_module("app.nope")\n',
+        'from runpy import run_module\n\nrun_module("app.nope")\n',
+    ],
+)
+def test_wc101_dynamic_import_call_with_missing_module(repo, source):
+    repo.write({"app/api.py": source})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "`app.nope` is not a module in this project" in f.message
+
+
+def test_wc101_dynamic_import_call_guards_and_real_modules_stay_silent(repo):
+    repo.write(
+        {
+            "app/__init__.py": "",
+            "app/users.py": "def load(): ...\n",
+            "app/api.py": """
+                import runpy
+
+                __import__("app.users")
+                runpy.run_module("app.users")
+                __import__("os.path")
+                try:
+                    __import__("app.nope")
+                    runpy.run_module("app.nope")
+                except ImportError:
+                    pass
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
 @pytest.mark.parametrize("guard", ["pytest.raises(ImportError)", "suppress(ModuleNotFoundError)"])
 def test_wc101_silent_when_the_import_is_expected_to_fail(repo, guard):
     head = "import importlib\nfrom contextlib import suppress\n\nimport pytest\n\n"
