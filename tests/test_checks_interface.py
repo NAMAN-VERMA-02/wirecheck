@@ -1060,6 +1060,51 @@ def test_wc201_raise_is_silent_when_the_name_may_be_another_class(repo, code):
     assert not findings_for(repo.check(), "WC201")
 
 
+def test_wc201_bare_raise_class_missing_constructor_arg(repo):
+    repo.write(
+        {
+            "app/pay.py": """
+                class PaymentError(Exception):
+                    def __init__(self, code):
+                        self.code = code
+
+
+                def fail():
+                    raise PaymentError
+            """,
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f.line == 7
+    assert f.message == "`PaymentError(...)` missing required argument `code`"
+    assert "`PaymentError(code)`" in f.hint
+
+
+def test_wc201_bare_raise_valid_classes_and_variables_stay_silent(repo):
+    repo.write(
+        {
+            "app/pay.py": """
+                class OkError(Exception):
+                    pass
+
+
+                class DefaultError(Exception):
+                    def __init__(self, code=""):
+                        self.code = code
+
+
+                def fail(err):
+                    try:
+                        raise err
+                    except ValueError:
+                        raise OkError
+                    raise DefaultError
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_raise_and_except_non_exception_class(repo):
     repo.write(
         {

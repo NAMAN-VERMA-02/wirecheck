@@ -406,6 +406,7 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     yield from methods_without_self(ctx)
     for m in ctx.changed_modules():
         yield from _calls_to_modules(ctx, m)
+        yield from _bare_raise_calls(ctx, m)
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
                 continue
@@ -431,6 +432,45 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
                 if close:
                     hint = f"{close} {hint}"
             yield finding("WC201", Severity.ERROR, m, call.line, f"`{target.label}(...)` {problem}", hint, target.fq)
+
+
+def _bare_raise_calls(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    """WC201: `raise Error` creates `Error()` with no arguments, so check it like that call."""
+    if m.language != "python" or m.path in ctx.notebooks:
+        return
+    source = _read_text(ctx, m.path, encoding="utf-8-sig")
+    if not source or "raise" not in source:
+        return
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Raise) or node.exc is None or isinstance(node.exc, ast.Call):
+            continue
+        if not ctx.is_new_line(m, node.lineno):
+            continue
+        written = _dotted(node.exc)
+        if not written:
+            continue
+        ref = ctx.index.resolve_dotted(m, written)
+        if ref is None or ref.kind != "class":
+            continue
+        target = resolve_name_call(ctx.index, m, written)
+        if target is None:
+            continue
+        call = CallSite(line=node.lineno, nargs=0)
+        problem = bind_problem(target, call)
+        if problem is None:
+            continue
+        hint = "Signature: " + signature_hint(target.label, _display_spec(target), target.sym)
+        if "has no parameter" in problem or "has no field" in problem:
+            bad = problem.split("`")[1]
+            names = target.spec.positional[1 if target.skip_first else 0 :] + target.spec.kwonly
+            close = did_you_mean(bad, names)
+            if close:
+                hint = f"{close} {hint}"
+        yield finding("WC201", Severity.ERROR, m, node.lineno, f"`{target.label}(...)` {problem}", hint, target.fq)
 
 
 # Click decorators that do not add a parameter we would have to work out.
