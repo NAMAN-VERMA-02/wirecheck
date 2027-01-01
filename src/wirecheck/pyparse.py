@@ -1395,6 +1395,8 @@ class _Collector(ast.NodeVisitor):
         if not self.debug_depth and (dbg := self._debugger_call_label(node)):
             self.mod.markers.append(Marker(node.lineno, "debugger", dbg, pyfacts.excerpt(ast.unparse(node))))
         func = node.func
+        if isinstance(func, ast.Name) and func.id == "dir" and not node.args and not node.keywords:
+            self.mod.referenced_names.add("globals")  # `dir()` in this scope can see injected names
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True
         site = pyfacts.call_site(node)

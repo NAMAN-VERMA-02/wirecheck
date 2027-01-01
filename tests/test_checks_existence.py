@@ -1202,6 +1202,17 @@ def test_wc104_silent_for_windows_only_builtin(repo):
     assert not findings_for(repo.check(), "WC104")
 
 
+def test_wc104_silent_for_a_name_behind_dir(repo):
+    repo.write({"app/api.py": 'if "profile" in dir():\n    profile(run)\n'})
+    assert not findings_for(repo.check(), "WC104")
+
+
+def test_wc104_dir_of_other_object_does_not_guard_a_name(repo):
+    repo.write({"app/api.py": 'import os\n\nif "profile" in dir(os):\n    profile(run)\n'})
+    found = findings_for(repo.check(), "WC104")
+    assert {f.symbol for f in found} == {"profile", "run"}
+
+
 @pytest.mark.parametrize(
     "source",
     [
