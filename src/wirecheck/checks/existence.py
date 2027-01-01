@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-import fnmatch
 import os
 import re
 import sys
@@ -1408,7 +1407,7 @@ def _has_snakemake_file(ctx: CheckContext) -> bool:
 def _is_jupyter_or_ipython_config(m: Module) -> bool:
     """Whether the file is a Jupyter or IPython config file."""
     name = PurePosixPath(m.path).name
-    return name == "ipython_config.py" or fnmatch.fnmatch(name, "jupyter_*_config.py")
+    return name == "ipython_config.py" or fnmatch(name, "jupyter_*_config.py")
 
 
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
