@@ -3202,3 +3202,35 @@ def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, 
 )
 def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
     assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)
+
+
+FIXTURE = "import pytest\n\n\n@pytest.fixture\ndef shop():\n    return 1\n"
+USES_SHOP = "def test_pay(shop):\n    assert shop\n"
+
+
+def test_wc203_deleted_fixture_still_used(repo):
+    repo.write({"tests/conftest.py": FIXTURE, "tests/test_pay.py": USES_SHOP}).commit("fixture")
+    repo.write({"tests/conftest.py": ""})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_pay.py" and "`shop`" in f.message
+
+
+def test_wc203_deleted_named_fixture(repo):
+    named = FIXTURE.replace("@pytest.fixture", '@pytest.fixture(name="store")')
+    repo.write({"tests/conftest.py": named, "tests/test_pay.py": "def test_pay(store):\n    pass\n"}).commit("f")
+    repo.write({"tests/conftest.py": ""})
+    assert findings_for(repo.check(), "WC203")
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"tests/conftest.py": "", "tests/unit/conftest.py": FIXTURE},
+        {"tests/conftest.py": "", "tests/unit/test_pay.py": FIXTURE + "\n\n" + USES_SHOP},
+        {"tests/conftest.py": 'pytest_plugins = ["shop_plugin"]\n'},
+    ],
+)
+def test_wc203_silent_when_fixture_still_available(repo, files):
+    repo.write({"tests/conftest.py": FIXTURE, "tests/unit/test_pay.py": USES_SHOP}).commit("fixture")
+    repo.write(files)
+    assert not findings_for(repo.check(), "WC203")
