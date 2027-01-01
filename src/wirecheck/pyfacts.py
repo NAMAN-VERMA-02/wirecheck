@@ -152,12 +152,21 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("hardcoded for now", re.compile(r"\bhard-?coded (?:for now|temporarily)\b", re.IGNORECASE)),
     (
         "existing code elided",
-        re.compile(r"(?:\.\.\.|…)\s*\(?\s*(?:existing|rest of(?: the)?|remaining|other|previous) code", re.IGNORECASE),
+        re.compile(
+            r"(?:\.\.\.|…)\s*\(?\s*(?:existing|rest of(?: the)?|remaining|other|previous) "
+            r"(?:code|file|functions?|methods?|class(?:es)?|implementation)\b"
+            r"|\b(?:remaining|other|existing|previous|rest of(?: the)?) "
+            r"(?:code|file|functions?|methods?|class(?:es)?|lines?|implementation) "
+            r"(?:(?:are|were) )?(?:omitted|elided|truncated)\b",
+            re.IGNORECASE,
+        ),
     ),
     (
         "rest unchanged",
         re.compile(
-            r"\brest of (?:the )?(?:code|file|function|implementation) (?:remains|stays|is) (?:the same|unchanged)\b"
+            r"\b(?:rest of (?:the )?|(?:previous|existing|other|remaining) )"
+            r"(?:code|file|functions?|methods?|class(?:es)?|implementation) "
+            r"(?:remains|stays|is) (?:the same|unchanged)\b"
             rf"|^[^\w\n]*(?:\.\.\.|…)[^\n]*\(\s*unchanged\s*\)(?={_LINE_END})",
             re.IGNORECASE,
         ),

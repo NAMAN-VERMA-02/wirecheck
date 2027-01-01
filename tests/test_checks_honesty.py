@@ -951,6 +951,48 @@ def test_wc402_shadowed_breakpoint_and_custom_set_trace_stay_silent(repo):
     assert not findings_for(repo.check(), "WC402")
 
 
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# remaining methods omitted",
+        "# ... rest of the function",
+        "# [Previous code remains the same]",
+    ],
+)
+def test_wc402_elided_code_comments_are_reported(repo, comment):
+    repo.write(
+        _pay(
+            f"""
+            def refund(order):
+                {comment}
+                return order
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 1 and found[0].severity.value == "warning"
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# the remaining methods are in base.py",
+        "# other fields are omitted when null",
+    ],
+)
+def test_wc402_elided_code_near_misses_stay_silent(repo, comment):
+    repo.write(
+        _pay(
+            f"""
+            def refund(order):
+                {comment}
+                return order
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 # WC403 ------------------------------------------------------------------------------
 def test_wc403_new_no_cover_is_info(repo):
     repo.write(_pay("def refund(order):  # pragma: no cover\n    ...\n"))
