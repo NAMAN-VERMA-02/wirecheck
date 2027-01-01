@@ -1234,8 +1234,19 @@ def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_
 
 def _is_no_tests_guard(test: ast.expr) -> bool:
     """An `if` test that asks whether pytest collected no tests (`exitstatus == 5`)."""
-    text = ast.unparse(test)
-    return "exitstatus" in text and (bool(re.search(r"\b5\b", text)) or "NO_TESTS_COLLECTED" in text)
+    for part in ast.walk(test):
+        if not isinstance(part, ast.Compare) or not any(isinstance(op, ast.Eq) for op in part.ops):
+            continue
+        sides = [part.left, *part.comparators]
+        if not any(re.search(r"\bexitstatus\b", ast.unparse(side)) for side in sides):
+            continue
+        if any(
+            (isinstance(side, ast.Constant) and type(side.value) is int and side.value == 5)
+            or "NO_TESTS_COLLECTED" in ast.unparse(side)
+            for side in sides
+        ):
+            return True
+    return False
 
 
 def _is_docstring_stmt(stmt: ast.stmt) -> bool:

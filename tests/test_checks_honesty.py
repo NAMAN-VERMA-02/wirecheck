@@ -2336,6 +2336,35 @@ def test_wc403_conftest_hooks_that_are_guarded_or_conditional_stay_silent(repo):
     assert not findings_for(repo.check(), "WC403")
 
 
+def test_wc403_conftest_sessionfinish_no_tests_constant_guard_is_quiet(repo):
+    repo.write(
+        {
+            "tests/conftest.py": (
+                "import pytest\n"
+                "\n"
+                "def pytest_sessionfinish(session, exitstatus):\n"
+                "    if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:\n"
+                "        session.exitstatus = 0\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_conftest_sessionfinish_negative_guard_is_reported(repo):
+    repo.write(
+        {
+            "tests/conftest.py": (
+                "def pytest_sessionfinish(session, exitstatus):\n"
+                "    if exitstatus != 5:\n"
+                "        session.exitstatus = 0\n"
+            ),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.line) == ("tests/conftest.py", 3)
+
+
 def test_wc403_conftest_existing_hooks_stay_silent(repo):
     old = (
         "def pytest_sessionfinish(session, exitstatus):\n"
