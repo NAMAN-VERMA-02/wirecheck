@@ -1232,6 +1232,88 @@ def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_
         )
 
 
+def _is_no_tests_guard(test: ast.expr) -> bool:
+    """An `if` test that asks whether pytest collected no tests (`exitstatus == 5`)."""
+    text = ast.unparse(test)
+    return "exitstatus" in text and (bool(re.search(r"\b5\b", text)) or "NO_TESTS_COLLECTED" in text)
+
+
+def _is_docstring_stmt(stmt: ast.stmt) -> bool:
+    return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+
+
+def _exitstatus_zero_assignments(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Assign]:
+    """Assignments of 0 to `session.exitstatus` that are not guarded by a no-tests check."""
+    found: list[ast.Assign] = []
+
+    def walk(stmts: list[ast.stmt], guarded: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                inner = guarded or _is_no_tests_guard(stmt.test)
+                walk(stmt.body, inner)
+                walk(stmt.orelse, inner)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                walk(stmt.body, guarded)
+                walk(getattr(stmt, "orelse", []), guarded)
+            elif isinstance(stmt, ast.Try):
+                walk(stmt.body, guarded)
+                for handler in stmt.handlers:
+                    walk(handler.body, guarded)
+                walk(stmt.orelse, guarded)
+                walk(stmt.finalbody, guarded)
+            elif isinstance(stmt, ast.Assign) and not guarded:
+                value = stmt.value
+                if (
+                    isinstance(value, ast.Constant)
+                    and type(value.value) is int
+                    and value.value == 0
+                    and any(pyfacts.dotted(target) == "session.exitstatus" for target in stmt.targets)
+                ):
+                    found.append(stmt)
+
+    walk(node.body, False)
+    return found
+
+
+def _conftest_hook_findings(text: str) -> list[tuple[int, str, str, str]]:
+    """(line, kind, message, hint) for conftest.py hooks that hide test failures."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    out: list[tuple[int, str, str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name == "pytest_ignore_collect":
+            body = [stmt for stmt in node.body if not _is_docstring_stmt(stmt)]
+            if (
+                len(body) == 1
+                and isinstance(body[0], ast.Return)
+                and isinstance(body[0].value, ast.Constant)
+                and body[0].value.value is True
+            ):
+                out.append(
+                    (
+                        node.lineno,
+                        "ignore-collect",
+                        "`pytest_ignore_collect` in `conftest.py` returns True for every path, so pytest collects no tests",
+                        "Return True only for paths that should be skipped, or remove the hook.",
+                    )
+                )
+        elif node.name == "pytest_sessionfinish":
+            for assign in _exitstatus_zero_assignments(node):
+                out.append(
+                    (
+                        assign.lineno,
+                        "session-finish",
+                        "`pytest_sessionfinish` in `conftest.py` forces `session.exitstatus = 0`, so a failed run reports success",
+                        "Keep the real exit status, or set 0 only when no tests were collected (`exitstatus == 5`).",
+                    )
+                )
+    return out
+
+
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
@@ -1277,6 +1359,16 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
                         f"`{var_name}` in `conftest.py` skips test collection ({preview})",
                         "Fix or remove the ignored tests instead of excluding them in `conftest.py`.",
                     )
+            old_hooks = Counter(kind for _, kind, _, _ in _conftest_hook_findings(old_text))
+            for line_no, kind, message, hint in _conftest_hook_findings(new_text):
+                if old_hooks[kind] > 0:
+                    old_hooks[kind] -= 1
+                    continue
+                if line_no not in ctx.changes.added_lines.get(path, set()):
+                    continue
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                yield finding("WC403", Severity.WARNING, path, line_no, message, hint)
             continue
         else:
             continue

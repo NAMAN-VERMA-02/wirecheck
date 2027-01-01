@@ -2298,6 +2298,57 @@ def test_wc403_conftest_collect_ignore_is_reported(repo, content):
     assert [(f.path, f.severity) for f in found] == [("tests/conftest.py", "warning")]
 
 
+def test_wc403_conftest_sessionfinish_forcing_zero_is_reported(repo):
+    repo.write(
+        {
+            "tests/conftest.py": "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.line, f.severity.value) == ("tests/conftest.py", 2, "warning")
+    assert "session.exitstatus = 0" in f.message
+
+
+def test_wc403_conftest_ignore_collect_returning_true_is_reported(repo):
+    repo.write(
+        {
+            "tests/conftest.py": "def pytest_ignore_collect(collection_path):\n    return True\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.line) == ("tests/conftest.py", 1)
+    assert "pytest_ignore_collect" in f.message
+
+
+def test_wc403_conftest_hooks_that_are_guarded_or_conditional_stay_silent(repo):
+    repo.write(
+        {
+            "tests/conftest.py": (
+                "def pytest_sessionfinish(session, exitstatus):\n"
+                "    if exitstatus == 5:\n"
+                "        session.exitstatus = 0\n"
+                "\n"
+                "def pytest_ignore_collect(collection_path, config):\n"
+                "    return 'legacy' in str(collection_path)\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_conftest_existing_hooks_stay_silent(repo):
+    old = (
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    session.exitstatus = 0\n"
+        "\n"
+        "def pytest_ignore_collect(collection_path):\n"
+        "    return True\n"
+    )
+    repo.write({"tests/conftest.py": old}).commit()
+    repo.write({"tests/conftest.py": old + "\nX = 1\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_conftest_unchanged_collect_ignore_stays_silent(repo):
     repo.write({"tests/conftest.py": 'collect_ignore = ["test_old.py"]\n'}).commit()
     repo.write({"tests/conftest.py": 'collect_ignore = ["test_old.py"]\nX = 1\n'})
