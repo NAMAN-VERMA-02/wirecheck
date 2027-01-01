@@ -5,6 +5,8 @@
 **New**
 - WC303 reports the same method and path declared in two files on one app or router that both import from the same
   project module (#620).
+- WC401 stays silent when the docstring or a comment says a body is empty on purpose, unless it also has a TODO
+  (#628).
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
   rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
   it to the `matcher`.
@@ -21,6 +23,7 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**
+- Allow implicit `get_config` under `WC104` in `jupyter_*_config.py` and `ipython_config.py` files (#534, closes #299).
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
 - WC101 and WC103 leave a submodule alone that git ignores, such as `from app import thing_pb2` with `*_pb2.py` in
@@ -32,6 +35,8 @@
   cases (#407).
 
 **Catches more**
+- WC303 warns about a FastAPI or Starlette route that is never reached, because one above it takes its requests, such as
+  `/users/me` below `/users/{id}` (#619).
 - WC303 reports a duplicate route even when the decorators carry FastAPI keywords such as `tags` or
   `status_code`, which do not change which request matches (#618).
 - WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or
