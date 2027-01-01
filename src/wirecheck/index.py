@@ -186,6 +186,7 @@ _DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {
     "environment.yaml",
     "hatch.toml",
     "tox.ini",
+    "tox.toml",
     "noxfile.py",
 }
 _MAX_MANIFEST_DIRS = 200
