@@ -44,6 +44,7 @@ _STDLIB_NOOP_OVERRIDES = {
     ("cmd.Cmd", "emptyline"),
 }
 _NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
+_NOOP_CLASS_WORDS = {"null", "noop", "dummy", "fake", "stub"}
 _TAG_LABELS = {"TODO", "XXX/HACK"}
 
 
@@ -190,6 +191,14 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         and sym.stub in {"pass", "ellipsis", "docstring"}
     ):
         return True  # Alembic permits empty migration hooks, including merge revisions.
+    # e.g. `NullLogger`, but not `Nullable`: only whole words of the class name count
+    class_words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", _owner_class(m, sym))
+    if (
+        any(w.lower() in _NOOP_CLASS_WORDS for w in class_words)
+        and sym.stub not in _SEVERE_STUBS
+        and not _markers_in(m, sym)
+    ):
+        return True
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators

@@ -487,6 +487,26 @@ def test_wc401_empty_override_with_todo_is_reported(repo, body):
     assert "TODO" in f.message
 
 
+@pytest.mark.parametrize("name", ["NullLogger", "NoopLogger", "DummyLogger", "FakeClient", "HTTPStub"])
+def test_wc401_silent_for_class_that_is_empty_on_purpose(repo, name):
+    repo.write(_pay(f"class {name}:\n    def info(self, *args):\n        pass\n"))
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "name, body, severity",
+    [
+        ("Nullable", "pass", "warning"),
+        ("FakeClient", "raise NotImplementedError", "error"),
+        ("FakeClient", "pass  # TODO: send the message", "error"),
+    ],
+)
+def test_wc401_class_name_does_not_hide_other_stubs(repo, name, body, severity):
+    repo.write(_pay(f"class {name}:\n    def info(self, *args):\n        {body}\n"))
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == f"{name}.info" and f.severity.value == severity
+
+
 def test_wc401_silent_for_aliased_abc_and_protocol(repo):
     repo.write(
         _pay(
