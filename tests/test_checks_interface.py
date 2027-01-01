@@ -2688,6 +2688,50 @@ def test_wc201_method_without_self(repo):
     assert "@staticmethod" in f.hint
 
 
+@pytest.mark.parametrize("params", ["", "*, flag=False"])
+def test_wc201_classmethod_without_cls(repo, params):
+    repo.write(
+        {
+            "app/cart.py": f"""
+                class Cart:
+                    @classmethod
+                    def empty({params}):
+                        return Cart()
+            """,
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f.line == 3
+    assert "`Cart.empty` takes no `cls`" in f.message
+    assert "@staticmethod" in f.hint
+
+
+def test_wc201_classmethod_with_cls_or_varargs_stays_silent(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    @classmethod
+                    def make(cls):
+                        return cls()
+
+                    @classmethod
+                    def many(*args):
+                        return args
+
+                    @staticmethod
+                    def plain():
+                        return 1
+
+                    @classmethod
+                    def __init_subclass__():
+                        return None
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_reports_the_example_from_the_issue(repo):
     repo.write({"app/cart.py": "class Cart:\n    def total():\n        return 1\n\n\nCart().total()\n"})
     (f,) = findings_for(repo.check(), "WC201")

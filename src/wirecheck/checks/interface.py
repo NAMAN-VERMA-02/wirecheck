@@ -918,9 +918,27 @@ def methods_without_self(ctx: CheckContext) -> Iterator[Finding]:
             if cls.dynamic or not _plain_mro(idx, f"{m.name}.{cls.name}"):
                 continue  # a metaclass or a base we do not know may turn the name into something else
             for name, spec in cls.methods.items():
-                if spec is None or name.startswith("__") or name in bare:
+                if spec is None or name.startswith("__"):
                     continue
-                if cls.method_kinds.get(name, "instance") != "instance":
+                kind = cls.method_kinds.get(name, "instance")
+                if kind == "class":
+                    if spec.positional or spec.vararg:
+                        continue
+                    sym = m.symbols.get(f"{cls.name}.{name}")
+                    if sym is None or sym.stub or not ctx.is_new_line(m, sym.line):
+                        continue
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        sym.line,
+                        f"`{cls.name}.{name}` takes no `cls`",
+                        f"`{cls.name}.{name}()` raises `TypeError`, because a `@classmethod` gets the class as its "
+                        "first parameter. Add `cls`, or use `@staticmethod` if it never uses the class.",
+                        f"{cls.name}.{name}",
+                    )
+                    continue
+                if name in bare or kind != "instance":
                     continue
                 if spec.positional or spec.kwonly or spec.vararg or spec.varkw:
                     continue
