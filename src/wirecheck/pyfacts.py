@@ -567,7 +567,7 @@ def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
             pos = node.args.posonlyargs + node.args.args
             defaults = node.args.defaults
             offset = len(pos) - len(defaults)
-            for arg, default in zip(pos[offset:], defaults):
+            for arg, default in zip(pos[offset:], defaults, strict=True):
                 if isinstance(default, ast.Call) and isinstance(default.func, ast.Name) and default.func.id == "Depends" and len(default.args) == 1:
                     inner = default.args[0]
                     # Depends(get_db()) -> bind to inner call; Depends(get_db) -> bind to Depends call itself,
