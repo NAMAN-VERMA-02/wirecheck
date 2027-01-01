@@ -2223,7 +2223,7 @@ def test_wc403_masked_test_step_is_reported(repo, step):
     [
         "      - run: pytest",
         "      - run: pytest -q && echo done",
-        "      - run: pytest || echo \"some tests failed\"; exit 1",
+        '      - run: pytest || echo "some tests failed"; exit 1',
         "      - run: pytest; exit 1",
         "      - run: ruff check . || true",
         "      - run: docker rm -f test-db || true",
