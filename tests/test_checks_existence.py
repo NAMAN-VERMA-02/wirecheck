@@ -1377,6 +1377,93 @@ def test_wc105_method_a_dict_does_not_have(repo):
     assert "`key in d`" in f.hint
 
 
+def test_wc105_slots_rejects_a_missing_attribute(repo):
+    repo.write(
+        {
+            "app/point.py": """
+                class Point:
+                    __slots__ = ("x", "y")
+
+                    def __init__(self):
+                        self.x = self.y = 0
+                        self.label = ""
+            """,
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert f.line == 6
+    assert "`self.label`" in f.message
+    assert "`__slots__`" in f.message
+    assert f.symbol == "app.point.Point.label"
+
+
+def test_wc105_slots_allows_inherited_slots_dict_and_property_setter(repo):
+    repo.write(
+        {
+            "app/base.py": """
+                class Slotted:
+                    __slots__ = ("x",)
+
+
+                class Open:
+                    pass
+
+
+                class WithDict:
+                    __slots__ = ("x", "__dict__")
+
+
+                class Child(Slotted):
+                    __slots__ = ("y",)
+
+                    def __init__(self):
+                        self.x = 1
+                        self.y = 2
+
+
+                class OpenChild(Open):
+                    __slots__ = ("x",)
+
+                    def __init__(self):
+                        self.anything = 1
+
+
+                class DictChild(WithDict):
+                    __slots__ = ()
+
+                    def __init__(self):
+                        self.anything = 1
+            """,
+            "app/property_slots.py": """
+                class Point:
+                    __slots__ = ("_x",)
+
+                    def __init__(self):
+                        self.x = 1
+
+                    @property
+                    def x(self):
+                        return self._x
+
+                    @x.setter
+                    def x(self, value):
+                        self._x = value
+            """,
+            "app/unknown_slots.py": """
+                NAME = "y"
+
+
+                class Point:
+                    __slots__ = ("x", NAME)
+
+                    def __init__(self):
+                        self.label = ""
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_on_a_literal_and_an_annotated_parameter(repo):
     repo.write(
         {

@@ -1414,7 +1414,9 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                     if isinstance(n, ast.Name):
                         info.class_attrs.add(n.id)
                         if n.id == "__slots__":
-                            info.instance_attrs.update(_string_elts(stmt.value))
+                            info.slots = _slots_value(stmt.value)
+                            if info.slots is not None:
+                                info.instance_attrs.update(info.slots)
             # `x = attr.ib()` is a field even without an annotation
             if (
                 is_attrs
@@ -1536,11 +1538,22 @@ def attribute_types(declared: dict[str, set[str]], assigned: dict[str, set[str]]
 
 
 def _string_elts(value: ast.expr) -> set[str]:
-    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-        return {e.value for e in value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    return _slots_value(value) or set()
+
+
+def _slots_value(value: ast.expr) -> set[str] | None:
+    """The plain-string names of a `__slots__` value, or None when it is not static."""
     if isinstance(value, ast.Constant) and isinstance(value.value, str):
         return {value.value}
-    return set()
+    if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+        if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts):
+            return {e.value for e in value.elts}
+        return None
+    if isinstance(value, ast.Dict) and all(
+        isinstance(k, ast.Constant) and isinstance(k.value, str) for k in value.keys
+    ):
+        return {k.value for k in value.keys if isinstance(k, ast.Constant)}
+    return None
 
 
 def _collect_self_stores(

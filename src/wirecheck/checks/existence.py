@@ -1675,6 +1675,20 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             cls = idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported:
                 continue
+            slots_problem = _slots_store_problem(ctx, cls, acc.attr)
+            if slots_problem is not None:
+                reported.add((cls, acc.attr))
+                _, cls_name = slots_problem
+                yield finding(
+                    "WC105",
+                    Severity.ERROR,
+                    m,
+                    acc.line,
+                    f"`{acc.receiver}.{acc.attr}` cannot be assigned: `{cls_name}` has `__slots__` and no slot `{acc.attr}`",
+                    f"Add `{acc.attr}` to `__slots__` on `{cls_name}`, or remove this assignment.",
+                    f"{cls}.{acc.attr}",
+                )
+                continue
             owner = _setterless_property_owner(ctx, cls, acc.attr)
             if owner is None:
                 continue
@@ -1691,6 +1705,41 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 f"Add `@{acc.attr}.setter` to `{info.name}`, or remove this assignment.",
                 f"{cls}.{acc.attr}",
             )
+
+
+def _slots_store_problem(ctx: CheckContext, cls: str, attr: str) -> tuple[Module, str] | None:
+    """The class module and name when `obj.attr = ...` fails because `__slots__` lacks `attr`."""
+    idx = ctx.index
+    seen: set[str] = set()
+    todo = [cls]
+    allowed: set[str] = set()
+    while todo:
+        fq = todo.pop()
+        if fq in seen:
+            continue
+        seen.add(fq)
+        entry = idx.class_info(fq)
+        if entry is None:
+            return None
+        _, info = entry
+        if info.dynamic or info.slots is None or "__dict__" in info.slots:
+            return None
+        if "__setattr__" in info.methods or "__new__" in info.methods:
+            return None
+        allowed |= info.slots
+        for base in idx.class_bases(fq):
+            if base is None or base.kind != "class":
+                return None  # an external or unknown base may give instances a `__dict__`
+            todo.append(base.fq)
+    if attr in allowed:
+        return None
+    owner = idx.lookup_member_owner(cls, attr)
+    if owner is not None:
+        _, owner_info = idx.class_info(owner)  # type: ignore[misc]
+        if owner_info.method_kinds.get(attr) == "property" and attr not in owner_info.read_only:
+            return None  # a property with a setter accepts the assignment
+    entry = idx.class_info(cls)
+    return (entry[0], entry[1].name) if entry is not None else None
 
 
 def _setterless_property_owner(ctx: CheckContext, cls: str, attr: str) -> str | None:

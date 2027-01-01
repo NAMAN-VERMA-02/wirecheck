@@ -70,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 74
+_CACHE_SCHEMA = 75
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -1056,6 +1056,7 @@ def _module_from_dict(d: dict) -> Module:
                 "class_attrs": set(v["class_attrs"]),
                 "instance_attrs": set(v["instance_attrs"]),
                 "read_only": set(v["read_only"]),
+                "slots": set(v["slots"]) if v.get("slots") is not None else None,
             }
         )
         for k, v in d["classes"].items()

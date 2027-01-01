@@ -137,6 +137,7 @@ class ClassInfo:
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
     read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
+    slots: set[str] | None = None  # plain-string `__slots__` names; None when absent or not statically known
 
     def own_members(self) -> set[str]:
         return set(self.methods) | self.class_attrs | self.instance_attrs
