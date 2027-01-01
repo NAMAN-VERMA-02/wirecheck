@@ -1148,7 +1148,7 @@ def _check_runs(
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | only_files | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
+    kind: str  # tests | docs | file | only_files | symbol | async_symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -1732,6 +1732,25 @@ _GIT_CLAIM = re.compile(
 )
 
 
+# "`run` is now async", "Made `run` async", "Converted `Cart.run` to async" (issue #657).
+# "async-safe" is a different claim, so the word must end there.
+_ASYNC_CLAIM = re.compile(
+    r"`(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)`\s+is\s+now\s+async(?![-\w])"
+    r"|\b(?:made|converted)\s+`(?P<name2>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)`\s+(?:to\s+)?async(?![-\w])",
+    re.I,
+)
+
+
+def _async_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    out: list[Claim] = []
+    for m in _ASYNC_CLAIM.finditer(st):
+        if negation and _NEGATION.search(st[: m.start()]):
+            continue
+        name = (m.group("name") or m.group("name2")).rsplit(".", 1)[-1]
+        out.append(Claim("async_symbol", no, st, verb="change", target=name))
+    return out
+
+
 def _git_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     out: list[Claim] = []
     m = _GIT_CLAIM.match(st.strip())
@@ -1786,6 +1805,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(format_claim)
         for git_claim in _git_claims_in(no, st, negation=negation):
             add(git_claim)
+        for async_claim in _async_claims_in(no, st, negation=negation):
+            add(async_claim)
         for only_claim in _only_files_claims_in(no, st, negation=negation):
             only_claim.mentioned_paths = mentioned_paths
             add(only_claim)
@@ -2477,6 +2498,14 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if f"{last:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
             return Verdict(claim, "backed", f"the last coverage report shows {last:g}%")
         return Verdict(claim, "contradicted", f"the last coverage report shows {last:g}%, not {claim.target}%")
+    if claim.kind == "async_symbol":
+        pat = re.compile(rf"^\s*async\s+def\s+{re.escape(claim.target)}\s*\(")
+        hit = [f.path for f in files for line in f.added if pat.search(line)]
+        if hit:
+            return Verdict(claim, "backed", f"the change adds `async def {claim.target}` in {hit[0]}")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "unbacked", f"the change adds no `async def {claim.target}` line")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):
@@ -2805,6 +2834,7 @@ _LABEL = {
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
     "coverage": "coverage is at that number",
+    "async_symbol": "a function was made async",
 }
 
 
