@@ -2747,3 +2747,23 @@ def test_wc100_newer_syntax_odd_ruff_table_and_inline_script(tmp_path, tool, hea
     repo = Repo(tmp_path).write({"pyproject.toml": project + tool}).commit()
     repo.write({"run.py": head + "match 1:\n    case _:\n        pass\n"})
     assert len(findings_for(repo.check(), "WC100")) == count
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def f():\n    if hasattr(users, 'extra'):\n        users.extra()\n",
+        "def f():\n    if not hasattr(users, 'extra'):\n        return\n    users.extra()\n",
+        "if hasattr(users, 'extra'):\n    users.extra()\n",
+    ],
+    ids=["if block", "early return", "module level"],
+)
+def test_wc103_silent_for_module_attribute_behind_hasattr(repo, body):
+    repo.write({"app/api.py": f"from app import users\n\n\n{body}"})
+    assert not findings_for(repo.check(), "WC103")
+
+
+def test_wc103_hasattr_of_another_name_does_not_hide_the_mistake(repo):
+    body = "def f():\n    if hasattr(users, 'other'):\n        users.extra()\n"
+    repo.write({"app/api.py": f"from app import users\n\n\n{body}"})
+    assert findings_for(repo.check(), "WC103")
