@@ -193,6 +193,7 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
 PYTEST_MODULE_SKIP = "module: pytest.skip"
+TEST_DISABLED = "__test__ = False"
 SKIP_IN_IF = "if: "  # prefix of a skip in a test body that depends on a condition
 
 
@@ -2385,6 +2386,28 @@ def expects_name_error(node: ast.Try | ast.With | ast.AsyncWith) -> bool:
         t is None or any(dotted(e) == "NameError" for e in (t.elts if isinstance(t, ast.Tuple) else [t]))
         for t in caught
     )
+
+
+def disabled_tests(body: list[ast.stmt]) -> tuple[bool, set[str]]:
+    """Whether `__test__ = False` is set directly, and names set via `<name>.__test__ = False`."""
+    all_tests = False
+    names: set[str] = set()
+    for stmt in body:
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        if not (isinstance(value, ast.Constant) and value.value is False):
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "__test__":
+                all_tests = True
+            elif isinstance(target, ast.Attribute) and target.attr == "__test__":
+                if name := dotted(target.value):
+                    names.add(name)
+    return all_tests, names
 
 
 def pytestmark_skips(body: list[ast.stmt]) -> list[str]:

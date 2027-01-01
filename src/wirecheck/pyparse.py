@@ -1447,6 +1447,9 @@ def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
     module_marks = pyfacts.pytestmark_skips(tree.body)
     if pyfacts.pytest_module_skip(tree.body):
         module_marks.append(pyfacts.PYTEST_MODULE_SKIP)
+    module_disabled, disabled_names = pyfacts.disabled_tests(tree.body)
+    if module_disabled:
+        module_marks.append(pyfacts.TEST_DISABLED)
     class_marks: dict[str, list[str]] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.ClassDef):
@@ -1456,12 +1459,23 @@ def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
                 if (name := pyfacts.dotted(d.func if isinstance(d, ast.Call) else d)).rsplit(".", 1)[-1]
                 in pyfacts.SKIP_NAMES
             ]
-            class_marks[stmt.name] = decorated + pyfacts.pytestmark_skips(stmt.body)
+            marks = decorated + pyfacts.pytestmark_skips(stmt.body)
+            cls_disabled, method_disabled = pyfacts.disabled_tests(stmt.body)
+            if cls_disabled or stmt.name in disabled_names:
+                marks.append(pyfacts.TEST_DISABLED)
+            class_marks[stmt.name] = marks
+            for name in method_disabled:
+                sym = mod.symbols.get(f"{stmt.name}.{name}")
+                if sym is not None and sym.test_asserts >= 0 and pyfacts.TEST_DISABLED not in sym.test_skips:
+                    sym.test_skips.append(pyfacts.TEST_DISABLED)
     for sym in mod.symbols.values():
         if sym.test_asserts < 0:
             continue
         owner = sym.qualname.split(".")[0] if "." in sym.qualname else ""
-        for mark in module_marks + class_marks.get(owner, []):
+        marks = module_marks + class_marks.get(owner, [])
+        if sym.qualname in disabled_names:
+            marks = [*marks, pyfacts.TEST_DISABLED]
+        for mark in marks:
             if mark not in sym.test_skips:
                 sym.test_skips.append(mark)
 

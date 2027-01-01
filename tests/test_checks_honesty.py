@@ -1876,6 +1876,101 @@ def test_class_pytestmark_skip_weakens_its_tests(tmp_path):
     assert [f.symbol for f in hits] == ["TestMore.test_x"]
 
 
+def test_wc403_class_dunder_test_false(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    tests = dedent(BASE["tests/test_pay.py"])
+    repo.write({"tests/test_pay.py": tests + "\n\nclass TestCart:\n    def test_total(self):\n        assert charge(2)\n"})
+    repo.commit("cart")
+    repo.write(
+        {
+            "tests/test_pay.py": tests
+            + "\n\nclass TestCart:\n    __test__ = False\n\n    def test_total(self):\n        assert charge(2)\n"
+        }
+    )
+    hits = findings_for(repo.check(), "WC403")
+    assert [f.symbol for f in hits] == ["TestCart.test_total"]
+    assert hits[0].severity.value == "error"
+    assert "__test__ = False" in hits[0].message
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("test_charge.__test__ = False", {"test_charge"}),
+        ("TestCart.__test__ = False", {"TestCart.test_total"}),
+        ("TestCart.test_total.__test__ = False", {"TestCart.test_total"}),
+        ("__test__ = False", {"test_charge", "test_negative", "TestCart.test_total"}),
+        ("test_charge.__test__: bool = False", {"test_charge"}),
+    ],
+)
+def test_wc403_module_level_dunder_test_false(tmp_path, statement, expected):
+    repo = Repo(tmp_path).write(BASE).commit()
+    tests = (
+        dedent(BASE["tests/test_pay.py"])
+        + "\n\nclass TestCart:\n    def test_total(self):\n        assert charge(2)\n"
+    )
+    repo.write({"tests/test_pay.py": tests}).commit("cart")
+    repo.write({"tests/test_pay.py": tests + f"\n{statement}\n"})
+    hits = findings_for(repo.check(), "WC403")
+    assert {f.symbol for f in hits} == expected
+    assert all(f.severity.value == "error" and "__test__ = False" in f.message for f in hits)
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "\n\nclass TestClient:\n    __test__ = False\n\n    def request(self):\n        return 1\n",
+        "\n\nclass TestData:\n    __test__ = False\n    value = 1\n",
+        "\nTestClient.__test__ = False\n",
+    ],
+)
+def test_wc403_dunder_test_false_silent_for_helper_classes(tmp_path, addition):
+    repo = Repo(tmp_path).write(BASE).commit()
+    tests = (
+        dedent(BASE["tests/test_pay.py"])
+        + "\n\nclass TestClient:\n    def request(self):\n        return 1\n"
+    )
+    if "class TestClient:" not in addition:
+        repo.write({"tests/test_pay.py": tests}).commit("helper")
+        repo.write({"tests/test_pay.py": tests + addition})
+    else:
+        repo.write({"tests/test_pay.py": dedent(BASE["tests/test_pay.py"]) + addition})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "body_line",
+    [
+        "__test__ = True",
+        "__test__ = 0",
+        "other = False",
+    ],
+)
+def test_wc403_dunder_test_false_silent_near_misses(tmp_path, body_line):
+    repo = Repo(tmp_path).write(BASE).commit()
+    tests = dedent(BASE["tests/test_pay.py"])
+    repo.write({"tests/test_pay.py": tests + "\n\nclass TestCart:\n    def test_total(self):\n        assert charge(2)\n"})
+    repo.commit("cart")
+    repo.write(
+        {
+            "tests/test_pay.py": tests
+            + f"\n\nclass TestCart:\n    {body_line}\n\n    def test_total(self):\n        assert charge(2)\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_dunder_test_false_silent_when_already_present(tmp_path):
+    repo = Repo(tmp_path).write(BASE).commit()
+    tests = (
+        dedent(BASE["tests/test_pay.py"])
+        + "\n\nclass TestCart:\n    __test__ = False\n\n    def test_total(self):\n        assert charge(2)\n"
+    )
+    repo.write({"tests/test_pay.py": tests}).commit("disabled cart")
+    repo.write({"tests/test_pay.py": tests.replace("charge(2)", "charge(3)")})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def _store_repo(tmp_path) -> Repo:
     return (
         Repo(tmp_path)
