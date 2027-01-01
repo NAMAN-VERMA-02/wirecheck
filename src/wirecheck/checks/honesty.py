@@ -1232,6 +1232,39 @@ def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_
         )
 
 
+def _is_autouse_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for deco in node.decorator_list:
+        if not isinstance(deco, ast.Call):
+            continue
+        if pyfacts.dotted(deco.func).rsplit(".", 1)[-1] != "fixture":
+            continue
+        if any(
+            kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in deco.keywords
+        ):
+            return True
+    return False
+
+
+def _autouse_fixture_skips(text: str) -> dict[str, tuple[list[str], int]]:
+    """Map autouse fixture names in `conftest.py` to `(skips, line_no)`."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {}
+    found: dict[str, tuple[list[str], int]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _is_autouse_fixture(node):
+            continue
+        _, skips, _, _ = pyfacts.test_facts(node)
+        skip_calls = [s for s in skips if s.removeprefix(pyfacts.SKIP_IN_IF).rsplit(".", 1)[-1] == "skip"]
+        if skip_calls:
+            found[node.name] = (skip_calls, node.lineno)
+    return found
+
+
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
@@ -1276,6 +1309,27 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
                         line_no,
                         f"`{var_name}` in `conftest.py` skips test collection ({preview})",
                         "Fix or remove the ignored tests instead of excluding them in `conftest.py`.",
+                    )
+            new_fixtures = _autouse_fixture_skips(new_text)
+            old_fixtures = _autouse_fixture_skips(old_text)
+            for fixture_name, (new_skips, line_no) in new_fixtures.items():
+                if _is_suppressed_wc403(new_text, line_no):
+                    continue
+                old_skips = old_fixtures.get(fixture_name, ([], line_no))[0]
+                added = [
+                    s
+                    for s in new_skips
+                    if s not in old_skips and s.removeprefix(pyfacts.SKIP_IN_IF) not in old_skips
+                ]
+                if added:
+                    conditional = all(s.startswith(pyfacts.SKIP_IN_IF) for s in added)
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING if conditional else Severity.ERROR,
+                        path,
+                        line_no,
+                        f"autouse fixture `{fixture_name}` in `conftest.py` skips tests ({', '.join(added)})",
+                        "Remove the skip, guard it with a condition, or drop `autouse=True`.",
                     )
             continue
         else:

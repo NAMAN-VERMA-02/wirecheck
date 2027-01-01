@@ -2304,6 +2304,78 @@ def test_wc403_conftest_unchanged_collect_ignore_stays_silent(repo):
     assert findings_for(repo.check(), "WC403") == []
 
 
+def test_wc403_conftest_autouse_fixture_skip_is_error(repo):
+    repo.write(
+        {
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture(autouse=True)\n"
+                "def offline():\n"
+                '    pytest.skip("no network")\n'
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.severity.value) == ("tests/conftest.py", "error")
+    assert "offline" in f.message
+
+
+def test_wc403_conftest_autouse_fixture_conditional_skip_is_warning(repo):
+    repo.write(
+        {
+            "tests/conftest.py": (
+                "import os\nimport pytest\n\n"
+                "@pytest.fixture(autouse=True)\n"
+                "def offline():\n"
+                '    if os.environ.get("OFFLINE"):\n'
+                '        pytest.skip("no network")\n'
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.severity.value) == ("tests/conftest.py", "warning")
+    assert "offline" in f.message
+
+
+def test_wc403_conftest_autouse_added_to_skipping_fixture_is_error(repo):
+    base = (
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def offline():\n"
+        '    pytest.skip("no network")\n'
+    )
+    repo.write({"tests/conftest.py": base}).commit()
+    repo.write({"tests/conftest.py": base.replace("@pytest.fixture", "@pytest.fixture(autouse=True)")})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.severity.value) == ("tests/conftest.py", "error")
+    assert "offline" in f.message
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "import pytest\n\n@pytest.fixture\ndef offline():\n    pytest.skip('no network')\n",
+        "import pytest\n\n@pytest.fixture(autouse=False)\ndef offline():\n    pytest.skip('no network')\n",
+        "import pytest\n\n@pytest.fixture(autouse=True)\ndef setup_env():\n    return 1\n",
+    ],
+)
+def test_wc403_conftest_fixture_near_miss_stays_silent(repo, content):
+    repo.write({"tests/conftest.py": content})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_conftest_unchanged_autouse_fixture_skip_stays_silent(repo):
+    base = (
+        "import pytest\n\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def offline():\n"
+        '    pytest.skip("no network")\n'
+    )
+    repo.write({"tests/conftest.py": base}).commit()
+    repo.write({"tests/conftest.py": base + "\nX = 1\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
 _TOTAL = "def test_total():\n    assert charge(1) == 100\n"
 _TOTAL_AGAIN = "def test_total():\n    assert charge(0) == 0\n"
 _IN_CLASS = "class TestPay:\n    def test_total(self):\n        assert charge(1) == 100\n"
