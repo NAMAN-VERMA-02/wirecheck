@@ -134,10 +134,7 @@ TOOLS: list[dict] = [
     {
         "name": "wirecheck_explain",
         "title": "Explain a rule",
-        "description": (
-            "Explain a Wirecheck rule by its ID or name "
-            "(e.g. `WC303` or `missed-registration`)."
-        ),
+        "description": ("Explain a Wirecheck rule by its ID or name (e.g. `WC303` or `missed-registration`)."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -147,7 +144,7 @@ TOOLS: list[dict] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
-    }
+    },
 ]
 
 
