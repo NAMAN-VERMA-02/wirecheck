@@ -494,6 +494,28 @@ def test_wc101_module_name_in_the_wrong_case(repo):
     assert "Users" in f.message
 
 
+def test_wc101_relative_import_beyond_top_level_package(repo):
+    repo.write({"app/sub/x.py": "from ....store import save\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.line == 1 and "relative import has 4 dots" in f.message
+
+
+def test_wc101_relative_import_within_package_depth_stays_silent(repo):
+    repo.write(
+        {
+            "app/__init__.py": "",
+            "app/store.py": "def save(): ...\n",
+            "app/sub/x.py": "from ..store import save\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_relative_import_in_top_level_script_stays_silent(repo):
+    repo.write({"script.py": "from .store import save\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_silent_for_real_names_try_imports_and_old_lines(repo):
     repo.write(
         {

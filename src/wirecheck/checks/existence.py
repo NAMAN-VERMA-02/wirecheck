@@ -484,8 +484,24 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     idx = ctx.index
     import_graph = _top_level_import_graph(ctx)
     for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
+        parts = m.name.split(".")
+        package_depth = len(parts if m.is_package else parts[:-1])
         for imp in m.imports:
-            if imp.in_try or imp.in_main or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
+            if imp.in_try or imp.in_main or not ctx.is_new_line(m, imp.line):
+                continue
+            if imp.level > package_depth > 0 and not m.name.startswith("<"):
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    m,
+                    imp.line,
+                    f"this relative import has {imp.level} dots, but `{m.name}` is only {package_depth} package "
+                    "level(s) deep",
+                    "Use fewer dots, or use an absolute import from the top-level package.",
+                    imp.module,
+                )
+                continue
+            if not idx.is_project_module(imp.module):
                 continue
 
             if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
