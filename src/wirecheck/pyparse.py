@@ -514,19 +514,27 @@ class _Collector(ast.NodeVisitor):
                 return env[name]
         return ""
 
-    def _receiver_type(self, node: ast.expr) -> str:
+    def _receiver_type_and_source(self, node: ast.expr) -> tuple[str, str]:
         if isinstance(node, ast.Name):
-            return self._lookup(node.id)
+            return self._lookup(node.id), ""
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owner = self._lookup(node.value.id)
             if owner.startswith("@class:"):
-                info = self.mod.classes.get(owner[7:])
+                owner_name = owner[7:]
+                info = self.mod.classes.get(owner_name)
                 if info is not None:
-                    return info.attr_types.get(node.attr, "")
+                    if node.attr in info.attr_types:
+                        return info.attr_types[node.attr], ""
+                    prop_type = info.property_types.get(node.attr, "")
+                    if prop_type:
+                        return prop_type, f"{owner_name}.{node.attr}"
         # Directly in a method of a top-level class: the classes further in are not indexed.
         if self.func_depth == 1 and len(self.class_stack) == 1 and pyfacts.is_super_call(node):
-            return f"@super:{self.class_stack[0]}"
-        return ""
+            return f"@super:{self.class_stack[0]}", ""
+        return "", ""
+
+    def _receiver_type(self, node: ast.expr) -> str:
+        return self._receiver_type_and_source(node)[0]
 
     def _shadowed_imports(self) -> set[str]:
         """Names bound locally or reassigned at module level, hiding top-level imports."""
@@ -1294,15 +1302,30 @@ class _Collector(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         use = self._value_reads.pop(id(node), None)
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
-            typ = self._receiver_type(node.value)
+            typ, via_prop = self._receiver_type_and_source(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_receiver_text(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
+                    MemberAccess(
+                        _receiver_text(node.value) or "?",
+                        typ,
+                        node.attr,
+                        node.lineno,
+                        value_use=use,
+                        via_property=via_prop,
+                    )
                 )
         elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
-            typ = self._receiver_type(node.value)
+            typ, via_prop = self._receiver_type_and_source(node.value)
             if typ and not self._guarded(node.value, node.attr):
-                self.mod.member_stores.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
+                self.mod.member_stores.append(
+                    MemberAccess(
+                        _dotted(node.value) or "?",
+                        typ,
+                        node.attr,
+                        node.lineno,
+                        via_property=via_prop,
+                    )
+                )
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
             isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
@@ -1404,11 +1427,18 @@ class _Collector(ast.NodeVisitor):
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
-        if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
+        if isinstance(func, ast.Attribute) and (typ := (pair := self._receiver_type_and_source(func.value))[0]):
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_receiver_text(func.value) or "?", typ, func.attr, node.lineno, site)
+                    MemberAccess(
+                        _receiver_text(func.value) or "?",
+                        typ,
+                        func.attr,
+                        node.lineno,
+                        site,
+                        via_property=pair[1],
+                    )
                 )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
             first = node.args[0] if node.args else None

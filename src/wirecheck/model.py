@@ -134,6 +134,7 @@ class ClassInfo:
     kw_only: list[str] = field(default_factory=list)  # fields that are keyword-only in `__init__`
     kw_only_unknown: bool = False  # some field may be keyword-only in a way we cannot tell
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
+    property_types: dict[str, str] = field(default_factory=dict)  # @property/@cached_property -> return type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
     read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
@@ -183,6 +184,7 @@ class MemberAccess:
     line: int
     call: CallSite | None = None
     value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
+    via_property: str = ""  # "Class.prop" when receiver type came from a property getter
 
 
 @dataclass

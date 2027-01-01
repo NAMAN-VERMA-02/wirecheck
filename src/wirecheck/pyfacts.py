@@ -1382,6 +1382,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     after_kw_only_marker = False
     candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
     declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
+    prop_returns: dict[str, set[str]] = {}  # property getter -> annotated return types
 
     for stmt in node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1407,6 +1408,17 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 info.read_only.add(stmt.name)
             elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
                 info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
+            is_prop_getter = (
+                "property" in decos
+                or "cached_property" in decos
+                or "functools.cached_property" in decos
+                or any(d.endswith(".getter") for d in decos)
+            )
+            if is_prop_getter:
+                prop_returns.setdefault(stmt.name, set()).add(annotation_type(stmt.returns))
+            elif kind != "property":
+                # A non-property definition shadows any earlier property with this name.
+                prop_returns.pop(stmt.name, None)
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
@@ -1451,6 +1463,9 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
+    info.property_types = {
+        name: next(iter(types)) for name, types in prop_returns.items() if len(types) == 1 and next(iter(types))
+    }
     return info
 
 
