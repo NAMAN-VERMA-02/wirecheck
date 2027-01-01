@@ -2297,6 +2297,60 @@ def test_wc105_with_near_misses_stay_silent(repo, body):
     assert not findings_for(repo.check(), "WC105")
 
 
+_GETITEM_BOX = "class Box:\n    def run(self):\n        pass\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'def f(b: Box):\n    return b["total"]\n',
+        'def f():\n    b = Box()\n    return b["total"]\n',
+        "class Sub(Box):\n    pass\n\n\ndef f(s: Sub):\n    return s[0]\n",
+    ],
+)
+def test_wc105_indexing_a_class_without_getitem(repo, code):
+    repo.write({"app/box.py": f"{_GETITEM_BOX}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__getitem__" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'class Box:\n    def __getitem__(self, key):\n        return 0\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'class Base:\n    def __getitem__(self, key):\n        return 0\n\n\nclass Box(Base):\n    pass\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'class Sub(Box):\n    def __getitem__(self, key):\n        return 0\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'class Box(dict):\n    pass\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        f"{_GETITEM_BOX}\n\ndef f(b: list):\n    return b[0]\n",
+        f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    if isinstance(b, dict):\n        return b["total"]\n',
+        f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    return b["total"] if hasattr(b, "__getitem__") else 0\n',
+        f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    try:\n        return b["total"]\n    except TypeError:\n        return 0\n',
+        f'{_GETITEM_BOX}\n\nBox.__getitem__ = lambda self, key: 0\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        f'{_GETITEM_BOX}\n\nsetattr(Box, "__getitem__", lambda self, key: 0)\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'from typing import Protocol\n\n\nclass Box(Protocol):\n    x: int\n\n\ndef f(b: Box):\n    return b["total"]\n',
+    ],
+)
+def test_wc105_indexing_a_subscriptable_class_is_silent(repo, code):
+    repo.write({"app/box.py": code})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_class_getitem_does_not_make_instances_indexable(repo):
+    repo.write(
+        {
+            "app/box.py": "class Box:\n    def __class_getitem__(cls, item):\n        return cls\n"
+            "\n\ndef f(b: Box):\n    Box[int]\n    return b[0]\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__getitem__" in f.message
+
+
+def test_wc105_indexing_a_value_that_is_assigned_is_not_judged(repo):
+    repo.write({"app/box.py": f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    b["total"] = 1\n'})
+    assert not findings_for(repo.check(), "WC105")
+
+
 @pytest.mark.parametrize(
     "extra",
     [
