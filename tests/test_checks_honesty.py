@@ -264,7 +264,7 @@ def test_wc401_silent_for_empty_override_of_concrete_method(repo):
 
 
 @pytest.mark.parametrize("body", ["pass", "...", "raise NotImplementedError"])
-def test_wc401_empty_override_of_placeholder_is_reported(repo, body):
+def test_wc401_empty_override_of_placeholder_stays_silent(repo, body):
     repo.write(
         _pay(
             f"""
@@ -279,13 +279,11 @@ def test_wc401_empty_override_of_placeholder_is_reported(repo, body):
             """
         )
     )
-    (f,) = findings_for(repo.check(), "WC401")
-    assert f.symbol == "Child.log"
-    assert "`pass`" in f.message
+    assert all(f.symbol != "Child.log" for f in findings_for(repo.check(), "WC401"))
 
 
-@pytest.mark.parametrize("body", ["...", "print(message)"])
-def test_wc401_empty_override_of_abstract_method_is_reported(repo, body):
+@pytest.mark.parametrize("body, count", [("...", 0), ("print(message)", 1)])
+def test_wc401_empty_override_of_abstract_method_with_a_body_is_reported(repo, body, count):
     repo.write(
         _pay(
             f"""
@@ -304,8 +302,7 @@ def test_wc401_empty_override_of_abstract_method_is_reported(repo, body):
             """
         )
     )
-    (f,) = findings_for(repo.check(), "WC401")
-    assert f.symbol == "Child.log"
+    assert [f.symbol for f in findings_for(repo.check(), "WC401")] == ["Child.log"] * count
 
 
 @pytest.mark.parametrize(
@@ -404,12 +401,14 @@ def test_wc401_empty_override_respects_base_order(repo, bases, reported):
     repo.write(
         _pay(
             f"""
+            import abc
             import cmd
 
 
             class Parent:
+                @abc.abstractmethod
                 def emptyline(self):
-                    raise NotImplementedError
+                    print(1)
 
 
             class Child({bases}):

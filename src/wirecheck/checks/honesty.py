@@ -143,7 +143,8 @@ def _parent_allows_placeholder(ctx: CheckContext, m: Module, sym: Symbol) -> boo
             if parent is None:
                 continue
             p_mod, p_sym = parent
-            return not p_sym.stub and not _has_abstract_decorator(p_mod, p_sym)
+            # An empty parent keeps the contract: `def close(self): pass` over an empty `close` is common.
+            return bool(p_sym.stub) or not _has_abstract_decorator(p_mod, p_sym)
         return False
 
     for base in idx.class_bases(f"{m.name}.{owner}"):
