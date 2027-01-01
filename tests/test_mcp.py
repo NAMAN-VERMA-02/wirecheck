@@ -8,6 +8,7 @@ import pytest
 
 import wirecheck
 from wirecheck import mcp_server
+from wirecheck.config import RULE_DOCS
 from wirecheck.model import Finding, Severity
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -94,7 +95,13 @@ def test_handshake_tools_and_calls(client, project):
 
     tools = client.request("tools/list")["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {"wirecheck_check", "wirecheck_context", "wirecheck_contracts", "wirecheck_lookup"}
+    assert names == {
+        "wirecheck_check",
+        "wirecheck_context",
+        "wirecheck_contracts",
+        "wirecheck_lookup",
+        "wirecheck_explain",
+    }
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
 
@@ -168,7 +175,7 @@ def test_modern_per_request_meta(client):
     assert "2026-07-28" in disc["supportedVersions"] and "2025-11-25" in disc["supportedVersions"]
     assert disc["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "wirecheck"
     tools = client.request("tools/list", {"_meta": meta})["result"]
-    assert tools["resultType"] == "complete" and len(tools["tools"]) == 4
+    assert tools["resultType"] == "complete" and len(tools["tools"]) == 5
     bad = client.request("tools/list", {"_meta": {**meta, "io.modelcontextprotocol/protocolVersion": "1900-01-01"}})
     assert bad["error"]["code"] == -32022
     assert bad["error"]["data"]["requested"] == "1900-01-01"
@@ -229,3 +236,53 @@ def test_check_tool_in_process(project, monkeypatch):
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "wirecheck_check", "arguments": {}}}
     )
     assert err["result"]["isError"] is True and "engine bug" in err["result"]["content"][0]["text"]
+
+
+def test_explain_rule_id(client):
+    result = client.request(
+        "tools/call",
+        {"name": "wirecheck_explain", "arguments": {"rule": "WC303"}},
+    )["result"]
+    assert result["isError"] is False
+    from wirecheck.config import RULE_DOCS
+
+    assert result["content"][0]["text"] == RULE_DOCS["WC303"]
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "WC303",
+        "missed-registration",
+        "wc303",
+        "  WC303  ",
+    ],
+)
+def test_explain_valid_rule(client, rule):
+    result = client.request(
+        "tools/call",
+        {"name": "wirecheck_explain", "arguments": {"rule": rule}},
+    )["result"]
+
+    assert result["isError"] is False
+    assert result["content"][0]["text"] == RULE_DOCS["WC303"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"rule": "INVALID"},
+        {"rule": ""},
+        {"rule": "   "},
+        {"rule": 123},
+        {},
+    ],
+)
+def test_explain_invalid_rule(client, arguments):
+    result = client.request(
+        "tools/call",
+        {"name": "wirecheck_explain", "arguments": arguments},
+    )["result"]
+
+    assert result["isError"] is True
+    assert result["content"][0]["text"]
