@@ -574,6 +574,8 @@ _IF_FALSE = re.compile(
 )
 _RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
 _GITLAB_SCRIPT_PREFIX = re.compile(r"^\s*(?:script:\s*|-\s+)")
+_GITLAB_SCRIPT_KEY = re.compile(r"^\s*(?:before_)?script:\s*(.*)$")
+_GITLAB_LIST_ITEM = re.compile(r"^\s*-\s+")
 
 
 def _workflow_lines(ctx: CheckContext, path: str) -> list[str] | None:
@@ -617,6 +619,28 @@ def _step_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
+def _job_script_lines(lines: list[str], index: int) -> Iterator[str]:
+    """Commands under `script:` or `before_script:` in the same GitLab CI job."""
+    in_script = False
+    script_indent = 0
+    for i in _job_block(lines, index):
+        line = lines[i]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if match := _GITLAB_SCRIPT_KEY.match(line):
+            in_script = True
+            script_indent = indent
+            if match[1]:
+                yield match[1]
+        elif in_script:
+            if indent < script_indent or (indent == script_indent and not stripped.startswith("- ")):
+                in_script = False
+            else:
+                yield _GITLAB_LIST_ITEM.sub("", line)
+
+
 def _job_block(lines: list[str], index: int) -> range:
     """Lines in the same GitLab CI job as `lines[index]`."""
     indent = len(lines[index]) - len(lines[index].lstrip())
@@ -637,6 +661,28 @@ def _job_block(lines: list[str], index: int) -> range:
             break
         end += 1
     return range(start, end)
+
+
+def _job_script_lines(lines: list[str], index: int) -> Iterator[str]:
+    """Commands under `script:` or `before_script:` in the same GitLab CI job."""
+    in_script = False
+    script_indent = 0
+    for i in _job_block(lines, index):
+        line = lines[i]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if match := _GITLAB_SCRIPT_KEY.match(line):
+            in_script = True
+            script_indent = indent
+            if match[1]:
+                yield match[1]
+        elif in_script:
+            if indent < script_indent or (indent == script_indent and not stripped.startswith("- ")):
+                in_script = False
+            else:
+                yield _GITLAB_LIST_ITEM.sub("", line)
 
 
 def _strip_recipe_comment(command: str) -> str:
@@ -725,7 +771,7 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                         "Drop the `|| true` so a failing test fails the job.",
                     )
                 elif _ALLOW_FAILURE_TRUE.match(line) and any(
-                    _runs_tests(_GITLAB_SCRIPT_PREFIX.sub("", lines[i])) for i in _job_block(lines, no - 1)
+                    _runs_tests(cmd) for cmd in _job_script_lines(lines, no - 1)
                 ):
                     yield finding(
                         "WC403",

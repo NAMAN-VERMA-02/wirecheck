@@ -2283,6 +2283,8 @@ def test_wc403_gitlab_ci_masked_test_job_is_reported(repo, content):
         "test:\n  script: pytest\n  allow_failure:\n    exit_codes: 137\n",
         "test:\n  script: pytest\n  allow_failure: true  # wirecheck: ignore[WC403]\n",
         "cleanup:\n  script: docker rm -f test-db || true\n",
+        "notify:\n  script: echo hi\n  needs:\n    - pytest\n  allow_failure: true\n",
+        "deploy:\n  script: deploy.sh\n  tags:\n    - pytest\n  allow_failure: true\n",
         'test:\n  script: pytest\n  rules:\n    - if: $CI_PIPELINE_SOURCE == "merge_request_event"\n      allow_failure: true\n',
     ],
 )
