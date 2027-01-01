@@ -481,6 +481,61 @@ def test_setup_cfg_inline_and_multiline_requirements(tmp_path):
     assert declared_distributions(tmp_path) == {"polars", "pytest", "sphinx", "ruff", "helper"}
 
 
+def test_setup_cfg_file_requirements_are_declared(tmp_path):
+    write(
+        tmp_path,
+        {
+            "setup.cfg": """
+                [options]
+                install_requires = file: packages.txt
+                [options.extras_require]
+                test = file: test-reqs.txt, extra-reqs.txt
+            """,
+            "packages.txt": "polars>=1\n",
+            "test-reqs.txt": "pytest>=8\n",
+            "extra-reqs.txt": "httpx>=0.27\n",
+        },
+    )
+    assert declared_distributions(tmp_path) == {"polars", "pytest", "httpx"}
+
+
+def test_setup_cfg_file_requirement_outside_repo_is_ignored(tmp_path):
+    write(
+        tmp_path,
+        {
+            "setup.cfg": """
+                [options]
+                install_requires =
+                    file: ../outside.txt
+                    requests
+            """,
+        },
+    )
+    assert declared_distributions(tmp_path) == {"requests"}
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_setup_cfg_file_requirement_passes_check(tmp_path, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/a.py": "X = 1\n",
+                "setup.cfg": "[options]\ninstall_requires = file: packages.txt\n",
+                "packages.txt": "first_fake_pkg\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/a.py": "import first_fake_pkg\nimport second_fake_pkg\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete("setup.cfg", "packages.txt")
+    (f,) = findings_for(repo.check(staged=staged), "WC102")
+    assert f.symbol == "second_fake_pkg"
+
+
 def test_setup_py_requirements_behind_names(tmp_path):
     write(
         tmp_path,

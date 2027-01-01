@@ -368,11 +368,40 @@ def _nox_install_items(text: str) -> tuple[list[str], list[str]]:
     return specs, includes
 
 
+def _setup_cfg_requirement_files(text: str) -> list[str]:
+    """Files behind `file:` in `install_requires` and `options.extras_require` in `setup.cfg`."""
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read_string(text)
+    except configparser.Error:
+        return []
+    values: list[str] = []
+    if config.has_option("options", "install_requires"):
+        values.append(config.get("options", "install_requires"))
+    if "options.extras_require" in config:
+        values.extend(config["options.extras_require"].values())
+    out: list[str] = []
+    for value in values:
+        for line in value.splitlines():
+            entry = line.strip()
+            if not entry.startswith("file:"):
+                continue
+            for part in entry[len("file:") :].split(","):
+                target = part.strip()
+                if len(target) >= 2 and target[0] == target[-1] and target[0] in ("'", '"'):
+                    target = target[1:-1].strip()
+                if target and not target.startswith(("http://", "https://", "file:", "git+")):
+                    out.append(target)
+    return out
+
+
 def _included_files(path: str, text: str) -> list[str]:
     """Requirements files that a manifest points to, relative to its directory."""
     name = PurePosixPath(path).name
     if name == "pyproject.toml":
         return _setuptools_requirement_files(text)
+    if name == "setup.cfg":
+        return _setup_cfg_requirement_files(text)
     if name == "tox.ini":
         return _tox_items(text)[1]
     if name == "noxfile.py":
@@ -772,7 +801,8 @@ def _manifest_files_with_reqs(
                 if rel.endswith((".txt", ".in", ".lock")):
                     req_files.append((resolved, text))
                 if (
-                    rel.endswith((".txt", ".in", ".lock")) or rel in ("pyproject.toml", "tox.ini", "noxfile.py")
+                    rel.endswith((".txt", ".in", ".lock"))
+                    or rel in ("pyproject.toml", "setup.cfg", "tox.ini", "noxfile.py")
                 ) and resolved not in seen:
                     seen.add(resolved)
                     pending.append((resolved, text))
@@ -1102,7 +1132,12 @@ class DependencyOracle:
             groups.setdefault(parent, {})[name] = text
             if name.endswith((".txt", ".in", ".lock")):
                 staged_reqs.append((rel, text))
-            if name.endswith((".txt", ".in", ".lock")) or name in ("pyproject.toml", "tox.ini", "noxfile.py"):
+            if name.endswith((".txt", ".in", ".lock")) or name in (
+                "pyproject.toml",
+                "setup.cfg",
+                "tox.ini",
+                "noxfile.py",
+            ):
                 visited.add((parent, rel))
                 pending.append((parent, rel, text))
         while pending:
