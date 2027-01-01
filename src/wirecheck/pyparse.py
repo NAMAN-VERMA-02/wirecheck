@@ -888,6 +888,18 @@ class _Collector(ast.NodeVisitor):
     def visit_Subscript(self, node: ast.Subscript) -> None:
         self._record_custom_test_env(node)
         self._mark_read(node.value, "operation", node)
+        if (
+            isinstance(node.ctx, ast.Load)
+            and (typ := self._receiver_type(node.value))
+            and not typ.startswith("@class:")  # `Box[int]` asks for `__class_getitem__`, not `__getitem__`
+            and not self.attr_error_depth
+            and not self.call_error_depth
+            and not self.try_depth
+            and not self._guarded(node.value, "__getitem__")
+        ):
+            self.mod.subscript_uses.append(
+                MemberAccess(_receiver_text(node.value) or "?", typ, "__getitem__", node.lineno)
+            )
         self.generic_visit(node)
 
     def visit_Return(self, node: ast.Return) -> None:
