@@ -1669,6 +1669,30 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        for acc in m.subscript_uses:
+            cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
+            if cls is None or (cls, acc.attr) in reported:
+                continue
+            if acc.attr in idx.foreign_attr_stores or _defines_dunder(ctx, cls, acc.attr) or idx.is_mixin(cls):
+                continue
+            if any(_defines_dunder(ctx, d, acc.attr) for d in idx.descendants(cls)):
+                continue  # a subclass may supply it
+            owner, info = idx.class_info(cls)  # type: ignore[misc]
+            if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+                continue  # a protocol stands for the real class, which may have the method
+            if acc.attr in owner.string_refs | m.string_refs:
+                continue  # `setattr(Box, "__getitem__", ...)`
+            reported.add((cls, acc.attr))
+            name = cls.rsplit(".", 1)[-1]
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}[...]` fails: `{name}` defines no `{acc.attr}`",
+                f"Add `{acc.attr}` to `{name}`, or do not index it.",
+                f"{cls}.{acc.attr}",
+            )
         for acc in m.member_stores:
             if not ctx.is_new_line(m, acc.line):
                 continue
