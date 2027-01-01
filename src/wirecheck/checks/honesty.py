@@ -181,6 +181,8 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
+    if sym.says_empty and not _markers_in(m, sym):
+        return True  # the author says it is empty on purpose, and no TODO says otherwise
     if (
         m.sets_down_revision
         and sym.kind == "function"
