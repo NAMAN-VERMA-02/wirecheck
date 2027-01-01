@@ -1014,7 +1014,17 @@ def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
-_PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
+_PYTEST_INI_FILES = frozenset({"pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini"})
+_PYTEST_TOML_FILES = frozenset({"pyproject.toml", "pytest.toml", ".pytest.toml"})
+_PYTEST_CONFIG_ORDER = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
 _PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
 _COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
 
@@ -1074,12 +1084,27 @@ def _toml_setting(data: object, *keys: str) -> object:
     return data
 
 
-def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | None:
+def _pytest_toml_section(data: object, filename: str) -> tuple[object, str]:
+    """The TOML table with pytest settings and its header name."""
+    if filename in ("pytest.toml", ".pytest.toml"):
+        section = _toml_setting(data, "pytest")
+        return section, "pytest"
+    section = _toml_setting(data, "tool", "pytest")
+    if not isinstance(section, dict):
+        return None, ""
+    ini_options = section.get("ini_options")
+    if isinstance(ini_options, dict):
+        return ini_options, "tool.pytest.ini_options"
+    return section, "tool.pytest"
+
+
+def _toml_addopts(text: str, key: str = "addopts", filename: str = "pyproject.toml") -> tuple[list[str], int] | None:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    raw = _toml_setting(data, "tool", "pytest", "ini_options", key)
+    section, header = _pytest_toml_section(data, filename)
+    raw = section.get(key) if isinstance(section, dict) else None
     if isinstance(raw, str):
         tokens = _split_addopts(raw)
     elif isinstance(raw, list):
@@ -1091,7 +1116,7 @@ def _toml_addopts(text: str, key: str = "addopts") -> tuple[list[str], int] | No
     for idx, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if stripped.startswith("[") and "]" in stripped:
-            in_section = stripped[1 : stripped.index("]")].strip() == "tool.pytest.ini_options"
+            in_section = stripped[1 : stripped.index("]")].strip() == header
             continue
         if in_section and re.match(rf"^{re.escape(key)}\s*=", stripped):
             line_no = idx
@@ -1173,8 +1198,8 @@ def _collect_ignore_entries(text: str) -> dict[str, tuple[list[str], int]]:
 
 
 def _pytest_testpaths(text: str, filename: str) -> tuple[list[str], int] | None:
-    if filename == "pyproject.toml":
-        return _toml_addopts(text, "testpaths")
+    if filename in _PYTEST_TOML_FILES:
+        return _toml_addopts(text, "testpaths", filename)
     parsed = _ini_addopts(text, filename, "testpaths")
     if parsed is None:
         return None
@@ -1232,15 +1257,49 @@ def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_
         )
 
 
+def _pytest_config_present(ctx: CheckContext, path: str, name: str) -> bool:
+    text = _read_text(ctx, path, base=False)
+    if text is None:
+        return False
+    if name in ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"):
+        return True
+    if name == "pyproject.toml":
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return False
+        tool = data.get("tool")
+        pytest_table = tool.get("pytest") if isinstance(tool, dict) else None
+        return isinstance(pytest_table, dict)
+    if name == "tox.ini":
+        return any(line.strip().lower() == "[pytest]" for line in text.splitlines())
+    if name == "setup.cfg":
+        return any(line.strip().lower() == "[tool:pytest]" for line in text.splitlines())
+    return False
+
+
+def _is_active_pytest_config(ctx: CheckContext, path: str) -> bool:
+    """Pytest uses the first matching config file in a folder and ignores the rest."""
+    current = PurePosixPath(path)
+    folder = current.parent
+    for name in _PYTEST_CONFIG_ORDER:
+        candidate = str(folder / name) if str(folder) != "." else name
+        if _pytest_config_present(ctx, candidate, name):
+            return name == current.name
+    return False
+
+
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
+        if name in _PYTEST_INI_FILES | _PYTEST_TOML_FILES and not _is_active_pytest_config(ctx, path):
+            continue
         new_text = _read_text(ctx, path, base=False)
         if new_text is None:
             continue
         old_text = _read_text(ctx, path, base=True) or ""
 
-        if name in _PYTEST_INI_FILES or name == "pyproject.toml":
+        if name in _PYTEST_INI_FILES | _PYTEST_TOML_FILES:
             yield from _pytest_testpaths_weakened(ctx, path, old_text, new_text)
 
         if name in _PYTEST_INI_FILES:
@@ -1251,12 +1310,12 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             old_parsed = _ini_addopts(old_text, name)
             new_opts = _extract_filter_options(_split_addopts(new_raw))
             old_opts = _extract_filter_options(_split_addopts(old_parsed[0])) if old_parsed else []
-        elif name == "pyproject.toml":
-            new_parsed_toml = _toml_addopts(new_text)
+        elif name in _PYTEST_TOML_FILES:
+            new_parsed_toml = _toml_addopts(new_text, filename=name)
             if new_parsed_toml is None:
                 continue
             new_tokens, line_no = new_parsed_toml
-            old_parsed_toml = _toml_addopts(old_text)
+            old_parsed_toml = _toml_addopts(old_text, filename=name)
             new_opts = _extract_filter_options(new_tokens)
             old_opts = _extract_filter_options(old_parsed_toml[0]) if old_parsed_toml else []
         elif name == "conftest.py":
@@ -1362,9 +1421,9 @@ def _extract_cov_fail_under(tokens: list[str], option: str = "--cov-fail-under")
 
 def _coverage_limits(name: str, text: str) -> dict[str, tuple[float, int]]:
     limits = {}
-    if name == "pyproject.toml":
-        report = _toml_fail_under(text)
-        opts = _toml_addopts(text)
+    if name in _PYTEST_TOML_FILES:
+        report = _toml_fail_under(text) if name == "pyproject.toml" else None
+        opts = _toml_addopts(text, filename=name)
     else:
         report = _ini_fail_under(text, name) if name in (".coveragerc", "setup.cfg") else None
         ini = _ini_addopts(text, name) if name in _PYTEST_INI_FILES else None
@@ -1394,7 +1453,7 @@ def _command_limits(script: str) -> Iterator[float]:
 
 def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[float]:
     """Look for replacement limits within this project and its CI, including unchanged files."""
-    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, ".coveragerc", "pyproject.toml", "Makefile")}
+    paths = {str(folder / name) for name in (*_PYTEST_INI_FILES, *_PYTEST_TOML_FILES, ".coveragerc", "Makefile")}
     tree = ctx.index.staged_tree
     if tree is not None:
         paths.update(p for p in tree.blobs if gitdiff.is_workflow(p))

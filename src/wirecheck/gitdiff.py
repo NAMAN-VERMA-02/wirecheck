@@ -97,7 +97,18 @@ def is_recipe_file(path: str) -> bool:
     return path.rsplit("/", 1)[-1].lower() in {"makefile", "justfile"}
 
 
-_PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc"})
+_PYTEST_SETTINGS_NAMES = frozenset(
+    {
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        ".coveragerc",
+    }
+)
 
 
 def is_linter_config(path: str) -> bool:

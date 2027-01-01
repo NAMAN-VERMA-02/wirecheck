@@ -2262,8 +2262,11 @@ def test_wc403_unchanged_workflow_line_is_not_reported(repo):
     [
         ("pytest.ini", "[pytest]\naddopts = --ignore=tests/test_cart.py\n"),
         ("pytest.ini", "[pytest]\naddopts = --deselect tests/test_cart.py::test_checkout\n"),
+        (".pytest.ini", "[pytest]\naddopts = -q -k 'not cart'\n"),
+        ("pytest.toml", '[pytest]\naddopts = ["-q", "-k", "not cart"]\n'),
+        (".pytest.toml", "[pytest]\naddopts = \"-q -m 'not slow'\"\n"),
         ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = \"-k 'not test_total'\"\n"),
-        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = ["-m", "not slow"]\n'),
+        ("pyproject.toml", '[tool.pytest]\naddopts = ["-m", "not slow"]\n'),
         ("setup.cfg", "[tool:pytest]\naddopts = --ignore-glob=*_slow.py\n"),
         ("tox.ini", "[pytest]\naddopts = -k 'not legacy'\n"),
     ],
@@ -2283,6 +2286,33 @@ def test_wc403_pytest_addopts_unchanged_or_non_filtering_stays_silent(repo):
     toml_after = '[tool.pytest.ini_options]\naddopts = "--ignore=tests/old.py"\ntestpaths = ["tests"]\n'
     repo.write({"pyproject.toml": toml_after})
     assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_only_the_first_priority_pytest_config_counts(repo):
+    repo.write({"pytest.toml": '[pytest]\naddopts = ["-q"]\n'}).commit("pytest toml")
+    repo.write({"pytest.ini": "[pytest]\naddopts = -q -k 'not cart'\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_pytest_toml_wins_over_pytest_ini(repo):
+    repo.write({"pytest.ini": "[pytest]\naddopts = -q\n"}).commit("pytest ini")
+    repo.write({"pytest.toml": '[pytest]\naddopts = ["-q", "-k", "not cart"]\n'})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == "pytest.toml" and "addopts" in f.message
+
+
+def test_wc403_pytest_ini_ignores_pyproject_pytest_table(repo):
+    repo.write({"pytest.ini": "[pytest]\naddopts = -q\n"}).commit("pytest ini")
+    repo.write({"pyproject.toml": '[tool.pytest]\naddopts = ["-q", "-k", "not cart"]\n'})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_pytest_toml_testpaths_narrowing(repo):
+    repo.write({"tests/test_cart.py": "def test_total():\n    assert True\n"}).commit("test")
+    repo.write({"pytest.toml": '[pytest]\ntestpaths = ["tests"]\n'}).commit("testpaths")
+    repo.write({"pytest.toml": '[pytest]\ntestpaths = ["tests/test_other.py"]\n'})
+    found = findings_for(repo.check(), "WC403")
+    assert any("testpaths" in f.message for f in found)
 
 
 @pytest.mark.parametrize(
