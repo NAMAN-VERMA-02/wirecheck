@@ -2202,6 +2202,8 @@ def _workflow(step: str) -> dict:
         "      - run: pytest || true",
         "      - run: pytest || exit 0",
         "      - run: pytest ; true",
+        "      - run: pytest; exit 0",
+        '      - run: pytest || echo "some tests failed"',
         "      - run: python -m pytest -q || :",
         "      - run: |\n          ruff check .\n          pytest -q || true",
         "      - run: pytest\n        continue-on-error: true",
