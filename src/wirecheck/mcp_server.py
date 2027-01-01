@@ -131,6 +131,23 @@ TOOLS: list[dict] = [
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
+    {
+        "name": "wirecheck_explain",
+        "title": "Explain a rule",
+        "description": (
+            "Explain a Wirecheck rule by its ID or name "
+            "(e.g. `WC303` or `missed-registration`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rule": {"type": "string", "description": "Rule ID or name."},
+            },
+            "required": ["rule"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    }
 ]
 
 
@@ -281,11 +298,22 @@ def tool_lookup(args: dict) -> str:
     return lookup(index, name)
 
 
+def tool_explain(args: dict) -> str:
+    rule = args.get("rule")
+    if not isinstance(rule, str) or not rule.strip():
+        raise ToolError("`rule` is required")
+    from .rules import explain_rule
+
+    return explain_rule(rule)
+
+
+
 TOOL_FUNCS = {
     "wirecheck_check": tool_check,
     "wirecheck_context": tool_context,
     "wirecheck_contracts": tool_contracts,
     "wirecheck_lookup": tool_lookup,
+    "wirecheck_explain": tool_explain,
 }
 
 
