@@ -107,6 +107,35 @@ def test_wc401_placeholder_bodies(repo, body, severity):
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        'def on_exit():\n    """Intentionally empty."""\n',
+        "def close(self):\n    pass  # nothing to do\n",
+        "def reset():\n    ...  # no-op\n",
+        "def cleanup():\n    pass  # does nothing\n",
+    ],
+)
+def test_wc401_silent_when_body_says_it_is_intentionally_empty(repo, body):
+    repo.write(_pay(body))
+    assert not findings_for(repo.check(), "WC401")
+
+
+def test_wc401_todo_in_body_beats_intentionally_empty(repo):
+    repo.write(
+        _pay(
+            '''
+            def on_exit():
+                """Intentionally empty."""
+                # TODO: call the hook
+                pass
+            '''
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "on_exit" in f.message
+
+
+@pytest.mark.parametrize(
     "import_line, guard",
     [
         ("from typing import TYPE_CHECKING", "TYPE_CHECKING"),

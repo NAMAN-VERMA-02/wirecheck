@@ -173,11 +173,27 @@ _STUB_BODIES = {
 _SEVERE_STUBS = {"not-implemented", "not-implemented-constant", "return-stub", "print-stub", "assert-stub"}
 
 
+_INTENTIONAL_EMPTY_RE = re.compile(r"\b(?:intentionally empty|nothing to do|no[- ]?op|does nothing)\b", re.IGNORECASE)
+
+
+def _declares_intentional_empty(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """The body says the empty function is on purpose, and no give-up marker is in it."""
+    if any(mk.kind == "give-up" and sym.line <= mk.line <= sym.end_line for mk in m.markers):
+        return False
+    text = _read_text(ctx, m.path, base=False)
+    if text is None:
+        return False
+    body = "\n".join(text.splitlines()[sym.line - 1 : sym.end_line])
+    return bool(_INTENTIONAL_EMPTY_RE.search(body))
+
+
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     """Stubs that are meant to be empty: no-ops, abstract methods, hook specifications, dunders."""
     if sym.kind not in ("function", "method") or sym.is_dunder:
         return True
     if sym.type_checking and sym.stub == "ellipsis":
+        return True
+    if sym.stub in {"pass", "ellipsis", "docstring"} and _declares_intentional_empty(ctx, m, sym):
         return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
