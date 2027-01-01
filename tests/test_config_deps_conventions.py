@@ -1713,6 +1713,30 @@ def test_wc102_allows_dependency_also_in_dynamic_setuptools_dependencies(tmp_pat
 
 
 @pytest.mark.parametrize(
+    ("requirement", "expected"),
+    [
+        ("./wheels/shopkit-1.4-py3-none-any.whl", "shopkit"),
+        ("https://example.com/files/my-pkg-2.0.tar.gz", "my-pkg"),
+        ("./downloads/my-pkg-2.0.zip", "my-pkg"),
+        ("file:./wheels/other_lib-0.2.0-py3-none-any.whl", "other-lib"),
+    ],
+)
+def test_requirements_wheel_and_archive_files_are_declared(tmp_path, requirement, expected):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == {expected}
+
+
+def test_requirements_archive_without_a_version_stays_silent(tmp_path):
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "./wheels/paylib.whl\nhttps://example.com/downloads/archive-notes.zip\n",
+        },
+    )
+    assert declared_distributions(tmp_path) == set()
+
+
+@pytest.mark.parametrize(
     "requirement",
     [
         "git+https://github.com/acme/paylib.git",

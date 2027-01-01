@@ -380,6 +380,34 @@ def _included_files(path: str, text: str) -> list[str]:
     return _requirement_includes(text)
 
 
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip")
+
+
+def _archive_distribution_name(text: str) -> str | None:
+    """Distribution name from a wheel or source archive path, or None."""
+    line = re.sub(r"^(?:-e|--editable)[\s=]+", "", text.strip())
+    line = re.split(r"\s;|;\s", line, maxsplit=1)[0].strip()
+    if not line:
+        return None
+    target = line.split()[0]
+    if target.startswith("file:"):
+        try:
+            target = urlsplit(target).path
+        except ValueError:
+            return None
+    filename = target.rstrip("/").rsplit("/", 1)[-1]
+    if filename.endswith(".whl"):
+        parts = filename[:-4].split("-")
+        if len(parts) >= 2 and parts[0] and parts[1][:1].isdigit():
+            return normalise(parts[0])
+        return None
+    for suffix in _ARCHIVE_SUFFIXES:
+        if filename.endswith(suffix):
+            m = re.match(r"^(.+)-(\d.*)$", filename[: -len(suffix)])
+            return normalise(m.group(1)) if m else None
+    return None
+
+
 def _names_from_requirements(lines: list[str]) -> set[str]:
     out: set[str] = set()
     for raw in lines:
@@ -388,6 +416,11 @@ def _names_from_requirements(lines: list[str]) -> set[str]:
             continue
 
         if not line.startswith(("-", "git+", "http:", "https:", "file:")):
+            archive = _archive_distribution_name(line)
+            if archive:
+                out.add(archive)
+                continue
+            m = _REQ_NAME_RE.match(line)
             m = _REQ_NAME_RE.match(line)
             if m:
                 out.add(normalise(m.group(1)))
@@ -425,12 +458,20 @@ def _names_from_requirements(lines: list[str]) -> set[str]:
                         repo = parts[-1].removesuffix(".git")
                         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", repo):
                             out.add(normalise(repo))
+                elif archive := _archive_distribution_name(url_path):
+                    out.add(archive)
             except ValueError:
                 # Invalid URLs cannot establish a dependency name.
                 pass
             continue
 
-        if line.startswith(("-", "file:")):
+        if line.startswith("file:"):
+            archive = _archive_distribution_name(line)
+            if archive:
+                out.add(archive)
+            continue
+
+        if line.startswith("-"):
             continue
 
         m = _REQ_NAME_RE.match(line)
