@@ -383,7 +383,7 @@ def cmd_trend(args: argparse.Namespace) -> int:
     if not root.is_dir():
         raise UsageError(f"no Claude Code logs in {root}; use Claude Code for a while, then come back")
     print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
-    days, read, skipped = trend.read_logs(root)
+    days, read, skipped = trend.read_logs(root, args.days)
     sys.stdout.write(trend.render(days, read, skipped, color=_use_color(args, sys.stdout)))
     return EXIT_OK
 
@@ -556,6 +556,12 @@ def build_parser() -> argparse.ArgumentParser:
     t.set_defaults(func=cmd_trust, color=None)
 
     g = sub.add_parser("trend", help="has your agent changed? its habits by week and model, from the same logs")
+    g.add_argument(
+        "--days",
+        type=positive_int,
+        default=0,
+        help="how far back to look (default: all logs; compares the last 7 days with earlier, so small values leave nothing to compare)",
+    )
     g.set_defaults(func=cmd_trend, color=None)
 
     b = sub.add_parser("statusline", help="run as Claude Code's status line (reads its JSON on stdin)")

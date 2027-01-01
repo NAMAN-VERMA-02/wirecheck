@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from collections import Counter
+from datetime import date, timedelta
 from itertools import count
 
-from wirecheck import trend
+from wirecheck import cli, trend, trust
 
 _IDS = count()
 
@@ -161,3 +164,41 @@ def test_a_log_that_fails_part_way_is_not_counted(tmp_path, monkeypatch):
 
 def test_no_logs():
     assert "no tool calls" in trend.render({}, 0)
+
+
+def test_read_logs_filters_by_days(tmp_path):
+    today = date.today().isoformat()
+    old_day = (date.today() - timedelta(days=40)).isoformat()
+
+    (tmp_path / "old_mtime.jsonl").write_bytes(b"\n".join(session(edit(), day=old_day)))
+    old_ts = time.time() - 40 * 86400
+    os.utime(tmp_path / "old_mtime.jsonl", (old_ts, old_ts))
+
+    (tmp_path / "old_content.jsonl").write_bytes(b"\n".join(session(edit(), day=old_day)))
+    (tmp_path / "mixed.jsonl").write_bytes(
+        b"\n".join(session(edit(), day=old_day) + session(edit(), day=today))
+    )
+
+    all_days, all_sessions, _ = trend.read_logs(tmp_path)
+    assert (all_sessions, trend._total(all_days.values())["stops"]) == (3, 4)
+
+    recent_days, recent_sessions, skipped = trend.read_logs(tmp_path, days=10)
+    assert (recent_sessions, skipped) == (1, 0)
+    assert trend._total(recent_days.values())["stops"] == 1
+    assert all(day >= (date.today() - timedelta(days=10)).isoformat() for day, *_ in recent_days)
+
+
+def test_cli_trend_days(tmp_path, monkeypatch):
+    seen_days = []
+    monkeypatch.setattr(trust, "log_root", lambda: tmp_path)
+
+    def fake_read_logs(root, days=0):
+        seen_days.append(days)
+        return {}, 0, 0
+
+    monkeypatch.setattr(trend, "read_logs", fake_read_logs)
+
+    assert cli.main(["trend"]) == 0
+    assert cli.main(["trend", "--days", "30"]) == 0
+    assert seen_days == [0, 30]
+    assert cli.main(["trend", "--days", "0"]) != 0
