@@ -641,7 +641,8 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
 
     A step that runs the tests, then hides a failure with `|| true`, `|| :`, `|| exit 0`
     or `; true`, or a new `continue-on-error: true` on that step, turns a red suite green
-    for the job. The workflow file is read as text: wirecheck has no YAML parser.
+    for the job. A recipe or shell script line that does the same turns a red suite green
+    locally. Workflows, recipes and shell scripts are read as text.
     """
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
@@ -658,6 +659,11 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             if recipe
             else set()
         )
+        old_shell_commands = (
+            {_strip_recipe_comment(prev.strip()) for prev in (ctx.changes.base_sources.get(path) or "").splitlines()}
+            if shell
+            else set()
+        )
         for no in sorted(ctx.changes.added_lines[path]):
             if not 1 <= no <= len(lines):
                 continue
@@ -667,10 +673,7 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                 continue
             if shell:
                 command = _strip_recipe_comment(line.strip())
-                if not command or command.startswith("#"):
-                    continue
-                old = ctx.changes.base_sources.get(path) or ""
-                if command in {_strip_recipe_comment(prev.strip()) for prev in old.splitlines()}:
+                if not command or command in old_shell_commands:
                     continue
                 if _runs_tests(command) and _MASKING.search(command):
                     yield finding(
