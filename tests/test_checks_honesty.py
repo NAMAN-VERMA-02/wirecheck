@@ -860,6 +860,28 @@ def test_wc402_duplicate_and_really_new_todo_are_reported(repo):
     assert "add retries" in f.message
 
 
+def test_wc402_do_not_merge_and_remove_before_commit(repo):
+    repo.write(
+        _pay(
+            """
+            DEBUG = True  # remove before commit
+            # Remove before merge
+            # DO NOT MERGE
+            # DO NOT COMMIT
+            # do not merge
+            # do not commit!
+            # do not merge cells with different styles
+            # Do not commit empty transactions
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 6 and all(f.severity.value == "warning" for f in found)
+    messages = " ".join(f.message for f in found)
+    assert "cells with different styles" not in messages
+    assert "empty transactions" not in messages
+
+
 @pytest.mark.parametrize(
     "snippet, expected",
     [

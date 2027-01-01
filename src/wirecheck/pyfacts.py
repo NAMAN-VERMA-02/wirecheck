@@ -189,6 +189,16 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "skipping validation for now",
         re.compile(r"\bskip(?:ping)? validation for now\b(?!-)", re.IGNORECASE),
     ),
+    (
+        "DO NOT MERGE",
+        # "do not merge cells with different styles" is normal prose; only flag
+        # all-caps markers, whole-line comments, or "remove before commit/merge".
+        re.compile(
+            r"\bDO NOT (?:MERGE|COMMIT)\b"
+            rf"|(?im:^[^\w\n]*do not (?:merge|commit)(?={_LINE_END}))"
+            r"|(?i:\bremove before (?:commit|merge)\b)"
+        ),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
