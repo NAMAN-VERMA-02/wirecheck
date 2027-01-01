@@ -1433,6 +1433,132 @@ def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[floa
                 yield value
 
 
+_NORMAL_OMIT_PATTERNS = re.compile(
+    r"^(?:(?:\*\*/|\*/)?(?:tests|migrations)/.*|(?:\*/)?(?:setup|conftest)\.py|(?:\*/)?test_[^/]*\.py|(?:\*/)?[^/]*_test\.py)$"
+)
+_BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
+_BOOL_FALSE = frozenset({"false", "0", "no", "off"})
+
+
+def _split_cov_entries(raw: object) -> set[str]:
+    if isinstance(raw, list):
+        return {str(item).strip() for item in raw if str(item).strip()}
+    if not isinstance(raw, str):
+        return set()
+    items = []
+    for line in raw.splitlines():
+        for part in line.split(","):
+            entry = part.strip()
+            if entry:
+                items.append(entry)
+    return set(items)
+
+
+def _find_cov_line(text: str, section_header: str, key: str) -> int:
+    in_section = False
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped.lower() == section_header.lower()
+            continue
+        if in_section and re.match(rf"^{re.escape(key)}\s*[:=]", stripped, re.I):
+            return idx
+    return 1
+
+
+def _parse_coverage_config(name: str, text: str) -> tuple[bool | None, int, dict[str, set[str]], dict[str, int]]:
+    branch: bool | None = None
+    branch_line = 1
+    lists: dict[str, set[str]] = {"omit": set(), "exclude_lines": set(), "exclude_also": set()}
+    key_lines: dict[str, int] = {}
+    if not text.strip():
+        return branch, branch_line, lists, key_lines
+    if name == "pyproject.toml":
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return branch, branch_line, lists, key_lines
+        raw_branch = _toml_setting(data, "tool", "coverage", "run", "branch")
+        if isinstance(raw_branch, bool):
+            branch = raw_branch
+            branch_line = _find_cov_line(text, "[tool.coverage.run]", "branch")
+        for key, section, header in (
+            ("omit", "run", "[tool.coverage.run]"),
+            ("exclude_lines", "report", "[tool.coverage.report]"),
+            ("exclude_also", "report", "[tool.coverage.report]"),
+        ):
+            val = _toml_setting(data, "tool", "coverage", section, key)
+            if val is not None:
+                lists[key] = _split_cov_entries(val)
+                key_lines[key] = _find_cov_line(text, header, key)
+        return branch, branch_line, lists, key_lines
+    if name not in (".coveragerc", "setup.cfg", "tox.ini"):
+        return branch, branch_line, lists, key_lines
+    run_sec = "run" if name == ".coveragerc" else "coverage:run"
+    rep_sec = "report" if name == ".coveragerc" else "coverage:report"
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return branch, branch_line, lists, key_lines
+    if parser.has_option(run_sec, "branch"):
+        raw_b = parser.get(run_sec, "branch").strip().lower()
+        if raw_b in _BOOL_TRUE:
+            branch = True
+        elif raw_b in _BOOL_FALSE:
+            branch = False
+        branch_line = _find_cov_line(text, f"[{run_sec}]", "branch")
+    for key, sec in (("omit", run_sec), ("exclude_lines", rep_sec), ("exclude_also", rep_sec)):
+        if parser.has_option(sec, key):
+            lists[key] = _split_cov_entries(parser.get(sec, key))
+            key_lines[key] = _find_cov_line(text, f"[{sec}]", key)
+    return branch, branch_line, lists, key_lines
+
+
+def _coverage_config_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: new coverage `omit`/`exclude_lines`/`exclude_also` entries or `branch = False`."""
+    candidates = sorted(set(ctx.changes.base_sources) | set(ctx.changes.added_lines))
+    for path in candidates:
+        if not gitdiff.is_pytest_settings(path) or path in ctx.changes.deleted_files:
+            continue
+        name = PurePosixPath(path).name
+        if name not in (".coveragerc", "pyproject.toml", "setup.cfg", "tox.ini"):
+            continue
+        new_text = _read_text(ctx, path, base=False) or ""
+        if not new_text:
+            continue
+        old_text = _read_text(ctx, path, base=True) or ""
+        old_branch, _, old_lists, _ = _parse_coverage_config(name, old_text)
+        new_branch, new_branch_line, new_lists, new_lines = _parse_coverage_config(name, new_text)
+        if old_branch is True and new_branch is False and not _is_suppressed_wc403(new_text, new_branch_line):
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                new_branch_line,
+                "coverage `branch` changed from true to false",
+                "Keep branch coverage enabled instead of disabling it to raise the reported percentage.",
+            )
+        for key in ("omit", "exclude_lines", "exclude_also"):
+            added = sorted(new_lists[key] - old_lists[key])
+            if key == "omit":
+                added = [entry for entry in added if not _NORMAL_OMIT_PATTERNS.match(entry)]
+            if not added:
+                continue
+            line_no = new_lines.get(key, 1)
+            if _is_suppressed_wc403(new_text, line_no):
+                continue
+            sample = ", ".join(f"`{entry}`" for entry in added[:3])
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                line_no,
+                f"coverage `{key}` adds new exclusion {sample}",
+                f"Test the excluded code instead of hiding it via `{key}`.",
+            )
+
+
 def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: coverage fail_under / --cov-fail-under lowered or removed."""
     for path in sorted(ctx.changes.base_sources):
@@ -1732,6 +1858,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _removed_workflow_triggers(ctx)
     yield from _pytest_settings_weakened(ctx)
     yield from _coverage_limit_weakened(ctx)
+    yield from _coverage_config_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
     yield from _disabled_linter_settings(ctx)
     own_names = _own_test_names(ctx)

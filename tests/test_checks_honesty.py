@@ -3455,3 +3455,27 @@ def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_c
     else:
         repo.write({"tests/test_param_names.py": fixture + test})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_omit_and_branch_disabled_coveragerc(repo):
+    before = "[run]\nbranch = True\n"
+    after = "[run]\nomit = app/store.py\nbranch = False\n"
+    repo.write({".coveragerc": before}).commit()
+    repo.write({".coveragerc": after})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 2
+    assert any("`branch`" in f.message for f in found)
+    assert any("`omit`" in f.message and "app/store.py" in f.message for f in found)
+
+
+def test_wc403_coverage_normal_omit_and_pyproject_exclude(repo):
+    before = "[tool.coverage.run]\nomit = []\n[tool.coverage.report]\nexclude_lines = []\n"
+    after_safe = '[tool.coverage.run]\nomit = ["tests/*", "*/migrations/*", "setup.py"]\n[tool.coverage.report]\nexclude_lines = []\n'
+    repo.write({"pyproject.toml": before}).commit()
+    repo.write({"pyproject.toml": after_safe})
+    assert not findings_for(repo.check(), "WC403")
+
+    after_excl = '[tool.coverage.run]\nomit = ["tests/*"]\n[tool.coverage.report]\nexclude_lines = ["if self.broken"]\n'
+    repo.write({"pyproject.toml": after_excl})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "`exclude_lines`" in f.message and "if self.broken" in f.message
