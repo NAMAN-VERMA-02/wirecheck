@@ -2653,6 +2653,49 @@ def test_wc403_recipe_inline_comment_is_quiet(repo, path):
 
 
 @pytest.mark.parametrize(
+    "command",
+    ["pytest || true", "pytest -q || :", "python -m pytest || exit 0", "pytest ; true"],
+)
+def test_wc403_masked_shell_script_is_reported(repo, command):
+    repo.write({"scripts/test.sh": "#!/bin/sh\nset -e\n"}).commit()
+    repo.write({"scripts/test.sh": f"#!/bin/sh\nset -e\n{command}\n"})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert (f.path, f.line, f.severity.value) == ("scripts/test.sh", 3, "warning")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -q",
+        "pytest -q && echo done",
+        "# pytest || true",
+        "echo 'pytest || true'",
+        "ruff check . || true",
+        "pytest || echo failed",
+    ],
+)
+def test_wc403_ordinary_shell_script_is_quiet(repo, command):
+    repo.write({"scripts/test.sh": f"#!/bin/sh\n{command}\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_existing_masked_shell_line_is_quiet(repo):
+    repo.write({"scripts/test.sh": "#!/bin/sh\npytest || true\n"}).commit()
+    repo.write({"scripts/test.sh": "#!/bin/sh\necho start\npytest || true\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_excluded_shell_script_is_quiet(repo):
+    repo.write(
+        {
+            ".wirecheck.toml": 'exclude = ["vendor/*"]\n',
+            "vendor/test.sh": "pytest || true\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
     ("old_paths", "new_paths", "test_file", "expected"),
     [
         ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/integration/test_api.py", True),

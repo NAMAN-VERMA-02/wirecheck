@@ -645,9 +645,10 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     """
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
-        if recipe and ctx.config.is_excluded(path):
+        shell = gitdiff.is_shell_script(path)
+        if (recipe or shell) and ctx.config.is_excluded(path):
             continue
-        if not recipe and not _WORKFLOW_PATH.match(path):
+        if not recipe and not shell and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
@@ -663,6 +664,23 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             line = lines[no - 1]
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
+            if shell:
+                command = _strip_recipe_comment(line.strip())
+                if not command or command.startswith("#"):
+                    continue
+                old = ctx.changes.base_sources.get(path) or ""
+                if command in {_strip_recipe_comment(prev.strip()) for prev in old.splitlines()}:
+                    continue
+                if _runs_tests(command) and _MASKING.search(command):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this shell script runs the tests but ends with a command that reports success either way",
+                        "Drop the `|| true` so a failing test fails the script.",
+                    )
                 continue
             if recipe:
                 if not line[:1].isspace():

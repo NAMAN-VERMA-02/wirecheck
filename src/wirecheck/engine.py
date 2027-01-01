@@ -304,10 +304,15 @@ def run_check(
         for f in conflict_findings:
             f.severity = cfg.severity.get(f.rule, f.severity)
 
-    # Workflow and pytest config files are read as text by WC403, so their added lines stay in the change set.
+    # Workflow, recipe, shell script and pytest config files are read as text by WC403,
+    # so their added lines stay in the change set.
     def kept(p: str) -> bool:
         return (
-            gitdiff.has_code(p) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p) or gitdiff.is_recipe_file(p)
+            gitdiff.has_code(p)
+            or gitdiff.is_workflow(p)
+            or gitdiff.is_pytest_settings(p)
+            or gitdiff.is_recipe_file(p)
+            or gitdiff.is_shell_script(p)
         )
 
     removed_workflows = {
