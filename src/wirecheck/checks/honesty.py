@@ -636,22 +636,95 @@ def _strip_recipe_comment(command: str) -> str:
     return command
 
 
+_TOX_SECTION = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+_TOX_OPTION = re.compile(r"^([^\s=:#;][^=:]*?)\s*[=:]\s*(.*)$")
+_TOX_COMMANDS_KEYS = frozenset({"commands", "commands_pre", "commands_post"})
+_TOX_IGNORE_OUTCOME_TRUE = re.compile(r"^\s*ignore_outcome\s*[=:]\s*true\s*(?:[#;].*)?$", re.IGNORECASE)
+
+
+def _is_tox_testenv(section: str) -> bool:
+    name = section.strip().lower()
+    return name == "testenv" or name.startswith("testenv:")
+
+
+def _strip_tox_command(raw: str) -> tuple[bool, str]:
+    """Return (has_leading_dash, command) for a tox command line."""
+    command = _strip_recipe_comment(raw).strip()
+    if command.startswith("-"):
+        return True, command[1:].lstrip()
+    return False, command
+
+
+def _parse_tox_testenvs(lines: list[str]) -> tuple[dict[int, str], dict[int, str], dict[str, list[str]]]:
+    """Parse tox.ini into (command_lines, section_of, section_commands) for testenv sections."""
+    command_lines: dict[int, str] = {}
+    section_of: dict[int, str] = {}
+    section_commands: dict[str, list[str]] = {}
+    section: str | None = None
+    in_commands = False
+
+    for no, line in enumerate(lines, 1):
+        sec_match = _TOX_SECTION.match(line)
+        if sec_match:
+            sec_name = sec_match.group(1).strip().lower()
+            section = sec_name if _is_tox_testenv(sec_name) else None
+            in_commands = False
+            continue
+        if section is None:
+            continue
+        section_of[no] = section
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if line[:1].isspace():
+            if in_commands:
+                command_lines[no] = stripped
+                _, cmd = _strip_tox_command(stripped)
+                if cmd:
+                    section_commands.setdefault(section, []).append(cmd)
+            continue
+        in_commands = False
+        opt_match = _TOX_OPTION.match(line)
+        if opt_match and opt_match.group(1).strip().lower() in _TOX_COMMANDS_KEYS:
+            in_commands = True
+            section_commands.setdefault(section, [])
+            value = opt_match.group(2).strip()
+            if value:
+                command_lines[no] = value
+                _, cmd = _strip_tox_command(value)
+                if cmd:
+                    section_commands[section].append(cmd)
+
+    return command_lines, section_of, section_commands
+
+
+def _tox_section_runs_tests(section: str, section_commands: dict[str, list[str]]) -> bool:
+    cmds = section_commands.get(section)
+    if cmds is None and section != "testenv":
+        cmds = section_commands.get("testenv")
+    return bool(cmds) and any(_runs_tests(cmd) for cmd in cmds)
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: a CI step that runs the tests and can no longer fail.
+    """WC403: a CI step, recipe, or tox env that runs the tests and can no longer fail.
 
     A step that runs the tests, then hides a failure with `|| true`, `|| :`, `|| exit 0`
     or `; true`, or a new `continue-on-error: true` on that step, turns a red suite green
-    for the job. The workflow file is read as text: wirecheck has no YAML parser.
+    for the job. In `tox.ini`, a leading `-` on a test command or `ignore_outcome = true`
+    in a test environment has the same effect. The files are read as text: wirecheck has
+    no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
-        if recipe and ctx.config.is_excluded(path):
+        tox = PurePosixPath(path).name.lower() == "tox.ini"
+        if (recipe or tox) and ctx.config.is_excluded(path):
             continue
-        if not recipe and not _WORKFLOW_PATH.match(path):
+        if not recipe and not tox and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        tox_commands, tox_sections, tox_section_commands = _parse_tox_testenvs(lines) if tox else ({}, {}, {})
         old_recipe_lines = (
             {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
             if recipe
@@ -663,6 +736,35 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             line = lines[no - 1]
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
+            if tox:
+                if (raw := tox_commands.get(no)) is not None:
+                    has_dash, command = _strip_tox_command(raw)
+                    if has_dash and _runs_tests(command):
+                        yield finding(
+                            "WC403",
+                            Severity.WARNING,
+                            path,
+                            no,
+                            "this tox command runs the tests with `-`, hiding test failures",
+                            "Remove the leading `-` so failing tests fail the tox environment.",
+                        )
+                elif (
+                    (sec := tox_sections.get(no)) is not None
+                    and _TOX_IGNORE_OUTCOME_TRUE.match(line)
+                    and _tox_section_runs_tests(sec, tox_section_commands)
+                ):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        (
+                            "this tox environment runs the tests but `ignore_outcome = true`"
+                            " keeps failures from failing it"
+                        ),
+                        "Remove `ignore_outcome = true` so failing tests fail the tox environment.",
+                    )
                 continue
             if recipe:
                 if not line[:1].isspace():

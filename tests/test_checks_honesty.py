@@ -2653,6 +2653,64 @@ def test_wc403_recipe_inline_comment_is_quiet(repo, path):
 
 
 @pytest.mark.parametrize(
+    ("before", "after", "line"),
+    [
+        (
+            "[testenv]\ncommands = pytest\n",
+            "[testenv]\ncommands = - pytest\n",
+            2,
+        ),
+        (
+            "[testenv]\ncommands = pytest\n",
+            "[testenv]\ncommands = -pytest\n",
+            2,
+        ),
+        (
+            "[testenv]\ncommands =\n    ruff check .\n    pytest\n",
+            "[testenv]\ncommands =\n    ruff check .\n    - pytest\n",
+            4,
+        ),
+        (
+            "[testenv]\ncommands = pytest\n",
+            "[testenv]\ncommands = pytest\nignore_outcome = true\n",
+            3,
+        ),
+        (
+            "[testenv]\ncommands = pytest\n\n[testenv:py312]\n",
+            "[testenv]\ncommands = pytest\n\n[testenv:py312]\nignore_outcome = true\n",
+            5,
+        ),
+    ],
+)
+def test_wc403_masked_tox_is_reported(repo, before, after, line):
+    repo.write({"tox.ini": before}).commit()
+    repo.write({"tox.ini": after})
+
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == "tox.ini"
+    assert f.line == line
+    assert f.severity == "warning"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[testenv]\ncommands = pytest\n",
+        "[testenv]\ncommands = pytest -q\n",
+        "[testenv]\ncommands = - ruff check .\n",
+        "[testenv:lint]\ncommands = ruff check .\nignore_outcome = true\n",
+        "[testenv]\ncommands = pytest\nignore_outcome = false\n",
+        "[testenv]\ncommands = pytest  # - pytest\n",
+        "[testenv]\ncommands =\n    # - pytest\n    pytest\n",
+        "[testenv]\ncommands = - pytest  # wirecheck: ignore[WC403]\n",
+    ],
+)
+def test_wc403_ordinary_tox_is_quiet(repo, content):
+    repo.write({"tox.ini": content})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize(
     ("old_paths", "new_paths", "test_file", "expected"),
     [
         ('["custom_tests"]', '["custom_tests/unit"]', "custom_tests/integration/test_api.py", True),
