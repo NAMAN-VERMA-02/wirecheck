@@ -677,6 +677,22 @@ def _is_stub_text(text: str, bare_tag: bool = True) -> bool:
     return bool(_STUB_TEXT_RE.search(text)) and not _HTTP_501_RE.search(text)
 
 
+def _call_string_text(call: ast.Call) -> str:
+    """Plain string arguments of a call, joined; empty when any argument is not a plain string."""
+    parts: list[str] = []
+    for arg in call.args:
+        text = _str_literal(arg)
+        if not text:
+            return ""
+        parts.append(text)
+    for kw in call.keywords:
+        text = _str_literal(kw.value)
+        if not text:
+            return ""
+        parts.append(text)
+    return " ".join(parts)
+
+
 def _print_stub_text(call: ast.Call) -> str:
     if dotted(call.func) not in ("print", "builtins.print") or not call.args:
         return ""
@@ -710,10 +726,17 @@ def stub_kind(node: FunctionNode) -> str:
         # `raise NotImplemented` is the same placeholder with a mistake in it (it raises a TypeError)
         if name in ("NotImplemented", "builtins.NotImplemented"):
             return "not-implemented-constant"
+        if isinstance(stmt.exc, ast.Call) and _is_stub_text(_call_string_text(stmt.exc)):
+            return "raise-stub"
     if isinstance(stmt, ast.Return) and _is_stub_text(_str_literal(stmt.value), bare_tag=False):
         return "return-stub"
-    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and _is_stub_text(_print_stub_text(stmt.value)):
-        return "print-stub"
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        if _is_stub_text(_print_stub_text(stmt.value)):
+            return "print-stub"
+        if dotted(stmt.value.func) in ("sys.exit", "exit", "builtins.exit") and _is_stub_text(
+            _call_string_text(stmt.value)
+        ):
+            return "exit-stub"
     if (
         isinstance(stmt, ast.Assert)
         and isinstance(stmt.test, ast.Constant)

@@ -90,6 +90,8 @@ def test_wc401_reports_other_stubs_in_an_alembic_revision(repo):
         ('assert False, "TODO"', "error"),
         ('assert False, "not implemented"', "error"),
         ("# TODO: call the gateway\n    pass", "error"),
+        ('raise Exception("Not implemented")', "error"),
+        ('raise RuntimeError("TODO: implement")', "error"),
         ("pass", "warning"),
         ("...", "warning"),
         ("'''Refund an order.'''", "warning"),
@@ -148,6 +150,36 @@ def test_wc401_reports_pass_in_type_checking_else(repo):
     )
     (f,) = findings_for(repo.check(), "WC401")
     assert "helper" in f.message and "`pass`" in f.message
+
+
+def test_wc401_sys_exit_with_not_implemented_text(repo):
+    repo.write(
+        _pay(
+            """
+            import sys
+
+
+            def stop():
+                sys.exit("not implemented")
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "stop" in f.message and "`sys.exit`" in f.message and f.severity.value == "error"
+
+
+def test_wc401_silent_for_normal_raise_after_a_check(repo):
+    repo.write(
+        _pay(
+            """
+            def render(doc, fmt):
+                if fmt != "text":
+                    raise ValueError("format not implemented by this printer")
+                return doc
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
 
 
 def test_wc401_silent_for_normal_messages_and_http_501(repo):

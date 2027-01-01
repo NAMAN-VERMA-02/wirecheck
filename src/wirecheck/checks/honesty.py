@@ -169,8 +169,18 @@ _STUB_BODIES = {
     "return-stub": "a `return` saying it is not implemented",
     "print-stub": "a `print` saying it is not implemented",
     "assert-stub": "`assert False` saying it is not implemented",
+    "raise-stub": "a `raise` saying it is not implemented",
+    "exit-stub": "`sys.exit` saying it is not implemented",
 }
-_SEVERE_STUBS = {"not-implemented", "not-implemented-constant", "return-stub", "print-stub", "assert-stub"}
+_SEVERE_STUBS = {
+    "not-implemented",
+    "not-implemented-constant",
+    "return-stub",
+    "print-stub",
+    "assert-stub",
+    "raise-stub",
+    "exit-stub",
+}
 
 
 def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
