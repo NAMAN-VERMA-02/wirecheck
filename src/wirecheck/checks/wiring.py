@@ -120,14 +120,34 @@ _KNOWN_ROUTER_CONSTRUCTORS = frozenset(
 )
 _KNOWN_ROUTER_NAMES = frozenset({"app", "router", "bp", "blueprint", "api"})
 _HTTP_DECORATOR_METHODS = frozenset({"get", "post", "put", "delete", "patch", "options", "head", "route"})
+# FastAPI keywords that describe the operation or its response. They do not
+# change which request matches the route, so duplicates still count.
+_IGNORED_ROUTE_KEYWORDS = frozenset(
+    {
+        "tags",
+        "response_model",
+        "status_code",
+        "summary",
+        "description",
+        "name",
+        "dependencies",
+        "deprecated",
+        "include_in_schema",
+    }
+)
 
 
 def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str] | None:
     """Return normalized HTTP methods for a route decorator, or None if uncomparable."""
     import ast
 
+    methods: frozenset[str] | None = None
     for kw in keywords:
+        if kw.arg in _IGNORED_ROUTE_KEYWORDS:
+            continue
         if kw.arg != "methods":
+            # Anything else (Flask host/subdomain/defaults/websocket, an
+            # unknown keyword, **kwargs) may change matching: stay silent.
             return None
         if not isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
             return None
@@ -136,7 +156,11 @@ def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str
             if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
                 return None
             items.append(elt.value.upper())
-        return frozenset(items) if items else None
+        if not items:
+            return None
+        methods = frozenset(items)
+    if methods is not None:
+        return methods
     if method == "route":
         return frozenset({"GET"})
     return frozenset({method.upper()})
