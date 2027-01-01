@@ -869,6 +869,14 @@ def test_wc402_duplicate_and_really_new_todo_are_reported(repo):
         ("import pudb; pudb.set_trace()", "pudb.set_trace()"),
         ("import pdb as p; p.set_trace()", "pdb.set_trace()"),
         ("from pdb import set_trace; set_trace()", "pdb.set_trace()"),
+        ("import pdb; pdb.post_mortem()", "pdb.post_mortem()"),
+        ("import code; code.interact(local=locals())", "code.interact()"),
+        ("import IPython; IPython.embed()", "IPython.embed()"),
+        ("import pytest; pytest.set_trace()", "pytest.set_trace()"),
+        ("import remote_pdb; remote_pdb.set_trace()", "remote_pdb.set_trace()"),
+        ("from celery.contrib import rdb; rdb.set_trace()", "celery.contrib.rdb.set_trace()"),
+        ("from code import interact; interact(local=locals())", "code.interact()"),
+        ("from IPython import embed; embed()", "IPython.embed()"),
     ],
 )
 def test_wc402_debugger_calls_reported(repo, snippet, expected):
@@ -947,6 +955,39 @@ def test_wc402_shadowed_breakpoint_and_custom_set_trace_stay_silent(repo):
                 tracer.set_trace()
             """
         )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_calls_require_matching_import(repo):
+    repo.write(
+        _pay(
+            """
+            from app import code as app_code
+
+
+            def refund(code):
+                code.interact()
+                app_code.interact()
+                rdb.set_trace()
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
+def test_wc402_debugger_calls_silent_under_main_guard(repo):
+    repo.write(
+        {
+            "app/shell.py": dedent(
+                """
+                import code
+
+                if __name__ == "__main__":
+                    code.interact(local=locals())
+                """
+            ).lstrip()
+        }
     )
     assert not findings_for(repo.check(), "WC402")
 

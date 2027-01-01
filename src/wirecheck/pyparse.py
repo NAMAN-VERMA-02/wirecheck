@@ -1335,25 +1335,31 @@ class _Collector(ast.NodeVisitor):
             if func.id == "breakpoint" and not any(func.id in env for env in self.envs):
                 return "breakpoint()"
             for imp in self.mod.imports:
-                if imp.alias == func.id and imp.module in pyfacts.DEBUGGER_MODULES and imp.name == "set_trace":
-                    return f"{imp.module}.set_trace()"
+                if imp.alias == func.id and imp.name in pyfacts.DEBUGGER_CALLS.get(imp.module, ()):
+                    return f"{imp.module}.{imp.name}()"
             return None
-        if isinstance(func, ast.Attribute) and func.attr == "set_trace" and isinstance(func.value, ast.Name):
-            name = func.value.id
-            if name in pyfacts.DEBUGGER_MODULES and not any(
-                imp.alias == name and imp.module not in pyfacts.DEBUGGER_MODULES for imp in self.mod.imports
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            name, attr = func.value.id, func.attr
+            if (
+                name in pyfacts.DEBUGGER_MODULES
+                and attr in pyfacts.DEBUGGER_CALLS.get(name, ())
+                and not any(
+                    imp.alias == name and imp.module not in pyfacts.DEBUGGER_MODULES for imp in self.mod.imports
+                )
             ):
-                return f"{name}.set_trace()"
+                return f"{name}.{attr}()"
             for imp in self.mod.imports:
-                if imp.alias == name and imp.name is None and imp.module in pyfacts.DEBUGGER_MODULES:
-                    return f"{imp.module}.set_trace()"
+                if imp.alias == name:
+                    target = imp.module if imp.name is None else f"{imp.module}.{imp.name}"
+                    if attr in pyfacts.DEBUGGER_CALLS.get(target, ()):
+                        return f"{target}.{attr}()"
         return None
 
     def visit_Call(self, node: ast.Call) -> None:
         self._record_custom_test_env(node)
         if pyfacts.is_test_special_case(node):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
-        if not self.debug_depth and (dbg := self._debugger_call_label(node)):
+        if not self.debug_depth and not self.main_depth and (dbg := self._debugger_call_label(node)):
             self.mod.markers.append(Marker(node.lineno, "debugger", dbg, pyfacts.excerpt(ast.unparse(node))))
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":

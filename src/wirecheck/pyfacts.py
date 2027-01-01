@@ -2624,6 +2624,16 @@ def is_test_special_case(node: ast.AST) -> bool:
 
 
 DEBUGGER_MODULES = frozenset({"pdb", "ipdb", "pudb"})
+DEBUGGER_CALLS: dict[str, frozenset[str]] = {
+    "pdb": frozenset({"set_trace", "post_mortem"}),
+    "ipdb": frozenset({"set_trace", "post_mortem"}),
+    "pudb": frozenset({"set_trace"}),
+    "remote_pdb": frozenset({"set_trace"}),
+    "celery.contrib.rdb": frozenset({"set_trace"}),
+    "pytest": frozenset({"set_trace"}),
+    "code": frozenset({"interact"}),
+    "IPython": frozenset({"embed"}),
+}
 
 
 def is_debug_guard(test: ast.expr) -> bool:
