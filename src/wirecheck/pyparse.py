@@ -615,6 +615,9 @@ class _Collector(ast.NodeVisitor):
             previous = self.mod.symbols.get(qual)
             if previous is not None and previous.kind in ("function", "method") and previous.call_result != result:
                 result = ""  # `if ...: async def load() / else: def load()`: either one may be the one that runs
+            kind = pyfacts.return_kind(node)
+            if previous is not None and previous.kind in ("function", "method") and previous.return_kind != kind:
+                kind = ""
 
             self.mod.symbols[qual] = Symbol(
                 name=node.name,
@@ -637,6 +640,7 @@ class _Collector(ast.NodeVisitor):
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=result,
+                return_kind=kind,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 returns_plain_value=(
                     qual not in self.mod.symbols and not self.type_checking_depth and pyfacts.returns_plain_value(node)
@@ -855,6 +859,7 @@ class _Collector(ast.NodeVisitor):
                 if t.id in self.mod.symbols:
                     self.mod.symbols[t.id].is_generator = False  # `f = wrap(f)`
                     self.mod.symbols[t.id].call_result = ""
+                    self.mod.symbols[t.id].return_kind = ""
                 self.mod.symbols.setdefault(
                     t.id,
                     Symbol(

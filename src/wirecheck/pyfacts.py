@@ -509,6 +509,55 @@ def returns_only_none(node: FunctionNode) -> bool:
     )
 
 
+_EXIT_NAMES = ("exit", "_exit", "abort", "fail", "die")
+
+
+def _always_leaves(body: list[ast.stmt]) -> bool:
+    """No way through `body` reaches its end: each one returns, raises or loops for ever."""
+    match body[-1] if body else None:
+        case ast.Return() | ast.Raise():
+            return True
+        case ast.If(body=then, orelse=other):
+            return _always_leaves(then) and _always_leaves(other)
+        case ast.Try(body=tried, handlers=handlers, orelse=other, finalbody=final):
+            if final and _always_leaves(final):
+                return True
+            return _always_leaves(other or tried) and all(_always_leaves(h.body) for h in handlers)
+        case ast.Match(cases=cases):
+            last = cases[-1]
+            complete = isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None and last.guard is None
+            return complete and all(_always_leaves(c.body) for c in cases)
+        case ast.While(test=ast.Constant(value=test), body=loop) if test:
+            return not any(isinstance(n, ast.Break) for n in _walk_own(loop))
+    return False
+
+
+def _may_end_the_program(body: list[ast.stmt]) -> bool:
+    """The last step calls something like `sys.exit`, so the function may never give a result."""
+    match body[-1] if body else None:
+        case ast.Expr(value=ast.Call(func=func)):
+            name = dotted(func).rsplit(".", 1)[-1]
+            return name in _EXIT_NAMES or name.lstrip("_").startswith("raise")
+        case ast.If(body=then, orelse=other):
+            return _may_end_the_program(then) or _may_end_the_program(other)
+    return False
+
+
+def return_kind(node: FunctionNode) -> str:
+    """`Symbol.return_kind` of a plain function; async functions, generators and placeholders are ""."""
+    if isinstance(node, ast.AsyncFunctionDef) or stub_kind(node) or is_generator(node):
+        return ""
+    returns = [sub for sub in _walk_own(node.body) if isinstance(sub, ast.Return)]
+    given = [sub.value is not None and not _is_none(sub.value) for sub in returns]
+    if given and all(given):
+        return "value" if _always_leaves(node.body) else ""
+    if any(given) or (not returns and _always_leaves(node.body)) or _may_end_the_program(node.body):
+        return ""
+    if node.returns is not None and dotted(node.returns).rsplit(".", 1)[-1] in ("NoReturn", "Never"):
+        return ""
+    return "none"
+
+
 def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
     """`id(call)` -> all (use kind, line) pairs for direct and simply stored calls."""
     bindings: dict[tuple[int, str], list[ast.Call]] = {}

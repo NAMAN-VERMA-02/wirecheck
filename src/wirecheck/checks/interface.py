@@ -1560,6 +1560,75 @@ def _generator_callers(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _lost_return_values(ctx: CheckContext) -> dict[str, Symbol]:
+    """fq -> new symbol of every function that always returned a value before and never does now."""
+    out: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if old is None or old.kind not in ("function", "method"):
+                continue
+            if old.return_kind != "value" or sym.return_kind != "none":
+                continue
+            # Any other decorator may give the caller something else than what the body returns.
+            if {*old.decorators, *sym.decorators} <= {"staticmethod", "classmethod"}:
+                out[f"{m.name}.{qual}"] = sym
+    return out
+
+
+_NONE_USES = {
+    "len()": "passes it to `len()`",
+    "[...]": "subscripts it",
+    "subscript": "subscripts it",
+    "attribute": "reads an attribute of it",
+    "iteration": "iterates over it",
+}
+
+
+def _lost_return_callers(ctx: CheckContext) -> Iterator[Finding]:
+    """Old calls that use the result of a function which no longer returns one."""
+    changed = _lost_return_values(ctx)
+    if not changed:
+        return
+    idx = ctx.index
+    wanted = {sym.name for sym in changed.values()}
+    for m in idx.every_module():
+        if m.parse_error or m.is_test:  # a test may patch the function, and fails by itself if not
+            continue
+        for call, target, cls in _calls_of(ctx, m, wanted):
+            sym = changed.get(target.fq)
+            if sym is None or call.expects_error or ctx.is_new_line(m, call.line):
+                continue
+            if sym.name in idx.foreign_attr_stores:
+                continue  # it may be replaced from outside
+            if target.is_method:
+                owner = target.fq.rpartition(".")[0]
+                if _known_dispatch_owner(idx, cls or owner, sym.name, _METHOD_KINDS) != owner:
+                    continue
+            uses = [(call.sequence_use, call.line)] if call.sequence_use else []
+            # A newly written use of a plain `None` function is already a WC201 finding.
+            uses += [
+                (kind, line)
+                for kind, line in call.none_result_uses
+                if not (sym.returns_only_none and ctx.is_new_line(m, line))
+            ]
+            if not uses:
+                continue
+            kind, line = uses[0]
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                line,
+                f"`{target.label}` no longer returns a value ({sym.path}:{sym.line}), but this code {_NONE_USES[kind]}",
+                f"Return the value from `{target.label}` again, or change this caller.",
+                target.fq,
+            )
+
+
 def _abstract_methods(m: Module, cls: str) -> dict[str, Symbol]:
     return {
         sym.name: sym
@@ -1708,13 +1777,14 @@ def _broken_abstract_constructors(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: callers broken by a new signature, a property/method change, a lost context manager, or a
-    function that became or stopped being async or became a generator."""
+    """WC202: callers broken by a new signature, a property/method change, a lost context manager or return value,
+    or a function that became or stopped being async or became a generator."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
     yield from _async_callers(ctx)
     yield from _lost_context_manager_uses(ctx)
     yield from _generator_callers(ctx)
+    yield from _lost_return_callers(ctx)
     yield from _broken_abstract_constructors(ctx)
     changed = _changed_signatures(ctx)
     if not changed:

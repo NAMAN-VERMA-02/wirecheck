@@ -3290,3 +3290,77 @@ def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, 
 )
 def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
     assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)
+
+
+_OLD_LOAD = "def load():\n    rows = read()\n    return rows\n"
+_NEW_LOAD = "def load():\n    rows = read()\n"
+
+
+def _lost_return_findings(tmp_path, caller, old=_OLD_LOAD, new=_NEW_LOAD, path="app/report.py"):
+    head = "from app.store import load\n\n\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": old, path: head + caller}).commit()
+    repo.write({"app/store.py": new})
+    return [f for f in findings_for(repo.check(), "WC202") if "no longer returns" in f.message]
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "total = len(load())\n",
+        "first = load()[0]\n",
+        "name = load().name\n",
+        "for row in load():\n    print(row)\n",
+        "def report():\n    rows = load()\n    rows.sort()\n",
+    ],
+)
+def test_wc202_result_used_after_the_return_is_gone(tmp_path, caller):
+    [found] = _lost_return_findings(tmp_path, caller)
+    assert found.path == "app/report.py" and "app/store.py" in found.message
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "load()\n",
+        "rows = load()\n",
+        "print(load())\n",
+        "def report():\n    return load()\n",
+        "def report():\n    rows = load()\n    if rows:\n        rows.sort()\n",
+        "try:\n    load().sort()\nexcept AttributeError:\n    pass\n",
+    ],
+)
+def test_wc202_result_that_is_not_used_in_a_failing_way(tmp_path, caller):
+    assert not _lost_return_findings(tmp_path, caller)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (_OLD_LOAD, "def load():\n    rows = read()\n    if rows:\n        return rows\n"),
+        ("def load():\n    if ready():\n        return read()\n", _NEW_LOAD),
+        (_OLD_LOAD, "def load():\n    raise RuntimeError\n"),
+        (_OLD_LOAD, "def load():\n    sys.exit(1)\n"),
+        (_OLD_LOAD, "def load():\n    yield 1\n"),
+        (_OLD_LOAD, "async def load():\n    await read()\n"),
+        (_OLD_LOAD, "@wrap\ndef load():\n    read()\n"),
+        (_OLD_LOAD, "def load():\n    ...\n"),
+    ],
+)
+def test_wc202_function_that_may_still_give_something(tmp_path, old, new):
+    assert not _lost_return_findings(tmp_path, "total = len(load())\n", old, new)
+
+
+def test_wc202_lost_return_in_a_test_file(tmp_path):
+    assert not _lost_return_findings(tmp_path, "total = len(load())\n", path="tests/test_report.py")
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "def load():\n    for row in read():\n        print(row)\n    return 1\n",
+        "def load():\n    if ready():\n        return 1\n    else:\n        raise RuntimeError\n",
+        "def load():\n    try:\n        return read()\n    except OSError:\n        return []\n",
+    ],
+)
+def test_wc202_lost_return_with_branches_in_the_old_function(tmp_path, old):
+    assert len(_lost_return_findings(tmp_path, "total = len(load())\n", old)) == 1
