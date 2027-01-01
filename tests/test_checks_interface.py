@@ -483,6 +483,28 @@ def test_wc201_super_init(repo, bases, call, problem):
     assert "Signature:" in f.hint and "app/child.py" in f.hint
 
 
+@pytest.mark.parametrize("allocator", ["", "    def __new__(cls, token):\n        return object.__new__(cls)\n\n"])
+@pytest.mark.parametrize("argument", ["", '"a"'])
+def test_wc201_super_init_with_custom_allocator(repo, allocator, argument):
+    code = (
+        f"class Base:\n{allocator}"
+        "    def __init__(self, name):\n"
+        "        self.name = name\n\n\n"
+        "class Child(Base):\n"
+        "    def __init__(self):\n"
+        f"        super().__init__({argument})\n\n\n"
+        "Child()\n"
+    )
+    repo.write({"app/child.py": code})
+    findings = findings_for(repo.check(), "WC201")
+    if argument:
+        assert findings == []
+    else:
+        (finding,) = findings
+        assert code.splitlines()[finding.line - 1].strip() == "super().__init__()"
+        assert "missing required argument `name`" in finding.message
+
+
 @pytest.mark.parametrize(
     "code",
     [

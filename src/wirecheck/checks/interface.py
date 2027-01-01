@@ -84,8 +84,8 @@ def _module_lambda_target(idx: ProjectIndex, m: Module, name: str, call: CallSit
     return Target(name, spec, False, "call", sym, f"{m.name}.{name}")
 
 
-def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
-    got = idx.constructor_spec(ref.fq)
+def _class_target(idx: ProjectIndex, ref: Ref, *, direct_init: bool = False) -> Target | None:
+    got = idx.constructor_spec(ref.fq, direct_init=direct_init)
     if got is None:
         return None
     spec, mode = got
@@ -156,7 +156,7 @@ def _super_method_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Tar
 
 
 def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
-    """What `super().__init__(...)` runs, when the one base class and its constructor are known."""
+    """What `super().__init__(...)` runs, when the one base class and its initializer are known."""
     name = acc.type_expr.removeprefix("@super:")
     init = m.symbols.get(f"{name}.__init__")
     if init is None or not init.line <= acc.line <= init.end_line:
@@ -165,7 +165,7 @@ def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Targe
     if base is None or not _super_search_known(idx, base, "__init__"):
         return None
     mod, info = idx.class_info(base)  # type: ignore[misc]
-    target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    target = _class_target(idx, Ref("class", base, mod.name, info.name), direct_init=True)
     return replace(target, label=f"{target.label}.__init__") if target is not None else None
 
 
