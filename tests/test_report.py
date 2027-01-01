@@ -126,6 +126,26 @@ def test_sarif_line_zero_becomes_one(tmp_path):
     assert data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
 
 
+def test_sarif_rule_help_uri_matches_docs_rules(tmp_path):
+    docs_dir = Path(__file__).resolve().parents[1] / "docs" / "rules"
+    disk_rules = {p.stem for p in docs_dir.glob("WC*.md")}
+    assert disk_rules == report.RULE_DOC_PAGES
+
+    res = make(
+        tmp_path,
+        [
+            Finding("WC101", Severity.ERROR, "a.py", 1, "bad import"),
+            Finding("WC601", Severity.WARNING, "a.py", 2, "unbacked claim"),
+            Finding("WC999", Severity.INFO, "a.py", 3, "custom"),
+        ],
+    )
+    rules = {r["id"]: r for r in report.to_sarif_obj(res)["runs"][0]["tool"]["driver"]["rules"]}
+    for rid in disk_rules:
+        assert rules[rid]["helpUri"] == f"https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/{rid}.md"
+    for missing in ("WC601", "WC602", "WC999"):
+        assert "helpUri" not in rules[missing]
+
+
 def test_gitlab_code_quality_report(tmp_path):
     data = json.loads(report.render(make(tmp_path), "gitlab"))
     assert len(data) == 3
