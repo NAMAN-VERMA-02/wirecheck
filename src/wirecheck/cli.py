@@ -365,6 +365,9 @@ def cmd_trust(args: argparse.Namespace) -> int:
     print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
     stops, sessions, skipped = trust.read_logs(root, args.days)
     waiting = trust.waiting_here(root, _root(None))
+    if args.format == "json":
+        sys.stdout.write(trust.render_json(stops, sessions, len(waiting), skipped=skipped))
+        return EXIT_OK
     try:
         "█✓".encode(sys.stdout.encoding or "ascii")
         fill = "█"
@@ -553,6 +556,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("trust", help='can you trust "done"? answered from your Claude Code logs (the default command)')
     t.add_argument("--days", type=positive_int, default=30, help="how far back to look (default 30)")
+    t.add_argument("--format", choices=("text", "json"), default="text")
     t.set_defaults(func=cmd_trust, color=None)
 
     g = sub.add_parser("trend", help="has your agent changed? its habits by week and model, from the same logs")
