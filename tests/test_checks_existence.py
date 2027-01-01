@@ -1079,6 +1079,34 @@ def test_wc103_wrong_name_after_a_dotted_import(repo, use, wrong):
     assert "`save`" in f.hint and f.symbol == "app.store.svae"
 
 
+@pytest.mark.parametrize(
+    ("use", "wrong"),
+    [
+        ('from app import store\n\ngetattr(store, "svae")(1)\n', "store.svae"),
+        ('import app.store\n\ngetattr(app.store, "svae")(1)\n', "app.store.svae"),
+    ],
+)
+def test_wc103_getattr_with_missing_module_attribute(repo, use, wrong):
+    repo.write(_STORE).commit()
+    repo.write({"app/api.py": use})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert f.message == f"`{wrong}`: module `app.store` has no `svae`"
+    assert "`save`" in f.hint
+
+
+def test_wc103_getattr_default_known_name_or_variable_stay_silent(repo):
+    repo.write(_STORE).commit()
+    repo.write(
+        {
+            "app/api.py": (
+                'from app import store\n\nNAME = "svae"\n'
+                'getattr(store, "svae", None)\ngetattr(store, "save")(1)\ngetattr(store, NAME)(1)\n'
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC103")
+
+
 def test_wc103_dotted_import_reads_the_longest_module(repo):
     repo.write({"app/db/__init__.py": "", "app/db/store.py": "def save(x):\n    return x\n"}).commit()
     use = "import app.db.store\n\napp.db.store.save(1)\napp.db.store.svae(1)\napp.db.stroe.save(1)\n"

@@ -1434,6 +1434,9 @@ class _Collector(ast.NodeVisitor):
             arg = node.args[1]
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                 self.mod.string_refs.add(arg.value)
+                if fname == "getattr" and len(node.args) == 2 and (base := pyfacts.dotted(node.args[0])):
+                    self.mod.attr_refs.append(AttrRef(base, arg.value, arg.lineno))
+                    self.attr_scopes.append(self.scope)
         shadowed = self._shadowed_imports()
         if (
             not self.file_error_depth
