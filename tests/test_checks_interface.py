@@ -2867,6 +2867,7 @@ def test_wc201_typed_dict_unrelated_get_or_update_still_reports(tmp_path, guard)
     (f,) = findings_for(repo.check(), "WC201")
     assert (f.line, f.message) == (10, "`Movie` has no key `titel`")
 
+
 # WC201: a new call of an `async` function without `await` --------------------------------
 ASYNC_LOAD = "async def load(): ...\n"
 
@@ -2877,6 +2878,7 @@ def _unawaited(tmp_path, models, body, head="import asyncio\nfrom models import 
     r.commit("base")
     r.write({name: head + body + "\n"})
     return [f for f in findings_for(r.check(), "WC201") if "does not await it" in f.message]
+
 
 @pytest.mark.parametrize(
     "body",
@@ -2895,6 +2897,7 @@ def test_wc201_call_of_an_async_function_without_await(tmp_path, body):
     (f,) = _unawaited(tmp_path, ASYNC_LOAD, body)
     assert "`load` is async (models.py:1)" in f.message and "await load(...)" in f.hint
 
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -2911,6 +2914,7 @@ def test_wc201_call_of_an_async_function_without_await(tmp_path, body):
 )
 def test_wc201_coroutine_that_may_still_be_awaited(tmp_path, body):
     assert not _unawaited(tmp_path, ASYNC_LOAD, body)
+
 
 @pytest.mark.parametrize(
     "models",
@@ -2941,6 +2945,7 @@ def test_wc201_async_method_without_await(tmp_path, models, body, count):
     source = "class Cart:\n    async def total(self): return 1\n" + models
     assert len(_unawaited(tmp_path, source, body, "from models import Cart\n")) == count
 
+
 def test_wc201_async_method_without_await_in_its_own_class(tmp_path):
     r = Repo(tmp_path / "own")
     r.write({"models.py": "class Cart:\n    async def total(self): return 1\n"})
@@ -2948,7 +2953,7 @@ def test_wc201_async_method_without_await_in_its_own_class(tmp_path):
     r.write(
         {
             "models.py": "class Cart:\n    async def total(self): return 1\n    async def run(self):\n        self.total()\n"
-            }
+        }
     )
     (f,) = findings_for(r.check(), "WC201")
     assert f.line == 4 and "`Cart.total` is async" in f.message
@@ -2957,6 +2962,7 @@ def test_wc201_async_method_without_await_in_its_own_class(tmp_path):
 def test_wc201_patched_async_function_in_a_test(tmp_path):
     body = "def test_load(monkeypatch):\n    monkeypatch.setattr(models, 'load', lambda: 1)\n    models.load()"
     assert not _unawaited(tmp_path, ASYNC_LOAD, body, "import models\n", "test_main.py")
+
 
 def test_wc201_unawaited_call_reports_only_new_calls(tmp_path):
     r = Repo(tmp_path / "old")

@@ -14,7 +14,14 @@ from itertools import chain
 from pathlib import PurePosixPath
 
 from .. import gitdiff
-from ..index import (_DICT_BASES, _NON_SYMBOL_EXTS, SIGNATURE_PRESERVING_DECORATORS, ProjectIndex, Ref, _signature_trusted)
+from ..index import (
+    _DICT_BASES,
+    _NON_SYMBOL_EXTS,
+    SIGNATURE_PRESERVING_DECORATORS,
+    ProjectIndex,
+    Ref,
+    _signature_trusted,
+)
 from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyfacts import _expects_raise, _walk_own, annotation_type, dotted, local_types, normalise_data_path
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
@@ -1047,6 +1054,7 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
         target.fq,
     )
 
+
 def _unawaited_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: a new call of an `async` function whose coroutine is dropped or used as the result."""
     idx = ctx.index
@@ -1086,6 +1094,7 @@ def _unawaited_calls(ctx: CheckContext) -> Iterator[Finding]:
                 f"Write `await {target.label}(...)`; outside an async function, `asyncio.run({target.label}(...))`.",
                 target.fq,
             )
+
 
 def _async_changes(ctx: CheckContext) -> dict[str, Symbol]:
     """fq of every callable that became async, or stopped being async -> its new symbol."""
