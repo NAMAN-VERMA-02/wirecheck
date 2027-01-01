@@ -406,6 +406,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# not production ready", "not production ready"),
         ("# Not production-ready yet", "not production ready"),
         ("# this is not yet production ready", "not production ready"),
+        ("# DO NOT MERGE", "do not merge"),
+        ("# DO NOT COMMIT", "do not merge"),
+        ("DEBUG = True  # remove before commit", "do not merge"),
+        ("x = 1  # Remove before merge", "do not merge"),
         ("# your code goes here", "your code goes here"),
         ("# Add your code here", "your code goes here"),
         ("# the real call would go here", "real call would go here"),
@@ -462,6 +466,7 @@ def test_give_up_markers(text, label):
         "# your code here runs in a sandbox",
         "# if your code here raises, the hook retries",
         "# skip validation for now-deleted rows",
+        "# do not merge cells with different styles",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):

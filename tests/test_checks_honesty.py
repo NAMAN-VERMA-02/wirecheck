@@ -743,6 +743,36 @@ def test_wc402_give_up_phrases(repo):
     assert len(found) == 2 and all(f.severity.value == "warning" for f in found)
 
 
+def test_wc402_do_not_merge_and_remove_before_commit(repo):
+    repo.write(
+        _pay(
+            """
+            def refund(order):
+                # DO NOT MERGE
+                # DO NOT COMMIT
+                # remove before commit
+                return {"status": "ok"}
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 3
+    assert all(f.severity.value == "warning" for f in found)
+
+
+def test_wc402_do_not_merge_cells_stays_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def refund(order):
+                # do not merge cells with different styles
+                return {"status": "ok"}
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"])}).commit("note")
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"]) + "\n# TODO: add currency\n"})

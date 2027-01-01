@@ -189,6 +189,15 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "skipping validation for now",
         re.compile(r"\bskip(?:ping)? validation for now\b(?!-)", re.IGNORECASE),
     ),
+    (
+        "do not merge",
+        re.compile(
+            r"(?-i:\bDO NOT (?:MERGE|COMMIT)\b)"
+            r"|(?im:^[^\w\n]*(?:do not|don't)\s+(?:merge|commit)[^\w\n]*$)"
+            r"|\bremove before (?:commit|merge)\b",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
