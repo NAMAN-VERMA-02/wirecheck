@@ -972,6 +972,7 @@ def unresolved_uvicorn_targets(ctx: CheckContext) -> Iterator[Finding]:
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
+    yield from unresolved_procfile_targets(ctx)
     yield from unresolved_django_settings_paths(ctx)
     yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
@@ -1087,6 +1088,58 @@ def unresolved_django_settings_paths(ctx: CheckContext) -> Iterator[Finding]:
                 if parent is not None and (ctx.index.root / parent.path).with_name(name).is_dir():
                     continue  # an app without Python files, only with templates or static files
                 yield finding("WC101", Severity.ERROR, mod, line, message, hint, missing)
+
+
+_PROCFILE_PYTHON_RE = re.compile(r"\bpython(?:[0-9.]*)?\s+-m\s+([A-Za-z_][A-Za-z0-9_.]*)")
+_PROCFILE_TARGET_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def unresolved_procfile_targets(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: wrong modules or objects started by new Procfile commands."""
+    idx = ctx.index
+    paths = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(paths):
+        if PurePosixPath(path).name != "Procfile":
+            continue
+        text = ctx.changes.current_sources.get(path)
+        if text is None:
+            try:
+                text = (idx.root / path).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+        for line_no, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#") or ":" not in line:
+                continue
+            if not ctx.changes.is_new_line(path, line_no):
+                continue
+            command = line.partition(":")[2]
+            for m in _PROCFILE_PYTHON_RE.finditer(command):
+                module = m.group(1)
+                if not idx.is_project_module(module) or idx.resolve(module) is not None:
+                    continue
+                parent_name, _, last = module.rpartition(".")
+                parent = idx.resolve(parent_name) if parent_name else None
+                if parent is not None and idx.module_defines(parent, last) is not False:
+                    continue
+                if any(name.startswith(module + ".") for name in idx.modules) or unknowable_module(ctx, module):
+                    continue
+                yield finding(
+                    "WC101",
+                    Severity.ERROR,
+                    path,
+                    line_no,
+                    f"`{module}` is not a module in this project",
+                    did_you_mean(last, _children(ctx, parent_name)) or "Run `wirecheck map` to see the modules.",
+                    module,
+                )
+            for m in _PROCFILE_TARGET_RE.finditer(command):
+                target = f"{m.group(1)}.{m.group(2)}"
+                problem = _missing_patch_target(ctx, target, allow_builtin=False)
+                if problem is None:
+                    continue
+                message, hint, missing = problem
+                yield finding("WC101", Severity.ERROR, path, line_no, message, hint, missing)
 
 
 def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, str, str] | None:

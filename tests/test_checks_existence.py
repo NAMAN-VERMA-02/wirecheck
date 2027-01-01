@@ -65,6 +65,41 @@ def test_wc101_new_script_entry_point(repo, table, target, missing):
     assert "Did you mean" in f.hint
 
 
+def test_wc101_procfile_bad_targets(repo):
+    repo.write(
+        {
+            "app/main.py": "def app(): ...\n",
+            "Procfile": "web: gunicorn app.main:ap\nworker: python -m app.wroker\n",
+        }
+    )
+    found = findings_for(repo.check(), "WC101")
+    assert {f.line for f in found} == {1, 2}
+    assert any("`ap` is not defined in `app.main`" in f.message for f in found)
+    assert any("`app.wroker` is not a module in this project" in f.message for f in found)
+
+
+def test_wc101_procfile_valid_comments_and_external_stay_silent(repo):
+    repo.write(
+        {
+            "app/main.py": "def app(): ...\n",
+            "Procfile": (
+                "# web: gunicorn app.nope:app\n"
+                "web: gunicorn app.main:app\n"
+                "worker: python -m app.main\n"
+                "redis: python -m gunicorn\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_procfile_old_line_stays_silent(repo):
+    repo.write({"app/main.py": "def app(): ...\n", "Procfile": "web: gunicorn app.main:app\n"}).commit("proc")
+    repo.write({"Procfile": "web: gunicorn app.main:app\nworker: python -m app.wroker\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.line == 2 and f.symbol == "app.wroker"
+
+
 def test_wc101_django_settings_wrong_path(repo):
     repo.write(
         {
