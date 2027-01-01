@@ -2862,3 +2862,73 @@ def test_wc105_property_silent_when_unannotated(repo):
         }
     )
     assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_for_async_getter(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    async def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                "    def use(self):\n"
+                "        return self.it.send(None)\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_with_extra_decorator(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "def wrap(fn):\n"
+                "    return fn\n\n"
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    @wrap\n"
+                "    def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                "    def use(self):\n"
+                "        return self.it.other()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "    it = 'text'\n",
+        "    it: str = 'text'\n",
+        "    if True:\n        it = 'text'\n",
+    ],
+    ids=["assign", "ann-assign", "conditional-assign"],
+)
+def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                f"{rebind}\n"
+                "    def use(self):\n"
+                "        return self.it.upper()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")

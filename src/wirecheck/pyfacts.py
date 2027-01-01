@@ -1409,15 +1409,21 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
                 info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
             is_prop_getter = (
-                "property" in decos
-                or "cached_property" in decos
-                or "functools.cached_property" in decos
-                or any(d.endswith(".getter") for d in decos)
+                not isinstance(stmt, ast.AsyncFunctionDef)
+                and len(stmt.decorator_list) == 1
+                and (
+                    decos <= {"property", "cached_property", "functools.cached_property"}
+                    or decos == {f"{stmt.name}.getter"}
+                )
             )
+            is_prop_accessor = len(stmt.decorator_list) == 1 and decos <= {
+                f"{stmt.name}.setter",
+                f"{stmt.name}.deleter",
+            }
             if is_prop_getter:
                 prop_returns.setdefault(stmt.name, set()).add(annotation_type(stmt.returns))
-            elif kind != "property":
-                # A non-property definition shadows any earlier property with this name.
+            elif not is_prop_accessor:
+                # Any non-setter/deleter definition (async property, wrapped property, plain method) drops the type.
                 prop_returns.pop(stmt.name, None)
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
@@ -1425,6 +1431,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 for n in ast.walk(t):
                     if isinstance(n, ast.Name):
                         info.class_attrs.add(n.id)
+                        prop_returns.pop(n.id, None)
                         if n.id == "__slots__":
                             info.instance_attrs.update(_string_elts(stmt.value))
             # `x = attr.ib()` is a field even without an annotation
@@ -1439,6 +1446,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             info.class_attrs.add(name)
+            prop_returns.pop(name, None)
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann in ("ClassVar", "typing.ClassVar"):
                 pass
@@ -1451,15 +1459,22 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
+            prop_returns.pop(stmt.name, None)
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for alias in stmt.names:
-                info.class_attrs.add((alias.asname or alias.name).split(".")[0])
+                bound_name = (alias.asname or alias.name).split(".")[0]
+                info.class_attrs.add(bound_name)
+                prop_returns.pop(bound_name, None)
         else:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                    prop_returns.pop(n.id, None)
                 elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
+                    prop_returns.pop(n.name, None)
+                elif isinstance(n, ast.ClassDef):
+                    prop_returns.pop(n.name, None)
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
