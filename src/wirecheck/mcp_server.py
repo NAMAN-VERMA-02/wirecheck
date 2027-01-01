@@ -302,10 +302,16 @@ def tool_explain(args: dict) -> str:
     rule = args.get("rule")
     if not isinstance(rule, str) or not rule.strip():
         raise ToolError("`rule` is required")
-    from .rules import explain_rule
+    from .cli import UsageError, resolve_rule
+    from .config import RULE_DOCS
 
-    return explain_rule(rule)
-
+    try:
+        return RULE_DOCS.get(
+            resolve_rule(rule),
+            "No detailed explanation is available for this rule yet.",
+        )
+    except UsageError as error:
+        raise ToolError(str(error)) from error
 
 
 TOOL_FUNCS = {

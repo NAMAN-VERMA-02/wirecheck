@@ -94,7 +94,7 @@ def test_handshake_tools_and_calls(client, project):
 
     tools = client.request("tools/list")["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {"wirecheck_check", "wirecheck_context", "wirecheck_contracts", "wirecheck_lookup"}
+    assert names == {"wirecheck_check", "wirecheck_context", "wirecheck_contracts", "wirecheck_lookup", "wirecheck_explain"}
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
 
@@ -168,7 +168,7 @@ def test_modern_per_request_meta(client):
     assert "2026-07-28" in disc["supportedVersions"] and "2025-11-25" in disc["supportedVersions"]
     assert disc["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "wirecheck"
     tools = client.request("tools/list", {"_meta": meta})["result"]
-    assert tools["resultType"] == "complete" and len(tools["tools"]) == 4
+    assert tools["resultType"] == "complete" and len(tools["tools"]) == 5
     bad = client.request("tools/list", {"_meta": {**meta, "io.modelcontextprotocol/protocolVersion": "1900-01-01"}})
     assert bad["error"]["code"] == -32022
     assert bad["error"]["data"]["requested"] == "1900-01-01"
