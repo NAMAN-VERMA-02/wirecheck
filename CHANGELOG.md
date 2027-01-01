@@ -32,6 +32,8 @@
   cases (#407).
 
 **Catches more**
+- WC303 reports a duplicate route even when the decorators carry FastAPI keywords such as `tags` or
+  `status_code`, which do not change which request matches (#618).
 - WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or
   `len(load())` (#254).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).

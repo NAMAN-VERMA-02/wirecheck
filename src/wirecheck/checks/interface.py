@@ -102,8 +102,8 @@ def _module_lambda_target(idx: ProjectIndex, m: Module, name: str, call: CallSit
     return Target(name, spec, False, "call", sym, f"{m.name}.{name}")
 
 
-def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
-    got = idx.constructor_spec(ref.fq)
+def _class_target(idx: ProjectIndex, ref: Ref, *, direct_init: bool = False) -> Target | None:
+    got = idx.constructor_spec(ref.fq, direct_init=direct_init)
     if got is None:
         return None
     spec, mode = got
@@ -174,7 +174,7 @@ def _super_method_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Tar
 
 
 def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
-    """What `super().__init__(...)` runs, when the one base class and its constructor are known."""
+    """What `super().__init__(...)` runs, when the one base class and its initializer are known."""
     name = acc.type_expr.removeprefix("@super:")
     init = m.symbols.get(f"{name}.__init__")
     if init is None or not init.line <= acc.line <= init.end_line:
@@ -183,7 +183,7 @@ def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Targe
     if base is None or not _super_search_known(idx, base, "__init__"):
         return None
     mod, info = idx.class_info(base)  # type: ignore[misc]
-    target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    target = _class_target(idx, Ref("class", base, mod.name, info.name), direct_init=True)
     return replace(target, label=f"{target.label}.__init__") if target is not None else None
 
 
@@ -399,11 +399,123 @@ def _awaits_plain_value(idx: ProjectIndex, m: Module, call: CallSite, target: Ta
     )
 
 
+def _loop_callee(expr: ast.expr) -> str | None:
+    """Dotted name of a simple direct call `f(...)` / `mod.f(...)`, or None."""
+    if not isinstance(expr, ast.Call):
+        return None
+    name = _dotted(expr.func)
+    return name or None
+
+
+def _visit_for_loops(
+    ctx: CheckContext,
+    m: Module,
+    node: ast.AST,
+    local_bound: frozenset[str],
+    tried: bool,
+) -> Iterator[Finding]:
+    idx = ctx.index
+    if isinstance(node, (ast.Try, ast.TryStar)) and any(
+        isinstance(h.type, ast.Name) and h.type.id in {"TypeError", "Exception", "BaseException"} for h in node.handlers
+    ):
+        for stmt in node.body:
+            yield from _visit_for_loops(ctx, m, stmt, local_bound, True)
+        for other in (*node.handlers, *node.orelse, *node.finalbody):
+            yield from _visit_for_loops(ctx, m, other, local_bound, tried)
+        return
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        params = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if node.args.vararg:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.add(node.args.kwarg.arg)
+        body_bound = set(params)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in _walk_own(node.body):
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+                    body_bound.add(sub.id)
+                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    body_bound.add(sub.name)
+        next_bound = local_bound | body_bound
+        for child in ast.iter_child_nodes(node):
+            if child in getattr(node, "decorator_list", ()) or child in getattr(node.args, "defaults", ()):
+                yield from _visit_for_loops(ctx, m, child, local_bound, tried)
+            else:
+                yield from _visit_for_loops(ctx, m, child, next_bound, tried)
+        return
+
+    loop_info: tuple[bool, ast.expr, int] | None = None
+    if isinstance(node, ast.For):
+        loop_info = (False, node.iter, node.lineno)
+    elif isinstance(node, ast.AsyncFor):
+        loop_info = (True, node.iter, node.lineno)
+    elif isinstance(node, ast.comprehension):
+        loop_info = (bool(node.is_async), node.iter, node.iter.lineno)
+
+    if loop_info is not None and not tried:
+        is_async_loop, iter_expr, line = loop_info
+        if ctx.is_new_line(m, line):
+            callee = _loop_callee(iter_expr)
+            if callee is not None and callee.split(".", 1)[0] not in local_bound:
+                target = resolve_name_call(idx, m, callee)
+                sym = target.sym if target is not None else None
+                if (
+                    target is not None
+                    and sym is not None
+                    and sym.kind == "function"
+                    and not sym.decorators
+                    and sym.name not in idx.foreign_attr_stores
+                ):
+                    where = f"{sym.path}:{sym.line}"
+                    if not is_async_loop and sym.is_generator and sym.call_result == "async generator":
+                        yield finding(
+                            "WC201",
+                            Severity.ERROR,
+                            m,
+                            line,
+                            f"`{target.label}(...)` is an async generator; use `async for` instead of `for`",
+                            f"Defined at {where}. Change this loop to `async for` (inside an `async def`).",
+                            target.fq,
+                        )
+                    elif is_async_loop and not sym.is_generator and sym.returns_plain_value:
+                        yield finding(
+                            "WC201",
+                            Severity.ERROR,
+                            m,
+                            line,
+                            f"`{target.label}(...)` returns a plain value, not an async iterable; "
+                            "use `for` instead of `async for`",
+                            f"Defined at {where}. Change this loop to `for`.",
+                            target.fq,
+                        )
+
+    for child in ast.iter_child_nodes(node):
+        yield from _visit_for_loops(ctx, m, child, local_bound, tried)
+
+
+def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `for` over an async generator, or `async for` over a plain sync function (and comprehensions)."""
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.parse_error or m.is_test or m.has_star_import or _uses_module_registry(m):
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if source is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        yield from _visit_for_loops(ctx, m, tree, frozenset(), False)
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: calls to modules, calls with incompatible arguments, or `await` on a plain function."""
+    """WC201: calls to modules, calls with incompatible arguments, `await` on a plain function,
+    or `for`/`async for` on the wrong kind of function."""
     yield from _none_result_misuses(ctx)
     yield from _unawaited_calls(ctx)
     yield from methods_without_self(ctx)
+    yield from _bad_for_loops(ctx)
     for m in ctx.changed_modules():
         yield from _calls_to_modules(ctx, m)
         for call, target in _call_targets(ctx, m):
