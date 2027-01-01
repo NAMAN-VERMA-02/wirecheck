@@ -318,6 +318,32 @@ def test_explain(capsys, monkeypatch):
     assert cli.main(["explain", "WC999"]) == 2
 
 
+def test_explain_accepts_several_rules_and_links_docs(capsys, monkeypatch):
+    from wirecheck import config
+
+    monkeypatch.setattr(
+        config,
+        "ALL_RULES",
+        {"WC101": "unknown-member", "WC102": "unknown-package", "WC601": "unbacked-claim"},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        config,
+        "RULE_DOCS",
+        {"WC101": "First rule.", "WC102": "Second rule.", "WC601": "Claim rule."},
+        raising=False,
+    )
+    assert cli.main(["explain", "WC101", "WC102", "unbacked-claim"]) == 0
+    out = capsys.readouterr().out
+    assert "WC101 unknown-member" in out and "WC102 unknown-package" in out
+    title = "WC102 unknown-package"
+    assert f"{title}\n{'-' * len(title)}\nSecond rule." in out
+    assert "\n\nWC102 unknown-package" in out  # an empty line between the rules
+    assert "docs/rules/WC101.md" in out and "docs/rules/WC102.md" in out
+    assert "WC601.md" not in out
+    assert cli.main(["explain", "WC101", "WC999"]) == 2
+
+
 def test_context_map_contracts(project, capsys):
     assert cli.main(["context", "run things", "--root", str(project), "--budget", "300"]) == 0
     out = capsys.readouterr().out

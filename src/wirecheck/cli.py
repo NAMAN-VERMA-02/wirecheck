@@ -318,11 +318,21 @@ def _typescript_skip_note() -> str:
     return "TypeScript and JavaScript files were skipped: install wirecheck[typescript] to parse them."
 
 
+_RULE_DOC_URL = "https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules"
+_DOCUMENTED_RULE_IDS = frozenset(
+    [f"WC10{i}" for i in range(6)]
+    + [f"WC20{i}" for i in range(1, 4)]
+    + [f"WC30{i}" for i in range(1, 8)]
+    + [f"WC40{i}" for i in range(1, 5)]
+    + [f"WC50{i}" for i in range(1, 8)]
+)
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     from .report import rule_docs, rule_names
 
     names = rule_names()
-    if args.rule is None or args.list_rules:
+    if not args.rule or args.list_rules:
         from .config import DEFAULT_OFF, DEFAULT_SEVERITY
 
         width = max(map(len, names.values()), default=4)
@@ -337,18 +347,27 @@ def cmd_explain(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     docs = rule_docs()
-    key = args.rule.strip()
-    rid = key.upper()
-    if rid not in names and rid not in docs:
-        by_name = {v: k for k, v in names.items()}
-        rid = by_name.get(key.lower(), rid)
-    if rid not in names and rid not in docs:
-        known = ", ".join(sorted(names)) or "none"
-        raise UsageError(f"unknown rule {args.rule!r}; known rules: {known}")
-    title = f"{rid} {names.get(rid, '')}".strip()
-    print(title)
-    print("-" * len(title))
-    print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    resolved: list[str] = []
+    for key in args.rule:
+        name = key.strip()
+        rid = name.upper()
+        if rid not in names and rid not in docs:
+            by_name = {v: k for k, v in names.items()}
+            rid = by_name.get(name.lower(), rid)
+        if rid not in names and rid not in docs:
+            known = ", ".join(sorted(names)) or "none"
+            raise UsageError(f"unknown rule {key!r}; known rules: {known}")
+        resolved.append(rid)
+    for position, rid in enumerate(resolved):
+        if position:
+            print()
+        title = f"{rid} {names.get(rid, '')}".strip()
+        print(title)
+        print("-" * len(title))
+        print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+        if rid in _DOCUMENTED_RULE_IDS:
+            print()
+            print(f"Docs: {_RULE_DOC_URL}/{rid}.md")
     note = _typescript_skip_note()
     if note:
         print()
@@ -546,8 +565,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_root(k)
     k.set_defaults(func=cmd_contracts)
 
-    e = sub.add_parser("explain", help="list rules or explain one, e.g. `wirecheck explain WC105`")
-    e.add_argument("rule", nargs="?", help="rule ID or name (omit to list all rules)")
+    e = sub.add_parser("explain", help="list rules or explain one or more, e.g. `wirecheck explain WC105`")
+    e.add_argument("rule", nargs="*", help="rule IDs or names (omit to list all rules)")
     e.add_argument("--list", dest="list_rules", action="store_true", help="list all rules and their defaults")
     e.set_defaults(func=cmd_explain)
 
