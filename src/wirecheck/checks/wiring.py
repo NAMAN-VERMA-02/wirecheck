@@ -62,7 +62,11 @@ def _has_external_base(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
 def _reference_kind(ctx: CheckContext, m: Module, sym: Symbol) -> str:
     """'none', 'tests' (only tests use it) or 'code'."""
     idx = ctx.index
-    if (m.dunder_all and sym.name in m.dunder_all) or idx.config_mentions(m.name, sym.name):
+    if (
+        (m.dunder_all and sym.name in m.dunder_all)
+        or idx.config_mentions(m.name, sym.name)
+        or sym.name in idx.template_refs
+    ):
         return "code"
     users = set(idx.referencing_modules(sym.name))
     for other in idx.modules.values():  # `from m import name as alias` uses it under another name
@@ -865,7 +869,7 @@ def orphan_methods(ctx: CheckContext) -> Iterator[Finding]:
             owner = sym.qualname.split(".")[0]
             if owner in m.classes and any(b is None for b in idx.class_bases(f"{m.name}.{owner}")):
                 continue  # likely a framework hook such as `get` or `handle`
-            if idx.referencing_modules(sym.name):
+            if idx.referencing_modules(sym.name) or sym.name in idx.template_refs:
                 continue
             yield finding(
                 "WC305",

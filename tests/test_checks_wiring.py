@@ -115,6 +115,48 @@ def test_wc301_new_function_nobody_calls(repo):
     assert "send_invoice" in f.message and f.severity.value == "warning"
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc301_wc305_silent_for_names_used_in_templates(repo, staged):
+    repo.write({"app/core.py": dedent(BASE["app/core.py"]) + "\n\nclass Cart:\n    pass\n"})
+    repo.commit("base cart")
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"])
+            + "\n\ndef format_price(amount):\n    return f'${amount}'\n"
+            + "\n\ndef is_ready():\n    return True\n"
+            + "\n\nclass Cart:\n    def display_label(self):\n        return 'cart'\n",
+            "app/templates/cart.html": "<p>{{ cart.display_label }} {{ format_price(cart.total) }}</p>\n",
+            "app/templates/nested/status.j2": "{% if is_ready() %}ok{% endif %}\n",
+        }
+    )
+    if staged:
+        repo.git("add", "-A")
+        repo.delete("app/templates/cart.html", "app/templates/nested/status.j2")
+    found = [f for f in repo.check(staged=staged).findings if f.rule in ("WC301", "WC305")]
+    assert not found
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        ("app/templates/cart.html", "<p>format_price display_label</p>\n"),
+        ("app/static/cart.html", "<p>{{ format_price(cart.display_label) }}</p>\n"),
+    ],
+)
+def test_wc301_wc305_template_near_misses_still_reported(repo, rel_path, content):
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"])
+            + "\n\ndef format_price(amount):\n    return f'${amount}'\n"
+            + "\n\nclass Cart:\n    def display_label(self):\n        return 'cart'\n",
+            rel_path: content,
+        }
+    )
+    findings = repo.check().findings
+    assert any(f.rule == "WC301" and "format_price" in f.message for f in findings)
+    assert any(f.rule == "WC305" and "display_label" in f.message for f in findings)
+
+
 def test_wc301_only_tests_use_it_is_info(repo):
     repo.write(
         {
