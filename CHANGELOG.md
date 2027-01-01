@@ -26,6 +26,8 @@
   cases (#407).
 
 **Catches more**
+- WC403 reports a masked test step written `pytest; exit 0` or
+  `pytest || echo "some tests failed"` (#648).
 - WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or
   `len(load())` (#254).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).
