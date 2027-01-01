@@ -395,6 +395,148 @@ def test_wc201_none_result_is_silent_in_a_test_that_patches_the_function(repo):
     assert not findings_for(repo.check(), "WC201")
 
 
+PLAIN = "def load(key=None):\n    return [1]\n"
+
+
+def _await_findings(tmp_path, store, use):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store}).commit()
+    repo.write({"app/run.py": use})
+    return findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        PLAIN,
+        "def load():\n    print('x')\n",
+        "def load(key=None):\n    if key:\n        return\n    return None\n",
+        "def load(ok=True):\n    return 'a' if ok else {'b': 1}\n",
+        "def load():\n    rows = []\n    rows.append(1)\n    return rows\n",
+        "def load() -> list[int]:\n    return [1]\n",
+        "def load():\n    async def later():\n        return fetch()\n    return [1]\n",
+    ],
+    ids=["list", "no-return", "bare-return", "either", "name", "annotated", "inner-function"],
+)
+def test_wc201_await_of_a_plain_function(tmp_path, store):
+    (f,) = _await_findings(tmp_path, store, "from app.store import load\n\n\nasync def run():\n    await load()\n")
+    assert (f.path, f.line, f.symbol) == ("app/run.py", 5, "app.store.load")
+    assert f.message == "`load(...)` is not async and its result cannot be awaited"
+    assert "Remove the `await`" in f.hint and "`load(" in f.hint and "app/store.py:1" in f.hint
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        "async def load():\n    return [1]\n",
+        "def load():\n    return fetch()\n",
+        "def load(ok=True):\n    if ok:\n        return [1]\n    return fetch()\n",
+        "def load(task=None):\n    return task\n",
+        "def load() -> list[int]:\n    return fetch()\n",
+        "def load():\n    task = None\n    task = fetch()\n    return task\n",
+        "def load():\n    task = None\n    def go():\n        nonlocal task\n        task = fetch()\n"
+        "    go()\n    return task\n",
+        "def load(event=None):\n    task = None\n    match event:\n        case {'task': task}:\n            pass\n"
+        "    return task\n",
+        "from app.tools import background\n\n\n@background\ndef load():\n    return [1]\n",
+        "import types\n\n\n@types.coroutine\ndef load():\n    yield 1\n",
+        "def load():\n    yield 1\n",
+        "def load():\n    ...\n",
+        "def load():\n    raise NotImplementedError\n",
+        PLAIN + "\n\nload = wrap(load)\n",
+        PLAIN + "\n\ndef use_async():\n    global load\n    load = fetch\n",
+        f"if FAST:\n    async def load():\n        return [1]\nelse:\n    {PLAIN.replace(chr(10), chr(10) + '    ')}\n",
+        f"try:\n    from fast import load\nexcept ImportError:\n    {PLAIN.replace(chr(10), chr(10) + '    ')}\n",
+    ],
+    ids=[
+        "async",
+        "call",
+        "one-unknown-return",
+        "parameter",
+        "annotation-only",
+        "reassigned-name",
+        "nonlocal-name",
+        "match-name",
+        "decorated",
+        "types-coroutine",
+        "generator",
+        "placeholder",
+        "not-implemented",
+        "wrapped-later",
+        "global-rebound",
+        "two-definitions",
+        "import-fallback",
+    ],
+)
+def test_wc201_await_is_silent_when_the_result_may_be_awaitable(tmp_path, store):
+    assert not _await_findings(tmp_path, store, "import app.store\n\n\nasync def run():\n    await app.store.load()\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "async def run():\n    return load()",
+        "async def run(load):\n    await load()",
+        "async def run():\n    async def load(): ...\n    await load()",
+        "async def run():\n    rows = load()\n    if inspect.isawaitable(rows):\n        rows = await rows",
+        "async def run():\n    try:\n        await load()\n    except TypeError:\n        load()",
+        "async def run():\n    with pytest.raises(TypeError):\n        await load()",
+        "async def run():\n    await asyncio.to_thread(load)",
+        "async def run():\n    await load()  # wirecheck: ignore[WC201]",
+    ],
+)
+def test_wc201_await_is_silent_when_the_use_is_fine(tmp_path, body):
+    use = f"import asyncio\nimport inspect\nimport pytest\nfrom app.store import load\n\n\n{body}\n"
+    assert not _await_findings(tmp_path, PLAIN, use)
+
+
+def test_wc201_await_reports_wrong_arguments_only_once(tmp_path):
+    use = "from app.store import load\n\n\nasync def run():\n    await load(1, 2)\n"
+    (f,) = _await_findings(tmp_path, PLAIN, use)
+    assert "takes at most 1" in f.message
+
+
+def test_wc201_await_is_silent_when_the_function_is_replaced(tmp_path):
+    use = "import app.store\n\napp.store.load = fetch\n\n\nasync def run():\n    await app.store.load()\n"
+    assert not _await_findings(tmp_path, PLAIN, use)
+
+
+def test_wc201_await_is_silent_in_a_test_file(repo):
+    repo.write({"app/store.py": PLAIN}).commit()
+    test = "from unittest import mock\n\nimport app.store\n\n\nasync def test_a():\n"
+    test += (
+        "    with mock.patch('app.store.load', mock.AsyncMock()):\n        assert await app.store.load() is not None\n"
+    )
+    repo.write({"tests/test_store.py": test})
+    assert not findings_for(repo.check(), "WC201")
+
+
+PLAIN_METHOD = "class Store:\n    def load(self):\n        return [1]\n"
+
+
+@pytest.mark.parametrize(
+    ("store", "count"),
+    [
+        (PLAIN_METHOD, 1),
+        (PLAIN_METHOD + "\n\nclass Quiet(Store):\n    pass\n", 1),
+        (PLAIN_METHOD + "\n\nclass Remote(Store):\n    async def load(self):\n        return [2]\n", 0),
+        (PLAIN_METHOD + "\n\nclass Remote(AsyncBase, Store):\n    pass\n", 0),
+        (PLAIN_METHOD.replace("Store", "StoreMixin") + "\n\nclass Store(StoreMixin):\n    pass\n", 0),
+        (PLAIN_METHOD + "\n    def __init__(self, load):\n        self.load = load\n", 0),
+        (PLAIN_METHOD.replace("class", "@make_async\nclass"), 0),
+    ],
+    ids=["plain", "subclass", "async-override", "outside-base", "mixin", "instance-attribute", "class-decorator"],
+)
+def test_wc201_await_of_a_plain_method(tmp_path, store, count):
+    use = "from app.store import Store\n\n\nasync def run(store: Store):\n    await store.load()\n"
+    found = _await_findings(tmp_path, store, use)
+    assert [f.message for f in found] == ["`Store.load(...)` is not async and its result cannot be awaited"] * count
+
+
+def test_wc201_await_is_silent_for_an_awaitable_class(tmp_path):
+    store = "class Job:\n    def __init__(self):\n        self.x = 1\n\n    def __await__(self):\n        yield\n"
+    assert not _await_findings(tmp_path, store, "from app.store import Job\n\n\nasync def run():\n    await Job()\n")
+
+
 def test_wc201_method_call_on_typed_receiver(repo):
     repo.write(_append("app/api.py", "def again(repo: Repo):\n    return repo.get('k', 1, 2)\n"))
     (f,) = findings_for(repo.check(), "WC201")
@@ -2105,6 +2247,15 @@ def test_wc203_config_names_the_new_place_of_a_renamed_file(repo):
     assert f.path == "Dockerfile"
 
 
+def test_wc203_workflow_still_starts_a_renamed_pyw_script(repo):
+    workflow = ".github/workflows/gui.yml"
+    repo.write({"app/gui.pyw": "print(1)\n", workflow: "      - run: python app/gui.pyw\n"}).commit("gui")
+    repo.git("mv", "app/gui.pyw", "app/launcher.pyw")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.symbol) == (workflow, "app/gui.pyw")
+    assert "app/launcher.pyw" in f.hint
+
+
 def test_wc203_module_that_became_a_package_still_runs_by_name(repo):
     docker = "CMD python -m app.worker\nRUN python app/worker.py\n"
     repo.write({"app/worker.py": "X = 1\n", "Dockerfile": docker}).commit("p")
@@ -2970,3 +3121,84 @@ def test_wc201_unawaited_call_reports_only_new_calls(tmp_path):
     r.commit("base")
     r.write({"main.py": "from models import load\ndef f(): load()\ndef g(): pass\n"})
     assert not findings_for(r.check(), "WC201")
+
+
+_LOADER = """
+def load():
+    return [1]
+
+
+class Store:
+    def rows(self):
+        return [1]
+"""
+_GENERATOR = """
+def load():
+    yield 1
+
+
+class Store:
+    def rows(self):
+        yield from [1]
+"""
+_IMPORTS = "from app.load import Store, load\n"
+
+
+def _generator_findings(tmp_path, caller, before=_LOADER, after=_GENERATOR):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/load.py": before, "app/use.py": caller}).commit()
+    repo.write({"app/load.py": after})
+    return findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    ("caller", "label", "use"),
+    [
+        (_IMPORTS + "len(load())\n", "load", "len()"),
+        (_IMPORTS + "load()[0]\n", "load", "[...]"),
+        ("from app.load import load as fetch\nfetch()[1:]\n", "load", "[...]"),
+        ("from app import load\nlen(load.load())\n", "load", "len()"),
+        (_IMPORTS + "def f():\n    store = Store()\n    return len(store.rows())\n", "Store.rows", "len()"),
+        (_IMPORTS + "def f(store: Store):\n    return store.rows()[0]\n", "Store.rows", "[...]"),
+    ],
+)
+def test_wc202_function_that_becomes_a_generator(tmp_path, caller, label, use):
+    (f,) = _generator_findings(tmp_path, caller)
+    assert f.path == "app/use.py"
+    assert f.message.startswith(f"`{label}` now has a `yield` (app/load.py:")
+    assert f"so `{use}` on its result raises TypeError" in f.message
+    assert "`list(...)`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "for row in load():\n    print(row)\n",
+        "len(list(load()))\n",
+        "list(load())[0]\n",
+        "rows = load()\n",
+        "def len(x):\n    return 0\n\n\nlen(load())\n",
+        "import pytest\nwith pytest.raises(TypeError):\n    len(load())\n",
+        "def f(store):\n    return len(store.rows())\n",
+        "class Fixed(Store):\n    def rows(self):\n        return [1]\n\n\n"
+        "def f(store: Store):\n    return len(store.rows())\n",
+        "from app import load as module\nmodule.load = lambda: [1]\nlen(load())\n",
+    ],
+)
+def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, caller):
+    assert not _generator_findings(tmp_path, _IMPORTS + caller)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_LOADER, _LOADER.replace("return [1]\n\n", "def inner():\n        yield 1\n\n    return list(inner())\n\n")),
+        (_GENERATOR, _GENERATOR.replace("yield 1", "yield 2")),
+        (_LOADER, "from app.deco import collect\n\n\n@collect\ndef load():\n    yield 1\n"),
+        ("def load():\n    raise NotImplementedError\n", "def load():\n    yield 1\n"),
+        ("def load():\n    print()\n", "def load():\n    yield 1\n"),
+        (_LOADER, "def load():\n    yield 1\n\n\nload = list_of(load)\n"),
+    ],
+    ids=["nested-yield", "was-a-generator", "decorated", "was-a-stub", "returned-none", "wrapped"],
+)
+def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
+    assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)

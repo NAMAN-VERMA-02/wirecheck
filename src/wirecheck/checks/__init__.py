@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from ..config import Config
 from ..conventions import Conventions, Hub
 from ..deps import DependencyOracle
-from ..gitdiff import ChangeSet
+from ..gitdiff import PYTHON_SUFFIXES, ChangeSet
 from ..index import ProjectIndex
 from ..model import Finding, Module, ParamSpec, Severity, Symbol
 from ..notebook import Notebook
@@ -183,7 +183,7 @@ def build_base_modules(index: ProjectIndex, changes: ChangeSet) -> dict[str, Mod
     from ..index import module_name_or_script
 
     for path in set(changes.changed_files) | set(changes.deleted_files):
-        if not path.endswith(".py"):
+        if not path.endswith(PYTHON_SUFFIXES):
             continue
         src = changes.base_sources.get(path)
         if src is None:

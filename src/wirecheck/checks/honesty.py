@@ -21,6 +21,8 @@ from . import CheckContext, finding, location
 _ABSTRACT_DECORATORS = {
     "abstractmethod",
     "abc.abstractmethod",
+    "abc.abstractclassmethod",
+    "abc.abstractstaticmethod",
     "overload",
     "typing.overload",
     "typing_extensions.overload",
@@ -35,6 +37,11 @@ _ABSTRACT_BASES = {
     "typing_extensions.Protocol",
     "ABCMeta",
     "abc.ABCMeta",
+}
+
+_STDLIB_NOOP_OVERRIDES = {
+    ("http.server.BaseHTTPRequestHandler", "log_message"),
+    ("cmd.Cmd", "emptyline"),
 }
 _NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
 _TAG_LABELS = {"TODO", "XXX/HACK"}
@@ -70,15 +77,81 @@ def _is_abstract_context(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     idx = ctx.index
     if idx.subclasses.get(fq):
         return True  # a base class: subclasses fill it in
-    for base in idx.class_bases(fq):
+    return _parent_allows_placeholder(ctx, m, sym)
+
+
+def _resolve_import_alias(m: Module, name: str, aliases: dict[str, str]) -> str:
+    """Expand an imported alias unless a local definition shadows it."""
+    root, dot, tail = name.partition(".")
+    if root in m.symbols:
+        return ""
+    return aliases.get(root, root) + dot + tail
+
+
+def _has_abstract_decorator(m: Module, sym: Symbol) -> bool:
+    """Recognize abstract decorators, including imported aliases."""
+    if set(sym.decorators) & _ABSTRACT_DECORATORS:
+        return True
+    if not sym.decorators:
+        return False
+    aliases = pyfacts._module_import_aliases(m.imports)
+    return any(_resolve_import_alias(m, decorator, aliases) in _ABSTRACT_DECORATORS for decorator in sym.decorators)
+
+
+def _parent_method(ctx: CheckContext, base_fq: str, name: str) -> tuple[Module, Symbol] | None:
+    """Find the project method inherited through a base class."""
+    idx = ctx.index
+    owner = idx.lookup_member_owner(base_fq, name)
+    if owner is None:
+        return None
+    entry = idx.class_info(owner)
+    if entry is None:
+        return None
+    mod, info = entry
+    method = mod.symbols.get(f"{info.name}.{name}")
+    if method is None or method.kind != "method":
+        return None
+    return mod, method
+
+
+def _parent_allows_placeholder(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """Check whether an inherited method permits an empty override."""
+    owner = _owner_class(m, sym)
+    if not owner:
+        return False
+    idx = ctx.index
+    if sym.stub == "pass":
+        # An override that did real work before the change lost it, whatever its parent does.
+        if _markers_in(m, sym) or all(s.qualname != sym.qualname for s in ctx.new_symbols(m)):
+            return False
+        info = m.classes.get(owner)
+        if info is None:
+            return False
+        aliases = pyfacts._module_import_aliases(m.imports)
+        # Check project methods and standard library hooks in declared base order.
+        for base in info.bases:
+            core = base.split("[")[0]
+            ref = idx.resolve_dotted(m, core)
+            if ref is None:
+                resolved = _resolve_import_alias(m, core, aliases)
+                if (resolved, sym.name) in _STDLIB_NOOP_OVERRIDES:
+                    return True
+                continue
+            if ref.kind != "class":
+                continue
+            parent = _parent_method(ctx, ref.fq, sym.name)
+            if parent is None:
+                continue
+            p_mod, p_sym = parent
+            return not p_sym.stub and not _has_abstract_decorator(p_mod, p_sym)
+        return False
+
+    for base in idx.class_bases(f"{m.name}.{owner}"):
         if base is None or base.kind != "class":
             continue
-        parent_owner = idx.lookup_member_owner(base.fq, sym.name)
-        if parent_owner is not None:
-            p_mod, p_info = idx.class_info(parent_owner)  # type: ignore[misc]
-            parent_sym = p_mod.symbols.get(f"{p_info.name}.{sym.name}")
-            if parent_sym is not None and parent_sym.stub:
-                return True  # overriding a stub with a stub keeps the contract
+        parent = _parent_method(ctx, base.fq, sym.name)
+        if parent is not None and parent[1].stub:
+            return True
     return False
 
 

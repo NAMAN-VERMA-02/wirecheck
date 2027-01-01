@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import cache_dir
-from .gitdiff import GitError, _git, _path, _run, has_commits, toplevel
+from .gitdiff import PYTHON_SUFFIXES, GitError, _git, _path, _run, has_commits, toplevel
 
 CACHE_FILE = "history.json"
 CACHE_VERSION = 1
@@ -35,7 +35,7 @@ MIN_STORED_SUPPORT = 2
 _MARK = "\x01"
 
 PARTNER_SUFFIXES = (
-    ".py",
+    *PYTHON_SUFFIXES,
     ".pyi",
     ".sql",
     ".yaml",
@@ -58,7 +58,7 @@ def default_include(path: str) -> bool:
 
 
 def is_antecedent(path: str) -> bool:
-    return path.endswith(".py")
+    return path.endswith(PYTHON_SUFFIXES)
 
 
 @dataclass

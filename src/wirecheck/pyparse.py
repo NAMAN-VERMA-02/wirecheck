@@ -451,6 +451,7 @@ class _Collector(ast.NodeVisitor):
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
+        self.sequence_uses: dict[int, str] = {}  # id(call) -> `CallSite.sequence_use`
         self.none_uses: dict[int, list[tuple[str, int]]] = {}
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
@@ -598,6 +599,9 @@ class _Collector(ast.NodeVisitor):
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=result,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
+                returns_plain_value=(
+                    qual not in self.mod.symbols and not self.type_checking_depth and pyfacts.returns_plain_value(node)
+                ),
                 is_generator=pyfacts.is_generator(node),
             )
             sym = self.mod.symbols[qual]
@@ -1266,12 +1270,12 @@ class _Collector(ast.NodeVisitor):
         ):
             self.mod.foreign_attr_stores.add(node.attr)
         if (
-            isinstance(node.value, ast.Name)
+            (base := pyfacts.dotted(node.value))
             and isinstance(node.ctx, ast.Load)
             and not self.store_error_depth
             and not self._guarded(node.value, node.attr)
         ):
-            self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
+            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 
@@ -1356,6 +1360,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.dunder_all_partial = True
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
+        site.sequence_use = self.sequence_uses.get(id(node), "")
         site.none_result_uses = self.none_uses.get(id(node), [])
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
@@ -1554,7 +1559,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
-    collector.result_uses = pyfacts.result_uses(tree)
+    collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
@@ -1578,7 +1583,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         mod.module_lambdas[bound_name] = None
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
-            sym.returns_only_none = False
+            sym.returns_only_none = sym.returns_plain_value = False
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
@@ -1605,8 +1610,12 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         and use.name not in scope.deleted
     ]
     # Only now is every scope complete: a name may be bound below the line that uses it.
+    # `app.store.save` matters only when `app` is imported, not for every `self.x.y`.
+    imported = {imp.alias.split(".")[0] for imp in mod.imports}
     mod.attr_refs = [
-        r for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True) if not scope.hides(r.base)
+        r
+        for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True)
+        if not scope.hides(head := r.base.split(".")[0]) and (r.base == head or head in imported)
     ]
     mod.name_calls = [
         c

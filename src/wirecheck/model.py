@@ -101,6 +101,7 @@ class Symbol:
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
     returns_only_none: bool = False
+    returns_plain_value: bool = False  # undecorated, and every `return` gives a literal or nothing
     is_generator: bool = False  # the body yields and the name is not assigned again
     parameter_lines: dict[str, int] = field(default_factory=dict)
     unread_parameters: list[str] = field(default_factory=list)
@@ -153,6 +154,7 @@ class CallSite:
     # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
     result_use: str = ""
     with_statement: str = ""  # "with" | "async with" when the call is what the statement enters
+    sequence_use: str = ""  # "len()" | "[...]" when the result goes straight into one; a generator fails there
     none_result_uses: list[tuple[str, int]] = field(default_factory=list)
 
     @property
@@ -229,7 +231,7 @@ class PatchTarget:
 
 @dataclass
 class AttrRef:
-    base: str  # local name the attribute is read from
+    base: str  # what the attribute is read from: a local name, or `app.store` when `app` is imported
     attr: str
     line: int
 
