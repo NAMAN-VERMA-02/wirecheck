@@ -927,7 +927,25 @@ class _Collector(ast.NodeVisitor):
             and not self.class_stack
         ):
             self._read_dunder_all(node.value, extend=True)
-        self.generic_visit(node)
+        if isinstance(node.target, ast.Name):
+            self._record_name_load(node.target.id, node.target.lineno)
+            self.visit(node.value)
+        else:
+            self.generic_visit(node)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        for target in node.targets:
+            self._visit_delete_target(target)
+
+    def _visit_delete_target(self, target: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            self._record_name_load(target.id, target.lineno)
+            self._binding_scope().deleted.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._visit_delete_target(elt)
+        else:
+            self.visit(target)
 
     def _read_dunder_all(self, value: ast.expr, extend: bool = False) -> None:
         lines: dict[str, int] = {}
@@ -1274,18 +1292,21 @@ class _Collector(ast.NodeVisitor):
         """The function being read names itself, and not a parameter, local or import of the same name."""
         return name == self.own_name and not any(name in env for env in self.envs[1:])
 
+    def _record_name_load(self, name: str, line: int) -> None:
+        use = NameUse(name, line)
+        self.mod.name_loads.append(use)
+        if not self.annotation_depth and not self.name_error_depth:
+            self.scoped_loads.append((use, self.scope))
+            if self.scope.kind == "function" and not self.order_loop_depth and not self.order_try_depth:
+                self.order_loads.append((use, self.scope))
+        if not self._is_recursion(name):
+            self.mod.referenced_names.add(name)
+        if name in ("logger", "log", "_logger", "LOGGER", "_log"):
+            self.mod.uses_logging = True
+
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
-            use = NameUse(node.id, node.lineno)
-            self.mod.name_loads.append(use)
-            if not self.annotation_depth and not self.name_error_depth:
-                self.scoped_loads.append((use, self.scope))
-                if self.scope.kind == "function" and not self.order_loop_depth and not self.order_try_depth:
-                    self.order_loads.append((use, self.scope))
-            if not self._is_recursion(node.id):
-                self.mod.referenced_names.add(node.id)
-            if node.id in ("logger", "log", "_logger", "LOGGER", "_log"):
-                self.mod.uses_logging = True
+            self._record_name_load(node.id, node.lineno)
         else:
             if isinstance(node.ctx, ast.Del):
                 self._binding_scope().deleted.add(node.id)

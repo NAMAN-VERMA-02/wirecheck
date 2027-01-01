@@ -1282,6 +1282,39 @@ def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
     assert "`misspeled`" in f.message
 
 
+def test_wc104_augmented_assignment_to_a_missing_name(repo):
+    repo.write({"app/api.py": "totl += 1\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert (f.symbol, f.line) == ("totl", 1)
+
+
+def test_wc104_delete_of_a_missing_name(repo):
+    repo.write({"app/api.py": "del totl\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert (f.symbol, f.line) == ("totl", 1)
+
+
+def test_wc104_augassign_and_delete_of_a_known_name_stay_silent(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                TOTAL = 0
+
+
+                def bump():
+                    global TOTAL
+                    TOTAL += 1
+
+
+                def reset():
+                    global TOTAL
+                    del TOTAL
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
 def test_wc104_read_before_the_line_that_sets_the_local(repo):
     repo.write({"app/api.py": "def total():\n    print(price)\n    price = 3\n    return price\n"})
     (f,) = findings_for(repo.check(), "WC104")
