@@ -351,10 +351,7 @@ def _used_as_value(node: ast.AST) -> list[ast.expr]:
         case ast.Compare(left=left, comparators=others):
             return [left, *others]
         case (
-            ast.UnaryOp(operand=value)
-            | ast.For(iter=value)
-            | ast.AsyncFor(iter=value)
-            | ast.comprehension(iter=value)
+            ast.UnaryOp(operand=value) | ast.For(iter=value) | ast.AsyncFor(iter=value) | ast.comprehension(iter=value)
         ):
             return _truth_parts(value)
         case ast.If(test=value) | ast.While(test=value) | ast.IfExp(test=value) | ast.Assert(test=value):
