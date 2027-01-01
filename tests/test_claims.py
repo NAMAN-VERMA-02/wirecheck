@@ -53,6 +53,9 @@ All tests pass.
         "Added logging to `app/pay.py`.",
         "Removed the unused import from `app/pay.py`.",
         "Fixed the crash in `app/pay.py`.",
+        "Fixed the crash in `app/pay.py` by validating input.",
+        "Added a comment to `app/pay.py`.",
+        "Added error handling to `app/pay.py`.",
     ],
 )
 def test_change_inside_a_file_only_requires_a_diff_for_that_file(message):
@@ -69,6 +72,12 @@ def test_change_inside_a_file_only_requires_a_diff_for_that_file(message):
         "No changes in `app/pay.py`",
         "Added logging similar to `app/pay.py`.",
         "Added a link to `app/pay.py`.",
+        "Fixed the crash in `app/pay.py` by changing `app/other.py`.",
+        "Added a fallback to `config.toml`.",
+        "Added a redirect to `index.html`.",
+        "Added a symlink to `app/pay.py`.",
+        "Added a call to `scripts/build.py`.",
+        "Added an option to write the results to `out.json`.",
     ],
 )
 def test_file_reference_is_not_a_change(message):

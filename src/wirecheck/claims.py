@@ -1228,7 +1228,8 @@ _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "
 _CODE = re.compile(r"`([^`\n]{1,80})`")
 _CHANGE_IN_FILE = re.compile(
     r"^(?:(?:I|We|This PR|This change)\s+)?"
-    r"(?:Added\s+.+?\s+to|Removed\s+.+?\s+from|Fixed\s+.+?\s+in)\s+$",
+    r"(?:Added\s+(?:logging|type\s+hints|tests?|(?:a\s+)?(?:docstrings?|comments?)|validation|error\s+handling)\s+to"
+    r"|Removed\s+.+?\s+from|(?P<fixed>Fixed)\s+.+?\s+in)\s+$",
     re.IGNORECASE,
 )
 _STOP_WORDS = re.compile(
@@ -1839,12 +1840,18 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
                 add(Claim("symbol", no, st, verb="add", target=name))
         # "Added logging to x.py" says x.py changed, not that it was created.
         clause = _first_clause(st)
-        for path, pos, _ in _iter_paths(clause):
-            prefix = clause[:pos]
-            if _CHANGE_IN_FILE.fullmatch(prefix) and not re.search(
-                r"\b(?:similar|links?|references?|pointers?|paths?)\s+to\s+$", prefix, re.I
+        for path, pos, end in _iter_paths(clause):
+            match = _CHANGE_IN_FILE.fullmatch(clause[:pos])
+            if not match:
+                continue
+            # A crash in one file can be fixed by editing another.
+            if (
+                match["fixed"]
+                and (by := re.search(r"\bby\b", clause[end:], re.I))
+                and any(other != path for other, _, _ in _iter_paths(clause[end + by.end() :]))
             ):
-                add(Claim("file", no, st, verb="change", target=path))
+                continue
+            add(Claim("file", no, st, verb="change", target=path))
         if not verb_m:
             continue
         word, rest = verb_m.group(1).lower(), verb_m.group(2)
