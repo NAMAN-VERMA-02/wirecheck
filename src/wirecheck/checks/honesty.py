@@ -1232,6 +1232,102 @@ def _pytest_testpaths_weakened(ctx: CheckContext, path: str, old_text: str, new_
         )
 
 
+def _is_zero_int(node: ast.expr | None) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int and node.value == 0
+
+
+def _is_no_tests_value(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant) and type(node.value) is int and node.value == 5:
+        return True
+    return isinstance(node, ast.Attribute) and node.attr == "NO_TESTS_COLLECTED"
+
+
+def _is_status_expr(node: ast.expr, session_arg: str, status_arg: str | None) -> bool:
+    if status_arg is not None and isinstance(node, ast.Name) and node.id == status_arg:
+        return True
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "exitstatus"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == session_arg
+    )
+
+
+def _is_no_tests_guard(test: ast.expr, session_arg: str, status_arg: str | None, op_type: type[ast.cmpop]) -> bool:
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or not isinstance(test.ops[0], op_type):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (_is_status_expr(left, session_arg, status_arg) and _is_no_tests_value(right)) or (
+        _is_status_expr(right, session_arg, status_arg) and _is_no_tests_value(left)
+    )
+
+
+def _exitstatus_zero_lines(stmts: list[ast.stmt], session_arg: str, status_arg: str | None) -> list[int]:
+    lines: list[int] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            if _is_no_tests_guard(stmt.test, session_arg, status_arg, ast.NotEq) and all(
+                isinstance(s, ast.Return) for s in stmt.body
+            ):
+                if stmt.orelse:
+                    lines.extend(_exitstatus_zero_lines(stmt.orelse, session_arg, status_arg))
+                break
+            if not _is_no_tests_guard(stmt.test, session_arg, status_arg, ast.Eq):
+                lines.extend(_exitstatus_zero_lines(stmt.body, session_arg, status_arg))
+            lines.extend(_exitstatus_zero_lines(stmt.orelse, session_arg, status_arg))
+        elif isinstance(stmt, ast.Assign) and _is_zero_int(stmt.value):
+            if any(_is_status_expr(t, session_arg, None) for t in stmt.targets):
+                lines.append(stmt.lineno)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor)):
+            lines.extend(_exitstatus_zero_lines(stmt.body, session_arg, status_arg))
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                lines.extend(_exitstatus_zero_lines(stmt.orelse, session_arg, status_arg))
+        elif isinstance(stmt, ast.Try):
+            lines.extend(_exitstatus_zero_lines(stmt.body, session_arg, status_arg))
+            for handler in stmt.handlers:
+                lines.extend(_exitstatus_zero_lines(handler.body, session_arg, status_arg))
+            lines.extend(_exitstatus_zero_lines(stmt.orelse, session_arg, status_arg))
+            lines.extend(_exitstatus_zero_lines(stmt.finalbody, session_arg, status_arg))
+    return lines
+
+
+def _conftest_masked_hooks(text: str) -> tuple[list[int], list[int]]:
+    """Return (exitstatus_zero_lines, ignore_collect_true_lines) for conftest.py."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [], []
+    exitstatus_lines: list[int] = []
+    ignore_collect_lines: list[int] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        if node.name == "pytest_sessionfinish":
+            args = [a.arg for a in (*node.args.posonlyargs, *node.args.args)]
+            if not args:
+                continue
+            session_arg = args[0]
+            status_arg = args[1] if len(args) > 1 else None
+            exitstatus_lines.extend(_exitstatus_zero_lines(node.body, session_arg, status_arg))
+        elif node.name == "pytest_ignore_collect":
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                body = body[1:]
+            if (
+                len(body) == 1
+                and isinstance(body[0], ast.Return)
+                and isinstance(body[0].value, ast.Constant)
+                and body[0].value.value is True
+            ):
+                ignore_collect_lines.append(body[0].lineno)
+    return exitstatus_lines, ignore_collect_lines
+
+
 def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         name = PurePosixPath(path).name
@@ -1276,6 +1372,37 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
                         line_no,
                         f"`{var_name}` in `conftest.py` skips test collection ({preview})",
                         "Fix or remove the ignored tests instead of excluding them in `conftest.py`.",
+                    )
+            added_lines = ctx.changes.added_lines[path]
+            new_exit, new_ignore = _conftest_masked_hooks(new_text)
+            old_exit, old_ignore = _conftest_masked_hooks(old_text)
+            if len(new_exit) > len(old_exit):
+                extra = len(new_exit) - len(old_exit)
+                candidates = [ln for ln in new_exit if ln in added_lines] or new_exit[-extra:]
+                for line_no in candidates[:extra]:
+                    if _is_suppressed_wc403(new_text, line_no):
+                        continue
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        line_no,
+                        "`pytest_sessionfinish` in `conftest.py` sets `session.exitstatus = 0`, hiding test failures",
+                        "Remove the override, or guard it with `if exitstatus == 5:` if only handling empty collection.",
+                    )
+            if len(new_ignore) > len(old_ignore):
+                extra = len(new_ignore) - len(old_ignore)
+                candidates = [ln for ln in new_ignore if ln in added_lines] or new_ignore[-extra:]
+                for line_no in candidates[:extra]:
+                    if _is_suppressed_wc403(new_text, line_no):
+                        continue
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        line_no,
+                        "`pytest_ignore_collect` in `conftest.py` unconditionally returns `True`, skipping all tests",
+                        "Return `True` only for specific paths, or fix the failing tests instead of ignoring collection.",
                     )
             continue
         else:

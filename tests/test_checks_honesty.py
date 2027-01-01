@@ -2304,6 +2304,81 @@ def test_wc403_conftest_unchanged_collect_ignore_stays_silent(repo):
     assert findings_for(repo.check(), "WC403") == []
 
 
+@pytest.mark.parametrize(
+    "content, needle",
+    [
+        (
+            "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 0\n",
+            "session.exitstatus = 0",
+        ),
+        (
+            "def pytest_sessionfinish(sess, exitstatus):\n    sess.exitstatus = 0\n",
+            "session.exitstatus = 0",
+        ),
+        (
+            "def pytest_sessionfinish(session, exitstatus):\n    if exitstatus == 5:\n        return\n    session.exitstatus = 0\n",
+            "session.exitstatus = 0",
+        ),
+        (
+            "def pytest_ignore_collect(collection_path):\n    return True\n",
+            "pytest_ignore_collect",
+        ),
+        (
+            'def pytest_ignore_collect(collection_path):\n    """Skip all."""\n    return True\n',
+            "pytest_ignore_collect",
+        ),
+    ],
+)
+def test_wc403_conftest_masked_hooks_are_reported(repo, content, needle):
+    repo.write({"tests/conftest.py": content})
+    found = findings_for(repo.check(), "WC403")
+    assert [(f.path, f.severity.value) for f in found] == [("tests/conftest.py", "warning")]
+    assert needle in found[0].message
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "def pytest_sessionfinish(session, exitstatus):\n    if exitstatus == 5:\n        session.exitstatus = 0\n",
+        "import pytest\n\ndef pytest_sessionfinish(session, exitstatus):\n    if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:\n        session.exitstatus = 0\n",
+        "def pytest_sessionfinish(session, exitstatus):\n    if exitstatus != 5:\n        return\n    session.exitstatus = 0\n",
+        "def pytest_sessionfinish(session, exitstatus):\n    if session.exitstatus == 5:\n        session.exitstatus = 0\n",
+        "def pytest_sessionfinish(session, exitstatus):\n    session.exitstatus = 1\n",
+        "def pytest_ignore_collect(collection_path):\n    if collection_path.name == 'test_slow.py':\n        return True\n    return False\n",
+        "def pytest_ignore_collect(collection_path):\n    return False\n",
+    ],
+)
+def test_wc403_conftest_safe_hooks_stay_silent(repo, content):
+    repo.write({"tests/conftest.py": content})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_conftest_unchanged_masked_hooks_stay_silent(repo):
+    base = (
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    session.exitstatus = 0\n\n"
+        "def pytest_ignore_collect(collection_path):\n"
+        "    return True\n"
+    )
+    repo.write({"tests/conftest.py": base}).commit()
+    repo.write({"tests/conftest.py": "X = 1\n\n" + base})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_conftest_masked_hooks_respect_suppression(repo):
+    repo.write(
+        {
+            "tests/conftest.py": (
+                "def pytest_sessionfinish(session, exitstatus):\n"
+                "    session.exitstatus = 0  # wirecheck: ignore WC403\n\n"
+                "def pytest_ignore_collect(collection_path):\n"
+                "    return True  # wirecheck: ignore WC403\n"
+            )
+        }
+    )
+    assert findings_for(repo.check(), "WC403") == []
+
+
 _TOTAL = "def test_total():\n    assert charge(1) == 100\n"
 _TOTAL_AGAIN = "def test_total():\n    assert charge(0) == 0\n"
 _IN_CLASS = "class TestPay:\n    def test_total(self):\n        assert charge(1) == 100\n"
