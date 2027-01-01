@@ -8,6 +8,7 @@ import os
 import sys
 import tomllib
 from dataclasses import dataclass, field
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Literal
 
@@ -146,7 +147,8 @@ DEFAULT_OFF = {"WC506", "WC507"}
 RULE_DOCS = {
     "WC100": "A changed file does not parse, so no other rule can check it. "
     "Example: `def f(:` left behind by an interrupted edit. Reported as information only when the file "
-    "did not parse before the change either.",
+    "did not parse before the change either. "
+    "Also a warning for syntax that is newer than `requires-python` allows.",
     "WC101": "An import names a project module or symbol that does not exist. "
     "Example: `from app.users import fetch_user` when app/users.py defines `get_user`. "
     'The target of `mock.patch("app.users.fetch_user")` is checked the same way.',
@@ -163,7 +165,8 @@ RULE_DOCS = {
     "WC201": "A project function, method or class is called with arguments it does not accept: an unknown "
     "keyword, too many positional arguments, or a missing required argument. "
     "Example: `create_user(email, role='admin')` when the signature is `create_user(email, name=None)`. "
-    "Also reports calls to a project module.",
+    "Also reports calls to a project module. "
+    "Also an argparse option read under a name the parser never sets.",
     "WC202": "The change edits a signature and an existing call site elsewhere no longer fits it. "
     "Example: adding a required `tenant` parameter to `charge()` while billing.py still calls `charge(amount)`. "
     "Also mismatched async usage and instantiated subclasses missing a newly required abstract method.",
@@ -272,7 +275,48 @@ def _severity(setting: str, value: str) -> Severity:
         raise ValueError(f"{setting}: {value!r} is not a severity; use error, warning or info") from None
 
 
-def _apply(cfg: Config, data: dict) -> None:
+_CONFIG_SETTINGS = {
+    "source_roots",
+    "exclude",
+    "entry_points",
+    "tests",
+    "disable",
+    "enable",
+    "severity",
+    "fail_on",
+    "min_confidence",
+    "min_support",
+    "decorated_is_wired",
+    "known_packages",
+}
+
+
+def _warn_unknown(kind: str, value: str, candidates: set[str], *, key: str | None = None) -> None:
+    matches = get_close_matches(value if key is None else key, sorted(candidates), n=1)
+    hint = f"; did you mean {matches[0]!r}?" if matches else ""
+    print(f"wirecheck: warning: unknown {kind} {value!r}{hint}", file=sys.stderr)
+
+
+def _warn_unknown_config(data: dict) -> None:
+    for key in data:
+        if key not in _CONFIG_SETTINGS:
+            _warn_unknown("setting", key, _CONFIG_SETTINGS)
+
+    names = set(ALL_RULES.values())
+    rules = set(ALL_RULES) | names
+    for setting in ("disable", "enable", "severity"):
+        for value in dict.fromkeys(data.get(setting, ())):
+            key = (
+                value.lower()
+                if setting == "severity" and value.lower() in names
+                else (value.upper() if setting == "severity" else _rule_key(value))
+            )
+            if key not in rules:
+                candidate = value.upper() if value.upper().startswith("WC") else value.lower()
+                _warn_unknown(f"rule in {setting}", value, rules, key=candidate)
+
+
+def _apply(cfg: Config, data: dict, *, warn_unknown: bool = True) -> None:
     for key in ("source_roots", "exclude", "entry_points", "tests", "disable", "enable", "known_packages"):
         if key in data:
             value = data[key]
@@ -319,6 +363,8 @@ def _apply(cfg: Config, data: dict) -> None:
         cfg.decorated_is_wired = data["decorated_is_wired"]
     if "known_packages" in data:
         cfg.known_packages = {str(p) for p in data["known_packages"]}
+    if warn_unknown:
+        _warn_unknown_config(data)
 
 
 def cache_dir(root: Path) -> Path:
@@ -343,12 +389,12 @@ def config_before(root: Path, base: str | None) -> tuple[Config, bool]:
         return load_config(root), False
     cfg = load_config(root, rev=rev)
     try:
-        return cfg, load_config(root) != cfg
+        return cfg, load_config(root, _warn_unknown=False) != cfg
     except SystemExit:  # the new settings are not even valid
         return cfg, True
 
 
-def load_config(root: Path, *, staged: bool = False, rev: str | None = None) -> Config:
+def load_config(root: Path, *, staged: bool = False, rev: str | None = None, _warn_unknown: bool = True) -> Config:
     """The settings in the working tree, in the index (`staged`) or in the commit `rev`."""
     cfg = Config(root=root)
     dedicated = root / ".wirecheck.toml"
@@ -376,7 +422,7 @@ def load_config(root: Path, *, staged: bool = False, rev: str | None = None) -> 
 
     if exists(dedicated):
         try:
-            _apply(cfg, tomllib.loads(read(dedicated)))
+            _apply(cfg, tomllib.loads(read(dedicated)), warn_unknown=_warn_unknown)
         except (tomllib.TOMLDecodeError, ValueError, OSError) as exc:
             raise SystemExit(f"wirecheck: could not read configuration file {dedicated.name}: {exc}") from exc
     elif exists(pyproject):
@@ -389,7 +435,7 @@ def load_config(root: Path, *, staged: bool = False, rev: str | None = None) -> 
         try:
             tool = data.get("tool")
             if isinstance(tool, dict):
-                _apply(cfg, tool.get("wirecheck", {}))
+                _apply(cfg, tool.get("wirecheck", {}), warn_unknown=_warn_unknown)
         except ValueError as exc:
             raise SystemExit(f"wirecheck: invalid [tool.wirecheck] settings: {exc}") from exc
     return cfg

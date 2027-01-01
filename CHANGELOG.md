@@ -13,11 +13,16 @@
   is (#236).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
+- WC202 reports an old `len(load())` or `load()[0]` on a function or method that became a generator (#326).
+- WC203 reports an entry point in `pyproject.toml` whose function the change removes or renames, such as
+  `shop = "app.cli:main"` after `main` is deleted (#95).
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 
 **Fewer false alarms**
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
+- WC101 and WC103 leave a submodule alone that git ignores, such as `from app import thing_pb2` with `*_pb2.py` in
+  `.gitignore` (#85).
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
 - WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
   one that another copy of the module defines, such as a file next to a script (#279).
@@ -25,9 +30,18 @@
   cases (#407).
 
 **Catches more**
+- WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or
+  `len(load())` (#254).
 - WC201 checks the arguments of `super().__init__()` when the class has exactly one base class, in the project (#92).
+- WC201 checks the arguments of other `super().method()` calls the same way (#313).
+- WC201 reports `await` on a project function that is not `async` and only returns plain values (#255).
+- WC100 warns on new `match`, `except*`, `type` statements and type parameter lists when `requires-python` allows a
+  Python that cannot parse them (#420).
 - WC201 reports a Flask route whose path and function parameters do not have the same names (#435).
+- WC201 reports an `argparse` option read under a name the parser never sets, such as `args.dryrun` for `--dry-run`
+  (#433).
 - WC201 reports a click option whose name the command function does not accept (#434).
+- WC103 reports a wrong name after `import app.store`, such as `app.store.svae` (#246).
 - WC105 reports `with` or `async with` on a project class that does not have the context manager methods (#316).
 - Claims: a partial test run behind `docker compose run` and `conda run` no longer counts as a full run (#276).
 - WC201 reports a method that takes no parameter at all, so calling it on an instance raises

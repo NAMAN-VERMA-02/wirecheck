@@ -96,11 +96,13 @@ class Symbol:
     test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
     test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
     hidden_tests: list[int] = field(default_factory=list)  # lines of earlier tests that this one replaces
+    parametrize_missing: list[str] = field(default_factory=list)
     param_cases: int = 0  # cases written out in `parametrize` decorators (0 = none, or not known)
     property_value: str = ""  # definite literal or simple return annotation for a property getter
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
     returns_only_none: bool = False
+    returns_plain_value: bool = False  # undecorated, and every `return` gives a literal or nothing
     is_generator: bool = False  # the body yields and the name is not assigned again
     parameter_lines: dict[str, int] = field(default_factory=dict)
     unread_parameters: list[str] = field(default_factory=list)
@@ -153,6 +155,7 @@ class CallSite:
     # else for a coroutine), or "" when it may still be awaited: passed on, returned, stored, ...
     result_use: str = ""
     with_statement: str = ""  # "with" | "async with" when the call is what the statement enters
+    sequence_use: str = ""  # "len()" | "[...]" when the result goes straight into one; a generator fails there
     none_result_uses: list[tuple[str, int]] = field(default_factory=list)
 
     @property
@@ -230,7 +233,7 @@ class PatchTarget:
 
 @dataclass
 class AttrRef:
-    base: str  # local name the attribute is read from
+    base: str  # what the attribute is read from: a local name, or `app.store` when `app` is imported
     attr: str
     line: int
 

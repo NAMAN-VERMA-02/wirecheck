@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import re
 import shlex
 import symtable
@@ -20,6 +21,8 @@ from . import CheckContext, finding, location
 _ABSTRACT_DECORATORS = {
     "abstractmethod",
     "abc.abstractmethod",
+    "abc.abstractclassmethod",
+    "abc.abstractstaticmethod",
     "overload",
     "typing.overload",
     "typing_extensions.overload",
@@ -34,6 +37,11 @@ _ABSTRACT_BASES = {
     "typing_extensions.Protocol",
     "ABCMeta",
     "abc.ABCMeta",
+}
+
+_STDLIB_NOOP_OVERRIDES = {
+    ("http.server.BaseHTTPRequestHandler", "log_message"),
+    ("cmd.Cmd", "emptyline"),
 }
 _NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
 _TAG_LABELS = {"TODO", "XXX/HACK"}
@@ -69,15 +77,82 @@ def _is_abstract_context(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
     idx = ctx.index
     if idx.subclasses.get(fq):
         return True  # a base class: subclasses fill it in
-    for base in idx.class_bases(fq):
+    return _parent_allows_placeholder(ctx, m, sym)
+
+
+def _resolve_import_alias(m: Module, name: str, aliases: dict[str, str]) -> str:
+    """Expand an imported alias unless a local definition shadows it."""
+    root, dot, tail = name.partition(".")
+    if root in m.symbols:
+        return ""
+    return aliases.get(root, root) + dot + tail
+
+
+def _has_abstract_decorator(m: Module, sym: Symbol) -> bool:
+    """Recognize abstract decorators, including imported aliases."""
+    if set(sym.decorators) & _ABSTRACT_DECORATORS:
+        return True
+    if not sym.decorators:
+        return False
+    aliases = pyfacts._module_import_aliases(m.imports)
+    return any(_resolve_import_alias(m, decorator, aliases) in _ABSTRACT_DECORATORS for decorator in sym.decorators)
+
+
+def _parent_method(ctx: CheckContext, base_fq: str, name: str) -> tuple[Module, Symbol] | None:
+    """Find the project method inherited through a base class."""
+    idx = ctx.index
+    owner = idx.lookup_member_owner(base_fq, name)
+    if owner is None:
+        return None
+    entry = idx.class_info(owner)
+    if entry is None:
+        return None
+    mod, info = entry
+    method = mod.symbols.get(f"{info.name}.{name}")
+    if method is None or method.kind != "method":
+        return None
+    return mod, method
+
+
+def _parent_allows_placeholder(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """Check whether an inherited method permits an empty override."""
+    owner = _owner_class(m, sym)
+    if not owner:
+        return False
+    idx = ctx.index
+    if sym.stub == "pass":
+        # An override that did real work before the change lost it, whatever its parent does.
+        if _markers_in(m, sym) or all(s.qualname != sym.qualname for s in ctx.new_symbols(m)):
+            return False
+        info = m.classes.get(owner)
+        if info is None:
+            return False
+        aliases = pyfacts._module_import_aliases(m.imports)
+        # Check project methods and standard library hooks in declared base order.
+        for base in info.bases:
+            core = base.split("[")[0]
+            ref = idx.resolve_dotted(m, core)
+            if ref is None:
+                resolved = _resolve_import_alias(m, core, aliases)
+                if (resolved, sym.name) in _STDLIB_NOOP_OVERRIDES:
+                    return True
+                continue
+            if ref.kind != "class":
+                continue
+            parent = _parent_method(ctx, ref.fq, sym.name)
+            if parent is None:
+                continue
+            p_mod, p_sym = parent
+            # An empty parent keeps the contract: `def close(self): pass` over an empty `close` is common.
+            return bool(p_sym.stub) or not _has_abstract_decorator(p_mod, p_sym)
+        return False
+
+    for base in idx.class_bases(f"{m.name}.{owner}"):
         if base is None or base.kind != "class":
             continue
-        parent_owner = idx.lookup_member_owner(base.fq, sym.name)
-        if parent_owner is not None:
-            p_mod, p_info = idx.class_info(parent_owner)  # type: ignore[misc]
-            parent_sym = p_mod.symbols.get(f"{p_info.name}.{sym.name}")
-            if parent_sym is not None and parent_sym.stub:
-                return True  # overriding a stub with a stub keeps the contract
+        parent = _parent_method(ctx, base.fq, sym.name)
+        if parent is not None and parent[1].stub:
+            return True
     return False
 
 
@@ -1606,6 +1681,44 @@ def _test_assertion_counts(
     return counts, used, set(helpers)
 
 
+def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
+    """Possible fixture arguments from the test and its ancestor conftest files."""
+    names = set()
+    paths = [m.path, *(str(parent / "conftest.py") for parent in PurePosixPath(m.path).parents)]
+    for path in paths:
+        source = _read_text(ctx, path, base=False)
+        if source is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            return {"*"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                names.update(alias.asname or alias.name for alias in node.names)
+            if isinstance(node, ast.Name) and node.id == "pytest_plugins" and isinstance(node.ctx, ast.Store):
+                return {"*"}  # external fixture providers are not resolved
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for deco in node.decorator_list:
+                func = deco.func if isinstance(deco, ast.Call) else deco
+                if pyfacts.dotted(func).rsplit(".", 1)[-1] != "fixture":
+                    continue
+                name = node.name
+                if isinstance(deco, ast.Call):
+                    if any(kw.arg is None for kw in deco.keywords):
+                        return {"*"}
+                    alias = next((kw.value for kw in deco.keywords if kw.arg == "name"), None)
+                    if alias is not None:
+                        if not isinstance(alias, ast.Constant) or not isinstance(alias.value, (str, type(None))):
+                            return {"*"}
+                        name = alias.value or name
+                names.add(name)
+                # a test may also pass a value to a fixture that it uses
+                names.update(arg.arg for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
+    return names
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -1620,6 +1733,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _pytest_settings_weakened(ctx)
     yield from _coverage_limit_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
+    yield from _disabled_linter_settings(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
@@ -1673,6 +1787,26 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             continue
         base = ctx.base_modules.get(m.path)
         before, after = _test_symbols(base), _test_symbols(m)
+        if own_names or _still_collected(ctx, m):
+            for qual, new in after.items():
+                if not _may_be_collected(m, new):
+                    continue
+                old = before.get(qual)
+                missing = sorted(set(new.parametrize_missing) - set(old.parametrize_missing if old else []))
+                if missing:
+                    fixtures = _parametrize_fixture_names(ctx, m)
+                    missing = [] if "*" in fixtures else [name for name in missing if name not in fixtures]
+                if missing:
+                    names = ", ".join(f"`{name}`" for name in missing)
+                    yield finding(
+                        "WC403",
+                        Severity.ERROR,
+                        m,
+                        new.line,
+                        f"test `{qual}` has parametrize names missing from its arguments: {names}",
+                        "Match the parametrized names to the test function arguments.",
+                        qual,
+                    )
         hiding = set()
         if own_names or _still_collected(ctx, m):
             for qual, new in after.items():
@@ -1808,6 +1942,149 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     f"test `{old.qualname}` was deleted",
                     "Restore the test, or justify its removal.",
                     old.qualname,
+                )
+
+
+def _load_toml(text: str) -> dict:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+
+
+def _ruff_rules(data: dict, key: str) -> set[str]:
+    """The rules under `key` and `extend-<key>`, in `[tool.ruff]` and `[tool.ruff.lint]` together."""
+    rules: set[str] = set()
+    for section in (("tool", "ruff"), ("tool", "ruff", "lint")):
+        for name in (key, f"extend-{key}"):
+            value = _toml_setting(data, *section, name)
+            if isinstance(value, list):
+                rules |= {item for item in value if isinstance(item, str)}
+    return rules
+
+
+def _ruff_covers(prefix: str, rule: str) -> bool:
+    """`F` covers `F821`, but `E` does not cover `ERA001`."""
+    if prefix in ("ALL", rule):
+        return True
+    letters = prefix.rstrip("0123456789")
+    return rule.startswith(prefix) and (prefix == "PL" or not rule[len(letters) :][:1].isalpha())
+
+
+def _newly_ignored_ruff_rules(old: dict, new: dict) -> list[str]:
+    old_ignored = _ruff_rules(old, "ignore")
+    old_on = _ruff_rules(old, "select")
+    has_select = any(
+        _toml_setting(old, *section, "select") is not None for section in (("tool", "ruff"), ("tool", "ruff", "lint"))
+    )
+
+    if not has_select:
+        old_on.update({"E4", "E7", "E9", "F"})
+
+    def overlaps(rule: str, prefixes: set[str]) -> bool:
+        return any(_ruff_covers(p, rule) or _ruff_covers(rule, p) for p in prefixes)
+
+    return sorted(
+        rule
+        for rule in _ruff_rules(new, "ignore")
+        if not any(_ruff_covers(p, rule) for p in old_ignored)
+        # A rule that did not run before is not switched off, e.g. `select` gains D and `ignore` gains D203.
+        and overlaps(rule, old_on)
+    )
+
+
+def _deleted_linter_config(ctx: CheckContext, where: PurePosixPath, names: tuple[str, ...]) -> tuple[str, str]:
+    for name in names:
+        path = str(where.parent / name)
+        if path in ctx.changes.deleted_other:
+            return name, ctx.changes.base_sources.get(path) or ""
+    return "", ""
+
+
+def _old_ruff_config(ctx: CheckContext, where: PurePosixPath, old: dict) -> dict:
+    name, text = _deleted_linter_config(ctx, where, (".ruff.toml", "ruff.toml", ".flake8"))
+    if name.endswith(".toml"):
+        return {"tool": {"ruff": _load_toml(text)}}
+    if name == ".flake8" and not isinstance(_toml_setting(old, "tool", "ruff"), dict):
+        ini = configparser.ConfigParser(interpolation=None)
+        with suppress(configparser.Error):
+            ini.read_string(text)
+            ignored = _ruff_rules(old, "ignore")
+            for key in ("ignore", "extend-ignore"):
+                ignored.update(ini.get("flake8", key, fallback="").replace(",", " ").split())
+            previous = _toml_setting(old, "tool", "ruff")
+            lint = dict(previous) if isinstance(previous, dict) else {}
+            lint["extend-ignore"] = sorted(ignored)
+            return {"tool": {"ruff": lint}}
+    return old
+
+
+def _linter_setting_line(text: str, added: set[int], rule: str | None = None) -> int:
+    # tomllib has no source positions. Probe candidate lines and let it resolve the
+    # setting, including dotted keys, multiline lists, and quoted table names.
+    lines = text.splitlines(keepends=True)
+    marker = "__wirecheck_location__"
+    while marker in text:
+        marker += "_"
+    pattern = re.compile(rf"""(["']){re.escape(rule)}\1""" if rule else r"\btrue\b")
+    candidates = [i for i, line in enumerate(lines) if pattern.search(line)]
+    for i in sorted(candidates, key=lambda i: i + 1 not in added):
+        replacement = f'"{marker}"' if rule else "false"
+        changed = pattern.sub(replacement, lines[i])
+        data = _load_toml("".join([*lines[:i], changed, *lines[i + 1 :]]))
+        if rule and marker in _ruff_rules(data, "ignore"):
+            return i + 1
+        if not rule and _toml_setting(data, "tool", "mypy", "ignore_errors") is False:
+            return i + 1
+    return 1
+
+
+def _disabled_linter_settings(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: a Ruff rule or mypy is switched off in pyproject.toml."""
+    for path, added in sorted(ctx.changes.added_lines.items()):
+        where = PurePosixPath(path)
+        if where.name != "pyproject.toml":
+            continue
+        old_text, new_text = _read_text(ctx, path, base=True), _read_text(ctx, path, base=False)
+        if not old_text or not new_text:
+            continue
+        old, new = _load_toml(old_text), _load_toml(new_text)
+        if not old:
+            continue
+        rules = {
+            rule: _linter_setting_line(new_text, added, rule)
+            for rule in _newly_ignored_ruff_rules(_old_ruff_config(ctx, where, old), new)
+        }
+        rules = {rule: no for rule, no in rules.items() if not _is_suppressed_wc403(new_text, no)}
+        if rules:
+            names = ", ".join(rules)
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                min(rules.values()),
+                f"Ruff now ignores {names} in the whole project",
+                "Fix what the rule reports, or ignore it only on the line that needs it.",
+                names,
+            )
+        ignore_errors = ("tool", "mypy", "ignore_errors")
+        if _toml_setting(new, *ignore_errors) is True and _toml_setting(old, *ignore_errors) is not True:
+            _, ini_text = _deleted_linter_config(ctx, where, ("mypy.ini", ".mypy.ini"))
+            ini = configparser.ConfigParser(interpolation=None)
+            with suppress(configparser.Error, ValueError):
+                ini.read_string(ini_text)
+                if ini.getboolean("mypy", "ignore_errors", fallback=False):
+                    continue
+            no = _linter_setting_line(new_text, added)
+            if not _is_suppressed_wc403(new_text, no):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    no,
+                    "mypy now ignores all errors (`ignore_errors = true`)",
+                    "Fix the type errors, or set it only for the modules that need it.",
+                    "ignore_errors",
                 )
 
 

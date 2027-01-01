@@ -52,10 +52,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from .gitdiff import PYTHON_SUFFIXES
 from .model import Severity
 
 STATE_FILE = "stop_state.json"
-PY_SUFFIXES = (".py", ".pyi", ".ipynb")
+PY_SUFFIXES = (*PYTHON_SUFFIXES, ".pyi", ".ipynb")
 
 
 # ------------------------------------------------------------------ helpers

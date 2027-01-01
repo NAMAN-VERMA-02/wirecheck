@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
+PYTHON_SUFFIXES = (".py", ".pyw")
+
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _SUBMODULE_MODE = "160000"
 _SYMLINK_MODE = "120000"
@@ -79,7 +81,7 @@ def is_notebook(path: str) -> bool:
 
 
 def has_code(path: str) -> bool:
-    return path.endswith(".py") or is_notebook(path)
+    return path.endswith(PYTHON_SUFFIXES) or is_notebook(path)
 
 
 _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
@@ -96,6 +98,10 @@ def is_recipe_file(path: str) -> bool:
 
 
 _PYTEST_SETTINGS_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", ".coveragerc"})
+
+
+def is_linter_config(path: str) -> bool:
+    return path.rsplit("/", 1)[-1] in {"ruff.toml", ".ruff.toml", "mypy.ini", ".mypy.ini", ".flake8"}
 
 
 def is_pytest_settings(path: str) -> bool:
@@ -420,7 +426,7 @@ class StagedTree:
                 raw = data[self.blobs[p]]
                 if raw is None:
                     raise GitError(f"could not read staged file {p}")
-                texts[p] = decode_source(raw) if p.endswith(".py") else decode_text(raw)
+                texts[p] = decode_source(raw) if p.endswith(PYTHON_SUFFIXES) else decode_text(raw)
         return texts
 
 
@@ -527,7 +533,7 @@ def collect_at_root(
     wanted = _normalise_paths(top, paths)
 
     def keep(p: str | None) -> bool:
-        return p is not None and (p.endswith(".py") or is_notebook(p) or not only_python)
+        return p is not None and (has_code(p) or not only_python)
 
     against = base_rev if base_rev is not None else _empty_tree_id(top)
     cmd = ["diff", *_diff_flags(), "--raw", "--numstat", "-z", "--no-abbrev"]
@@ -554,7 +560,7 @@ def collect_at_root(
             e.status != "C"
             and old_is_file
             and e.old is not None
-            and not e.old.endswith(".py")
+            and not e.old.endswith(PYTHON_SUFFIXES)
             and (e.new is None or e.new != e.old)
         ):
             cs.deleted_other[e.old] = e.new if (new_is_file and e.new != e.old) else ""
@@ -568,7 +574,7 @@ def collect_at_root(
         ):
             # `a.py` renamed to `a.txt`, or converted to a notebook by jupytext: the module is gone, and the
             # new file is not a version of it.
-            if old.endswith(".py"):
+            if old.endswith(PYTHON_SUFFIXES):
                 cs.deleted_files.add(old)
                 cs.base_sources[old] = None  # filled below
             old = None
@@ -612,12 +618,13 @@ def collect_at_root(
 
     # Contents: the base version of every changed or deleted file, and in staged mode the
     # staged version, read with one batch call each.
+    migrated_configs = {p for p in cs.deleted_other if is_linter_config(p)}
     base_specs = {}
     if base_rev is not None:
         for p, old in old_of.items():
             if old is not None:
                 base_specs[p] = f"{base_rev}:{old}"
-        for p in cs.deleted_files:
+        for p in cs.deleted_files | migrated_configs:
             base_specs[p] = f"{base_rev}:{p}"
     blobs = read_blobs(top, base_specs.values()) if base_specs else {}
     staged_blobs = read_blobs(top, (f":{p}" for p in new_with_content)) if staged else {}
@@ -647,7 +654,7 @@ def collect_at_root(
             continue
         cs.base_sources[p] = src
         cs.added_lines[p] = added.get(p, set())
-    for p in list(cs.deleted_files):
+    for p in cs.deleted_files | migrated_configs:
         spec = base_specs.get(p)
         cs.base_sources[p] = _text(blobs.get(spec)) if spec else None
     return cs
