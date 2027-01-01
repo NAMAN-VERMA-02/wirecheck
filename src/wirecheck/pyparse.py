@@ -454,6 +454,7 @@ class _Collector(ast.NodeVisitor):
         # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
         self.shadowed = shadowed or set()
         self.rebound = rebound or set()
+        self.containers: set[str] = set()  # names that mean a container with one item type
         self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
         self.func_depth = 0
@@ -673,7 +674,7 @@ class _Collector(ast.NodeVisitor):
         self_type = ""
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
-        self.envs.append(pyfacts.local_types(node, node.body, self_type))
+        self.envs.append(pyfacts.local_types(node, node.body, self_type, self.containers, self.rebound))
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
@@ -1599,9 +1600,10 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
+    collector.containers = pyfacts.item_containers(tree, collector.shadowed)
     collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
-    collector.envs.append(pyfacts.local_types(None, tree.body))
+    collector.envs.append(pyfacts.local_types(None, tree.body, "", collector.containers, collector.rebound))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:

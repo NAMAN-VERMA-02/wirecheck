@@ -281,19 +281,47 @@ def annotation_type(node: ast.expr | None) -> str:
 
 
 # `x: list[Cart]` says that a `for` loop over `x` gives carts. A `dict` gives its keys, so it is not here.
-_ITEM_CONTAINERS = {"list", "set", "tuple", "Iterable", "Sequence", "List", "Set", "Tuple"}
-_ITEM_CONTAINERS |= {f"typing.{name}" for name in ("List", "Set", "Tuple", "Iterable", "Sequence")}
-_ITEM_CONTAINERS |= {"collections.abc.Iterable", "collections.abc.Sequence"}
+_BUILTIN_CONTAINERS = ("list", "set", "tuple")
+_TYPING_CONTAINERS = {
+    "typing": ("List", "Set", "Tuple", "Iterable", "Sequence"),
+    "collections.abc": ("Iterable", "Sequence"),
+}
 
 
-def item_type(node: ast.expr | None) -> str:
+def item_containers(tree: ast.Module, shadowed: set[str]) -> set[str]:
+    """How this module writes the containers of `item_type`. A project's own `Sequence` is not one."""
+    found = set(_BUILTIN_CONTAINERS) - shadowed
+    other: set[str] = set()  # names that something else binds
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            members = _TYPING_CONTAINERS.get(node.module or "", ()) if not node.level else ()
+            for alias in node.names:
+                (found if alias.name in members else other).add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _TYPING_CONTAINERS:
+                    prefix = alias.asname or alias.name
+                    found |= {f"{prefix}.{member}" for member in _TYPING_CONTAINERS[alias.name]}
+        elif isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            other.add(node.name)
+    return found - other
+
+
+def _pattern_and_handler_names(node: ast.AST) -> str | None:
+    """A name that is bound without an `ast.Name` node: by a `match` pattern or by `except ... as`."""
+    if isinstance(node, ast.MatchAs | ast.MatchStar | ast.ExceptHandler):
+        return node.name
+    return node.rest if isinstance(node, ast.MatchMapping) else None
+
+
+def item_type(node: ast.expr | None, containers: set[str]) -> str:
     """The class of every item of an annotated container, or "" when it is not one known class."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         try:
-            return item_type(ast.parse(node.value, mode="eval").body)
+            return item_type(ast.parse(node.value, mode="eval").body, containers)
         except SyntaxError:
             return ""
-    if not isinstance(node, ast.Subscript) or dotted(node.value) not in _ITEM_CONTAINERS:
+    if not isinstance(node, ast.Subscript) or dotted(node.value) not in containers:
         return ""
     inner = node.slice
     if dotted(node.value).rsplit(".", 1)[-1].lower() == "tuple":
@@ -1600,7 +1628,13 @@ def _collect_self_stores(
                 declared.setdefault(t.attr, set()).add(annotation_type(sub.annotation))
 
 
-def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
+def local_types(
+    func: FunctionNode | None,
+    body: list[ast.stmt],
+    self_type: str = "",
+    containers: set[str] = frozenset(),
+    rebound: set[str] = frozenset(),
+) -> dict[str, str]:
     """Receiver types for names bound in one scope. "" marks a name whose type is unknown.
 
     A name gets a type only when every binding in the scope agrees: an annotation, an
@@ -1623,16 +1657,19 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             else:
                 param_types[a.arg] = annotation_type(a.annotation)
                 bind(a.arg, param_types[a.arg])
-                item_types[a.arg] = item_type(a.annotation)
+                item_types[a.arg] = item_type(a.annotation, containers)
         for extra in (func.args.vararg, func.args.kwarg):
             if extra is not None:
                 bind(extra.arg, "")
     # A container keeps its item type only when nothing in the scope binds its name again.
     stores = Counter(n.id for n in _walk_own(body) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load))
-    item_types = {name: typ for name, typ in item_types.items() if typ and not stores[name]}
+    stores.update(filter(None, map(_pattern_and_handler_names, _walk_own(body))))
+    item_types = {name: typ for name, typ in item_types.items() if not stores[name]}
     for node in _walk_own(body):
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and stores[node.target.id] == 1:
-            item_types[node.target.id] = item_type(node.annotation)
+            item_types[node.target.id] = item_type(node.annotation, containers)
+    # `global` / `nonlocal` lets another function put a different container under the name.
+    item_types = {name: typ for name, typ in item_types.items() if typ and name not in rebound}
     loop_types = {
         id(node.target): item_types.get(node.iter.id, "")
         for node in _walk_own(body)

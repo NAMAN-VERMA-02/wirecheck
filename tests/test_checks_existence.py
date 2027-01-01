@@ -2806,3 +2806,50 @@ def test_wc105_loop_over_an_annotated_local(tmp_path):
 )
 def test_wc105_loop_variable_that_stays_unknown(tmp_path, body):
     assert not _loop_findings(tmp_path, body)
+
+
+_LOOP = "    for cart in carts:\n        cart.totl()\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # a `Sequence` of the project's own says nothing about the items
+        "from app.seq import Sequence\n\n\ndef report(carts: Sequence[Cart]):\n" + _LOOP,
+        "class Sequence:\n    pass\n\n\ndef report(carts: Sequence[Cart]):\n" + _LOOP,
+        # a `match` pattern binds the name again
+        "def report(carts: list[Cart], value):\n    match value:\n        case [*carts]:\n            pass\n" + _LOOP,
+        "def report(carts: list[Cart], value):\n    match value:\n        case carts:\n            pass\n" + _LOOP,
+        "def report(carts: list[Cart], value):\n    match value:\n        case {**carts}:\n            pass\n" + _LOOP,
+        # another function assigns a new list
+        "def report(carts: list[Cart]):\n    def reset():\n        nonlocal carts\n        carts = load()\n\n"
+        "    reset()\n" + _LOOP,
+        "carts: list[Cart] = []\n\n\ndef reset():\n    global carts\n    carts = load()\n\n\nreset()\n"
+        "for cart in carts:\n    cart.totl()\n",
+    ],
+)
+def test_wc105_container_whose_items_are_not_certain(tmp_path, body):
+    Repo(tmp_path).write({"app/seq.py": "class Sequence:\n    pass\n"})
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/cart.py": _CART, "app/report.py": "x = 1\n"}).commit()
+    repo.write({"app/report.py": "from app.cart import Cart\n\n\n" + body})
+    assert not [f for f in findings_for(repo.check(), "WC105") if "totl" in f.message]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "from typing import Sequence",
+        "from collections.abc import Sequence",
+        "from typing import Sequence as Seq",
+        "import typing as t",
+        "import collections.abc",
+    ],
+)
+def test_wc105_container_imported_from_typing_or_collections(tmp_path, header):
+    name = {"import typing as t": "t.Sequence", "import collections.abc": "collections.abc.Sequence"}.get(
+        header, "Seq" if header.endswith("Seq") else "Sequence"
+    )
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/cart.py": _CART, "app/report.py": "x = 1\n"}).commit()
+    body = f"def report(carts: {name}[Cart]):\n{_LOOP}"
+    repo.write({"app/report.py": f"{header}\nfrom app.cart import Cart\n\n\n{body}"})
+    assert len([f for f in findings_for(repo.check(), "WC105") if "totl" in f.message]) == 1
