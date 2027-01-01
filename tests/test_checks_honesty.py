@@ -743,6 +743,51 @@ def test_wc402_give_up_phrases(repo):
     assert len(found) == 2 and all(f.severity.value == "warning" for f in found)
 
 
+@pytest.mark.parametrize(
+    "comment, expected",
+    [
+        ("# pretend the upload worked", "pretend it worked"),
+        ("# would normally call the API", "would normally"),
+        ("# In production you would call the payment service", "in production you would"),
+        ("# skip auth for now", "skip auth for now"),
+    ],
+)
+def test_wc402_issue_631_give_up_phrases(repo, comment, expected):
+    repo.write(
+        _pay(
+            f"""
+            def refund(order):
+                {comment}
+                return order
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC402")
+    assert f.severity.value == "warning" and expected in f.hint and comment.lstrip("# ") in f.message
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# in production the cache is larger",
+        "# users can skip auth for public pages",
+        "# do not pretend the upload worked",
+        "# skip auth for now-disabled endpoint",
+    ],
+)
+def test_wc402_issue_631_near_misses_stay_silent(repo, comment):
+    repo.write(
+        _pay(
+            f"""
+            def refund(order):
+                {comment}
+                return order
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"])}).commit("note")
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"]) + "\n# TODO: add currency\n"})

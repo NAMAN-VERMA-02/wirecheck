@@ -189,6 +189,28 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "skipping validation for now",
         re.compile(r"\bskip(?:ping)? validation for now\b(?!-)", re.IGNORECASE),
     ),
+    (
+        "pretend it worked",
+        re.compile(
+            r"(?<!\bnot )(?<!\bnever )(?<!\bdon't )\bpretend(?:ing)? (?:the \w+ |it |this )?(?:worked|succeeded)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "would normally",
+        re.compile(
+            r"\bwould normally (?:call|fetch|send|query|write|save|store|upload|download|hit|use|invoke|notify|charge|read|load|check|validate|authenticate|persist|log)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "in production you would",
+        re.compile(r"\bin production,? (?:you|we|this) would\b", re.IGNORECASE),
+    ),
+    (
+        "skip auth for now",
+        re.compile(r"\bskip(?:ping)? auth(?:entication|orization)? for now\b(?!-)", re.IGNORECASE),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
