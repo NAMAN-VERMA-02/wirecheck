@@ -1096,7 +1096,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
         optional_names = {(imp.module, imp.name) for imp in m.imports if imp.in_try and not imp.level}
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
-            if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
+            if imp.level or not imp.module or imp.in_try or imp.env_checked or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
             if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):

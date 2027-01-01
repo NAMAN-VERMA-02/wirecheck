@@ -82,6 +82,7 @@ _LOGGING_MODULES = {"logging", "structlog", "loguru"}
 
 # What an `if` reads when it asks about the Python version, or whether a module is there at all.
 _VERSION_READS = {"version_info", "hexversion", "python_version", "python_version_tuple", "find_spec"}
+_PLATFORM_READS = frozenset({"sys.platform", "os.name"})
 _VERSION_FLAG = re.compile(r"(?i)(^|_)py(thon)?_?((ge|gte|lt)_?)?3")  # `PY311`, `IS_PY3_11`, from a compat module
 
 
@@ -380,6 +381,7 @@ class _Collector(ast.NodeVisitor):
         self.type_checking_depth = 0
         self.debug_depth = 0
         self.version_depth = 0
+        self.env_depth = 0  # version / sys.platform / os.name guards (excludes find_spec)
         self.main_depth = 0
         self.version_flags: set[str] = set()  # names assigned from a look at the version
         self.envs: list[dict[str, str]] = []
@@ -588,9 +590,11 @@ class _Collector(ast.NodeVisitor):
             self.own_name = node.name
         self.func_depth += 1
         outer_version_depth = self.version_depth  # an early `return` covers only the rest of this function
+        outer_env_depth = self.env_depth
         for stmt in node.body:
             self.visit(stmt)
         self.version_depth = outer_version_depth
+        self.env_depth = outer_env_depth
         self.func_depth -= 1
         if self._at_top:
             self.own_name = ""
@@ -861,6 +865,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    env_checked=self.env_depth > 0,
                     in_main=self.main_depth > 0,
                 )
             )
@@ -886,6 +891,7 @@ class _Collector(ast.NodeVisitor):
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                         version_checked=self.version_depth > 0,
+                        env_checked=self.env_depth > 0,
                         in_main=self.main_depth > 0,
                     )
                 )
@@ -903,6 +909,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    env_checked=self.env_depth > 0,
                     in_main=self.main_depth > 0,
                 )
             )
@@ -1051,6 +1058,19 @@ class _Collector(ast.NodeVisitor):
                 return True
         return False
 
+    def _reads_env(self, node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            name = sub.id if isinstance(sub, ast.Name) else sub.attr if isinstance(sub, ast.Attribute) else ""
+            if (
+                (name in _VERSION_READS and name != "find_spec")
+                or name in self.version_flags
+                or _VERSION_FLAG.search(name)
+            ):
+                return True
+            if isinstance(sub, ast.Attribute) and pyfacts.dotted(sub) in _PLATFORM_READS:
+                return True
+        return False
+
     def visit_If(self, node: ast.If) -> None:
         test = node.test
         is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
@@ -1066,11 +1086,13 @@ class _Collector(ast.NodeVisitor):
             self.mod.is_entry = True
         is_debug = pyfacts.is_debug_guard(test)
         versioned = self._reads_version(test)
+        env_guarded = self._reads_env(test)
         pos_guards, neg_guards = pyfacts.file_existence_guards(
             test, imports=self.mod.imports, shadowed=self._shadowed_imports()
         )
         self.visit(test)
         self.version_depth += versioned
+        self.env_depth += env_guarded
         if is_tc:
             self.type_checking_depth += 1
         if is_debug:
@@ -1108,6 +1130,7 @@ class _Collector(ast.NodeVisitor):
             and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
         )
         self.version_depth -= versioned and not leaves
+        self.env_depth -= env_guarded and not leaves
         if neg_guards and pyfacts.terminates_scope(node.body[-1]):
             self.guarded_paths |= neg_guards
 
