@@ -493,7 +493,10 @@ def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
     assert not findings_for(short.check(), "WC304")
 
 
-@pytest.mark.parametrize("template_name", [".env.example", ".env.sample", ".env.template"])
+@pytest.mark.parametrize(
+    "template_name",
+    [".env.example", ".env.sample", ".env.template", ".env.dist", "env.example", ".env.local.example"],
+)
 def test_wc304_new_env_var_missing_from_env_template(tmp_path, template_name):
     repo = (
         Repo(tmp_path)
@@ -637,6 +640,23 @@ def test_wc304_silent_when_env_read_moved_across_files(tmp_path):
             "app/new.py": "import os\n\nLEGACY = os.environ['MOVED_KEY']\n",
         }
     )
+    assert not findings_for(repo.check(), "WC304")
+
+
+@pytest.mark.parametrize("private_name", [".env", ".env.local", "env"])
+def test_wc304_private_env_files_are_not_templates(tmp_path, private_name):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                private_name: "DATABASE_URL=postgres://localhost/app\n",
+                "app/__init__.py": "",
+                "app/billing.py": "import os\n\ndef db_url():\n    return os.environ['DATABASE_URL']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/billing.py": "import os\n\ndef stripe_key():\n    return os.environ['STRIPE_KEY']\n"})
     assert not findings_for(repo.check(), "WC304")
 
 
