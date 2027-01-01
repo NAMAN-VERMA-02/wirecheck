@@ -2346,6 +2346,39 @@ def test_wc105_class_getitem_does_not_make_instances_indexable(repo):
     assert "__getitem__" in f.message
 
 
+def test_wc105_indexing_is_silent_when_a_project_decorator_may_add_getitem(repo):
+    repo.write(
+        {
+            "app/box.py": "def indexable(cls):\n    cls.__getitem__ = lambda self, key: 0\n    return cls\n"
+            "\n\n@indexable\nclass Box:\n    pass\n"
+            '\n\ndef f(b: Box):\n    return b["total"]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_indexing_is_silent_when_a_decorator_rebuilds_the_class(repo):
+    repo.write(
+        {
+            "app/box.py": "def indexable(cls):\n"
+            '    return type(cls.__name__, (cls,), {"__getitem__": lambda self, key: 0})\n'
+            "\n\n@indexable\nclass Box:\n    pass\n"
+            '\n\ndef f(b: Box):\n    return b["total"]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_indexing_is_silent_when_new_returns_another_type(repo):
+    repo.write(
+        {
+            "app/box.py": 'class Box:\n    def __new__(cls):\n        return {"a": 1}\n'
+            '\n\ndef f(b: Box):\n    return b["total"]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_indexing_a_value_that_is_assigned_is_not_judged(repo):
     repo.write({"app/box.py": f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    b["total"] = 1\n'})
     assert not findings_for(repo.check(), "WC105")
