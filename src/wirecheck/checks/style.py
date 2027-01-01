@@ -80,28 +80,23 @@ def bare_except_drift(ctx: CheckContext) -> Iterator[Finding]:
                     f"({bare.confidence:.0%} of {bare.support} modules)",
                     "Catch the specific exception you expect.",
                 )
-        for line in m.swallowed_excepts:
-            if swallowed and swallowed.value == "not_swallowed" and ctx.is_new_line(m, line):
-                yield finding(
-                    "WC503",
-                    Severity.WARNING,
-                    m,
-                    line,
-                    "this `except` catches every error and does nothing; this project avoids that "
-                    f"({swallowed.confidence:.0%} of {swallowed.support} modules with an `except`)",
-                    "Catch the specific exception you expect, or log the error.",
-                )
-        for line in m.suppressed_excepts:
-            if swallowed and swallowed.value == "not_swallowed" and ctx.is_new_line(m, line):
-                yield finding(
-                    "WC503",
-                    Severity.WARNING,
-                    m,
-                    line,
-                    "this `with suppress(Exception)` catches every error and does nothing; this project avoids that "
-                    f"({swallowed.confidence:.0%} of {swallowed.support} modules with an `except`)",
-                    "Catch the specific exception you expect, or log the error.",
-                )
+        for lines, reason in (
+            (m.swallowed_excepts, "this `except` catches every error and does nothing; this project avoids that "),
+            (
+                m.suppressed_excepts,
+                "this `with suppress(Exception)` catches every error and does nothing; this project avoids that ",
+            ),
+        ):
+            for line in lines:
+                if swallowed and swallowed.value == "not_swallowed" and ctx.is_new_line(m, line):
+                    yield finding(
+                        "WC503",
+                        Severity.WARNING,
+                        m,
+                        line,
+                        f"{reason}({swallowed.confidence:.0%} of {swallowed.support} modules with an `except`)",
+                        "Catch the specific exception you expect, or log the error.",
+                    )
 
 
 def import_style_drift(ctx: CheckContext) -> Iterator[Finding]:

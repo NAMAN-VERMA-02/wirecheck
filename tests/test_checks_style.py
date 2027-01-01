@@ -191,6 +191,7 @@ def store(order):
     [
         "contextlib.suppress(Exception)",
         "contextlib.suppress(BaseException)",
+        "contextlib.suppress(KeyError, Exception)",
         "suppress(Exception)",
         "contextlib.suppress(builtins.Exception)",
     ],
@@ -214,6 +215,18 @@ def test_suppress_every_error_is_reported(repo, expr):
 def test_suppress_narrow_or_other_errors_is_not_reported(repo, expr):
     repo.write({"app/store.py": SUPPRESS.format(expr=expr), "app/mod0.py": "import app.store\n" + _module(0)})
     assert not findings_for(repo.check(), "WC503")
+
+
+def test_suppress_import_alias_is_reported(repo):
+    source = (
+        "from contextlib import suppress as quiet\n\n"
+        "def store(order):\n"
+        "    with quiet(Exception):\n"
+        "        order.save()\n"
+    )
+    repo.write({"app/store.py": source, "app/mod0.py": "import app.store\n" + _module(0)})
+    (f,) = findings_for(repo.check(), "WC503")
+    assert (f.path, f.line) == ("app/store.py", 4)
 
 
 def test_local_suppress_function_is_not_reported(repo):
