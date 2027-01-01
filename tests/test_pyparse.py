@@ -824,3 +824,37 @@ def test_path_refs_cwd_changed_persistence_and_branches():
         NameUse("data/try_else.json", 40),
         NameUse("data/independent.json", 55),
     ]
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_multiline_ignore_97_statement_edges(first):
+    comment = "  # wirecheck: ignore[WC104]"
+    src = (
+        "def f():\n"
+        f"    return dict({comment if first else ''}\n"
+        "        total=undefined_total,\n"
+        f"    ){'' if first else comment}\n"
+        "    print(unrelated)\n"
+    )
+    m = parse(src)
+    assert all(m.suppressions[line] == {"WC104"} for line in (2, 3, 4))
+    assert 5 not in m.suppressions
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():  # wirecheck: ignore[WC104]\n    return missing\n",
+        "if ready:  # wirecheck: ignore[WC104]\n    print(missing)\n",
+        "def f(\n    x,\n):  # wirecheck: ignore[WC104]\n    return missing\n",
+    ],
+)
+def test_multiline_ignore_97_compound_body_not_suppressed(source):
+    m = parse(source)
+    assert len(m.suppressions) == 1
+    assert len(source.splitlines()) not in m.suppressions
+
+
+def test_multiline_ignore_97_middle_line_stays_local():
+    m = parse("x = dict(\n    a=missing,  # wirecheck: ignore[WC104]\n    b=other,\n)\n")
+    assert m.suppressions == {2: {"WC104"}}

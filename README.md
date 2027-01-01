@@ -347,7 +347,7 @@ The agent hooks and the GitHub Action use the settings from **before** the chang
 check off. They say so when the settings differ. New settings count there once they are committed or merged. A plain
 `wirecheck check` uses them at once; `--settings-from-base` gives it the strict behaviour too.
 
-Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`). Put `# wirecheck: ignore-file`
+Silence one line with `# wirecheck: ignore[WC105]` (or `# wirecheck: ignore`). On a multiline simple statement, an ignore on the first or last line covers that statement, not a compound statement's body. Put `# wirecheck: ignore-file`
 before the first statement to silence the whole file, or name the rules with `# wirecheck: ignore-file[WC105]`.
 The brackets take rule ids and names, such as `ignore[unknown-member]`.
 

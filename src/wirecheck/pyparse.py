@@ -266,13 +266,43 @@ def _ignored_rules(bracket: str | None) -> set[str]:
     return {_RULE_IDS[key] for key in keys if key in _RULE_IDS}
 
 
+def _simple_statement_edges(tree: ast.Module) -> dict[int, list[tuple[int, int]]]:
+    compound = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        ast.TryStar,
+        ast.Match,
+    )
+    edges: dict[int, list[tuple[int, int]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt) or isinstance(node, compound):
+            continue
+        start, end = node.lineno, node.end_lineno
+        if end is None:
+            continue
+        for line in {start, end}:
+            edges.setdefault(line, []).append((start, end))
+    return edges
+
+
 def _scan_comments(
-    source: str, first_statement_line: int | None = None
+    source: str,
+    first_statement_line: int | None = None,
+    tree: ast.Module | None = None,
 ) -> tuple[dict[int, set[str]], list[Marker], set[str]]:
     """Inline suppressions, whole-file ignores and markers, from comments only."""
     suppressions: dict[int, set[str]] = {}
     file_suppressions: set[str] = set()
     markers: list[Marker] = []
+    edges = None
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type != tokenize.COMMENT:
@@ -283,7 +313,16 @@ def _scan_comments(
                 file_suppressions.update(_ignored_rules(f.group(1)))
             m = _SUPPRESS_RE.search(tok.string)
             if m:
-                suppressions.setdefault(line, set()).update(_ignored_rules(m.group(1)))
+                rules = _ignored_rules(m.group(1))
+                suppressions.setdefault(line, set()).update(rules)
+                if rules and tree is not None:
+                    if edges is None:
+                        edges = _simple_statement_edges(tree)
+                    spans = edges.get(line, [])
+                    if len(spans) == 1:
+                        start, end = spans[0]
+                        for covered in range(start, end + 1):
+                            suppressions.setdefault(covered, set()).update(rules)
             n = _NOQA_RE.search(tok.string)
             if n:
                 mapped = {_NOQA_MAP[c.strip().upper()] for c in n.group(1).split(",") if c.strip().upper() in _NOQA_MAP}
@@ -1645,7 +1684,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     if tree.body:
         first = tree.body[0]
         first_line = min([first.lineno, *(d.lineno for d in getattr(first, "decorator_list", []))])
-    mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line)
+    mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line, tree)
     _classify_coverage_markers(tree, comment_markers, mod.imports)
     mod.markers.extend(comment_markers)
     mod.markers.sort(key=lambda mk: mk.line)

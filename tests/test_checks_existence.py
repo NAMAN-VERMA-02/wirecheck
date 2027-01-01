@@ -2747,3 +2747,20 @@ def test_wc100_newer_syntax_odd_ruff_table_and_inline_script(tmp_path, tool, hea
     repo = Repo(tmp_path).write({"pyproject.toml": project + tool}).commit()
     repo.write({"run.py": head + "match 1:\n    case _:\n        pass\n"})
     assert len(findings_for(repo.check(), "WC100")) == count
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_wc104_multiline_statement_ignore(repo, first):
+    comment = "  # wirecheck: ignore[WC104]"
+    source = (
+        "def handler():\n"
+        f"    return dict({comment if first else ''}\n"
+        "        total=undefined_total,\n"
+        f"    ){'' if first else comment}\n"
+        "\ndef other():\n"
+        "    return unrelated\n"
+    )
+    repo.write({"app/api.py": source})
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC104")
+        assert "`unrelated`" in f.message
