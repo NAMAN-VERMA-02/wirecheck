@@ -280,6 +280,32 @@ def annotation_type(node: ast.expr | None) -> str:
     return ""
 
 
+# `x: list[Cart]` says that a `for` loop over `x` gives carts. A `dict` gives its keys, so it is not here.
+_ITEM_CONTAINERS = {"list", "set", "tuple", "Iterable", "Sequence", "List", "Set", "Tuple"}
+_ITEM_CONTAINERS |= {f"typing.{name}" for name in ("List", "Set", "Tuple", "Iterable", "Sequence")}
+_ITEM_CONTAINERS |= {"collections.abc.Iterable", "collections.abc.Sequence"}
+
+
+def item_type(node: ast.expr | None) -> str:
+    """The class of every item of an annotated container, or "" when it is not one known class."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return item_type(ast.parse(node.value, mode="eval").body)
+        except SyntaxError:
+            return ""
+    if not isinstance(node, ast.Subscript) or dotted(node.value) not in _ITEM_CONTAINERS:
+        return ""
+    inner = node.slice
+    if dotted(node.value).rsplit(".", 1)[-1].lower() == "tuple":
+        # Only `tuple[X, ...]` has one item type. `tuple[X]` and `tuple[X, Y]` stay unknown.
+        if not (isinstance(inner, ast.Tuple) and len(inner.elts) == 2):
+            return ""
+        inner, rest = inner.elts
+        if not (isinstance(rest, ast.Constant) and rest.value is Ellipsis):
+            return ""
+    return annotation_type(inner)
+
+
 def constructor_type(value: ast.expr | None) -> str:
     """`Foo(...)` or `pkg.Foo(...)` → "Foo"/"pkg.Foo" when it looks like a class call.
 
@@ -1577,9 +1603,9 @@ def _collect_self_stores(
 def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
     """Receiver types for names bound in one scope. "" marks a name whose type is unknown.
 
-    A name gets a type only when every binding in the scope agrees: an annotation, or
-    an assignment from a class call. Anything else (loops, tuple unpacking, other calls)
-    makes it unknown, so the checks stay silent about it.
+    A name gets a type only when every binding in the scope agrees: an annotation, an
+    assignment from a class call, or a `for` loop over an annotated container. Anything
+    else (other loops, tuple unpacking, other calls) makes it unknown, so the checks stay silent about it.
     """
     seen: dict[str, set[str]] = {}
 
@@ -1587,6 +1613,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         seen.setdefault(name, set()).add(typ)
 
     param_types: dict[str, str] = {}
+    item_types: dict[str, str] = {}  # name of an annotated container -> class of its items
     if func is not None:
         params = func.args.posonlyargs + func.args.args
         decos = {dotted(d) for d in func.decorator_list}
@@ -1596,9 +1623,21 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             else:
                 param_types[a.arg] = annotation_type(a.annotation)
                 bind(a.arg, param_types[a.arg])
+                item_types[a.arg] = item_type(a.annotation)
         for extra in (func.args.vararg, func.args.kwarg):
             if extra is not None:
                 bind(extra.arg, "")
+    # A container keeps its item type only when nothing in the scope binds its name again.
+    stores = Counter(n.id for n in _walk_own(body) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load))
+    item_types = {name: typ for name, typ in item_types.items() if typ and not stores[name]}
+    for node in _walk_own(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and stores[node.target.id] == 1:
+            item_types[node.target.id] = item_type(node.annotation)
+    loop_types = {
+        id(node.target): item_types.get(node.iter.id, "")
+        for node in _walk_own(body)
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and isinstance(node.iter, ast.Name)
+    }
     for node in _walk_own(body):
         if isinstance(node, ast.Assign):
             # A bare alias (`x = dep`) stays unknown: `dep` may be rebound before it.
@@ -1615,7 +1654,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             for n in ast.walk(node.target):
                 if isinstance(n, ast.Name):
-                    bind(n.id, "")
+                    bind(n.id, loop_types.get(id(n), ""))
         elif isinstance(node, ast.withitem) and node.optional_vars is not None:
             for n in ast.walk(node.optional_vars):
                 if isinstance(n, ast.Name):

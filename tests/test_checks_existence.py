@@ -2764,3 +2764,45 @@ def test_wc104_multiline_statement_ignore(repo, first):
     for _ in range(2):
         (f,) = findings_for(repo.check(use_cache=True), "WC104")
         assert "`unrelated`" in f.message
+
+
+_CART = "class Cart:\n    def total(self):\n        return 0\n"
+
+
+def _loop_findings(tmp_path, body):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/cart.py": _CART, "app/report.py": "x = 1\n"}).commit()
+    repo.write({"app/report.py": "from typing import Iterable, Sequence\nfrom app.cart import Cart\n\n\n" + body})
+    return [f for f in findings_for(repo.check(), "WC105") if "totl" in f.message]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["list[Cart]", "set[Cart]", "tuple[Cart, ...]", "Iterable[Cart]", "Sequence[Cart]", '"list[Cart]"'],
+)
+def test_wc105_loop_variable_of_an_annotated_container(tmp_path, annotation):
+    body = f"def report(carts: {annotation}):\n    for cart in carts:\n        cart.totl()\n"
+    assert len(_loop_findings(tmp_path, body)) == 1
+
+
+def test_wc105_loop_over_an_annotated_local(tmp_path):
+    body = "def report():\n    carts: list[Cart] = []\n    for cart in carts:\n        cart.totl()\n"
+    assert len(_loop_findings(tmp_path, body)) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def report(carts: dict[Cart, int]):\n    for cart in carts:\n        cart.totl()\n",
+        "def report(carts: tuple[Cart, int]):\n    for cart in carts:\n        cart.totl()\n",
+        "def report(carts: list):\n    for cart in carts:\n        cart.totl()\n",
+        "def report(carts: list[Cart | int]):\n    for cart in carts:\n        cart.totl()\n",
+        "def report(carts: list[Cart]):\n    carts = load()\n    for cart in carts:\n        cart.totl()\n",
+        "def report(carts: list[Cart]):\n    for cart in carts:\n        cart = wrap(cart)\n        cart.totl()\n",
+        "def report(carts: list[Cart]):\n    for n, cart in carts:\n        cart.totl()\n",
+        "def report(carts: list[Cart]):\n    for cart in reversed(carts):\n        cart.totl()\n",
+        "def report(carts: list[Cart], other):\n    for cart in carts:\n        pass\n"
+        "    for cart in other:\n        cart.totl()\n",
+    ],
+)
+def test_wc105_loop_variable_that_stays_unknown(tmp_path, body):
+    assert not _loop_findings(tmp_path, body)
