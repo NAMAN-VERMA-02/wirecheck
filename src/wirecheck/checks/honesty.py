@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import configparser
 import re
 import shlex
@@ -1719,6 +1720,108 @@ def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
     return names
 
 
+def _builtin_exc(name: str) -> type[BaseException] | None:
+    obj = getattr(builtins, name, None)
+    return obj if isinstance(obj, type) and issubclass(obj, BaseException) else None
+
+
+def _raises_call_kind(call: ast.Call) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Name) and func.id == "raises":
+        return "raises"
+    if isinstance(func, ast.Attribute):
+        if func.attr == "raises":
+            return "raises"
+        if func.attr == "assertRaises":
+            return "assertRaises"
+        if func.attr == "assertRaisesRegex":
+            return "assertRaisesRegex"
+    return None
+
+
+def _raises_signature(call: ast.Call) -> tuple[int, str, str, bool] | None:
+    kind = _raises_call_kind(call)
+    if kind is None or not call.args:
+        return None
+    exc_node = call.args[0]
+    if not isinstance(exc_node, ast.Name):
+        return None
+    has_match = kind == "assertRaisesRegex"
+    if kind == "raises":
+        for kw in call.keywords:
+            if kw.arg == "match":
+                has_match = not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+    return (call.lineno, kind, exc_node.id, has_match)
+
+
+def _extract_test_raises(source: str) -> dict[str, list[tuple[int, str, str, bool]]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    result: dict[str, list[tuple[int, str, str, bool]]] = {}
+
+    def walk_body(nodes: list[ast.stmt], prefix: str) -> None:
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                walk_body(node.body, f"{prefix}{node.name}.")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}{node.name}"
+                found = []
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Call) and (sig := _raises_signature(child)) is not None:
+                        found.append(sig)
+                if found:
+                    found.sort(key=lambda item: item[0])
+                    result[qual] = found
+
+    walk_body(tree.body, "")
+    return result
+
+
+def _widened_raises(ctx: CheckContext, m: Module, base: Module) -> Iterator[Finding]:
+    """WC403: `pytest.raises` / `assertRaises` widened to a base exception or dropped `match=`."""
+    new_src = _read_text(ctx, m.path, base=False)
+    old_src = _read_text(ctx, base.path, base=True)
+    if not new_src or not old_src:
+        return
+    old_map = _extract_test_raises(old_src)
+    new_map = _extract_test_raises(new_src)
+    for qual, old_calls in old_map.items():
+        new_calls = new_map.get(qual)
+        if not new_calls or len(old_calls) != len(new_calls):
+            continue
+        for (_, old_kind, old_exc, old_match), (line_no, new_kind, new_exc, new_match) in zip(
+            old_calls, new_calls, strict=True
+        ):
+            if _is_suppressed_wc403(new_src, line_no):
+                continue
+            label = "pytest.raises" if new_kind == "raises" else new_kind
+            old_cls = _builtin_exc(old_exc)
+            new_cls = _builtin_exc(new_exc)
+            if old_cls is not None and new_cls is not None and old_cls is not new_cls and issubclass(old_cls, new_cls):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    line_no,
+                    f"test `{qual}` widened `{label}` from `{old_exc}` to `{new_exc}`",
+                    f"Catch the specific `{old_exc}` exception instead of `{new_exc}`.",
+                    qual,
+                )
+            elif old_match and not new_match and old_exc == new_exc:
+                was = "match=" if old_kind == "raises" else "assertRaisesRegex"
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    line_no,
+                    f"test `{qual}` dropped `{was}` from `{label}({new_exc})`",
+                    "Keep the message check so a different error with the same type cannot pass.",
+                    qual,
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -1852,6 +1955,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        yield from _widened_raises(ctx, m, base)
         before_assertions, helpers_before, _ = _test_assertion_counts(ctx, base, m.path, base=True)
         after_assertions, _, known_helpers = _test_assertion_counts(ctx, m, m.path, base=False)
         gone = []

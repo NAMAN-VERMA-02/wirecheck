@@ -3455,3 +3455,63 @@ def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_c
     else:
         repo.write({"tests/test_param_names.py": fixture + test})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_widened_and_match_dropped(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_exc():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='empty'):\n"
+        "        int('x')\n"
+        "def test_lookup():\n"
+        "    with pytest.raises(KeyError):\n"
+        "        {}['a']\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_exc():\n"
+        "    with pytest.raises(Exception):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_lookup():\n"
+        "    with pytest.raises(LookupError):\n"
+        "        {}['a']\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 3
+    assert any("`ValueError` to `Exception`" in f.message for f in found)
+    assert any("dropped `match=`" in f.message for f in found)
+    assert any("`KeyError` to `LookupError`" in f.message for f in found)
+
+
+def test_wc403_raises_narrowed_or_updated_match_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_narrow():\n"
+        "    with pytest.raises(Exception):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='old'):\n"
+        "        int('x')\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_narrow():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='new'):\n"
+        "        int('x')\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
