@@ -30,6 +30,8 @@
   cases (#407).
 
 **Catches more**
+- WC303 warns about a FastAPI or Starlette route that is never reached, because one above it takes its requests, such as
+  `/users/me` below `/users/{id}` (#619).
 - WC303 reports a duplicate route even when the decorators carry FastAPI keywords such as `tags` or
   `status_code`, which do not change which request matches (#618).
 - WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or
