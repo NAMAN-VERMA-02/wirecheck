@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
+PYTHON_SUFFIXES = (".py", ".pyw")
+
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _SUBMODULE_MODE = "160000"
 _SYMLINK_MODE = "120000"
@@ -79,7 +81,7 @@ def is_notebook(path: str) -> bool:
 
 
 def has_code(path: str) -> bool:
-    return path.endswith(".py") or is_notebook(path)
+    return path.endswith(PYTHON_SUFFIXES) or is_notebook(path)
 
 
 _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
@@ -424,7 +426,7 @@ class StagedTree:
                 raw = data[self.blobs[p]]
                 if raw is None:
                     raise GitError(f"could not read staged file {p}")
-                texts[p] = decode_source(raw) if p.endswith(".py") else decode_text(raw)
+                texts[p] = decode_source(raw) if p.endswith(PYTHON_SUFFIXES) else decode_text(raw)
         return texts
 
 
@@ -531,7 +533,7 @@ def collect_at_root(
     wanted = _normalise_paths(top, paths)
 
     def keep(p: str | None) -> bool:
-        return p is not None and (p.endswith(".py") or is_notebook(p) or not only_python)
+        return p is not None and (has_code(p) or not only_python)
 
     against = base_rev if base_rev is not None else _empty_tree_id(top)
     cmd = ["diff", *_diff_flags(), "--raw", "--numstat", "-z", "--no-abbrev"]
@@ -558,7 +560,7 @@ def collect_at_root(
             e.status != "C"
             and old_is_file
             and e.old is not None
-            and not e.old.endswith(".py")
+            and not e.old.endswith(PYTHON_SUFFIXES)
             and (e.new is None or e.new != e.old)
         ):
             cs.deleted_other[e.old] = e.new if (new_is_file and e.new != e.old) else ""
@@ -572,7 +574,7 @@ def collect_at_root(
         ):
             # `a.py` renamed to `a.txt`, or converted to a notebook by jupytext: the module is gone, and the
             # new file is not a version of it.
-            if old.endswith(".py"):
+            if old.endswith(PYTHON_SUFFIXES):
                 cs.deleted_files.add(old)
                 cs.base_sources[old] = None  # filled below
             old = None

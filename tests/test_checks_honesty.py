@@ -245,6 +245,248 @@ def test_wc401_silent_for_abstract_protocol_base_and_noop(repo):
     assert not findings_for(repo.check(), "WC401")
 
 
+def test_wc401_silent_for_empty_override_of_concrete_method(repo):
+    repo.write(
+        _pay(
+            """
+            class Loud:
+                def log(self, message):
+                    print(message)
+
+
+            class Quiet(Loud):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize("body", ["pass", "...", "raise NotImplementedError"])
+def test_wc401_empty_override_of_placeholder_stays_silent(repo, body):
+    repo.write(
+        _pay(
+            f"""
+            class Parent:
+                def log(self, message):
+                    {body}
+
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert all(f.symbol != "Child.log" for f in findings_for(repo.check(), "WC401"))
+
+
+@pytest.mark.parametrize("body, count", [("...", 0), ("print(message)", 1)])
+def test_wc401_empty_override_of_abstract_method_with_a_body_is_reported(repo, body, count):
+    repo.write(
+        _pay(
+            f"""
+            from abc import ABC, abstractmethod
+
+
+            class Parent(ABC):
+                @abstractmethod
+                def log(self, message):
+                    {body}
+
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert [f.symbol for f in findings_for(repo.check(), "WC401")] == ["Child.log"] * count
+
+
+@pytest.mark.parametrize(
+    "import_line, decorator",
+    [
+        ("from abc import abstractmethod as abstract", "abstract"),
+        ("import abc as a", "a.abstractmethod"),
+    ],
+)
+def test_wc401_empty_override_of_aliased_abstract_method_is_reported(repo, import_line, decorator):
+    repo.write(
+        _pay(
+            f"""
+            from abc import ABC
+            {import_line}
+
+            class Parent(ABC):
+                @{decorator}
+                def log(self, message):
+                    print(message)
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+
+
+@pytest.mark.parametrize(
+    "abstract_decorator, decorator, args",
+    [
+        ("abc.abstractclassmethod", "classmethod", "cls, message"),
+        ("abc.abstractstaticmethod", "staticmethod", "message"),
+    ],
+)
+def test_wc401_empty_override_of_legacy_abstract_method_is_reported(repo, abstract_decorator, decorator, args):
+    repo.write(
+        _pay(
+            f"""
+            import abc
+
+
+            class Parent(abc.ABC):
+                @{abstract_decorator}
+                def log({args}):
+                    print(message)
+
+
+            class Child(Parent):
+                @{decorator}
+                def log({args}):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "warning"
+
+
+@pytest.mark.parametrize(
+    "import_line, base, method, args",
+    [
+        ("from http.server import BaseHTTPRequestHandler", "BaseHTTPRequestHandler", "log_message", "self, *args"),
+        ("from http.server import BaseHTTPRequestHandler as Handler", "Handler", "log_message", "self, *args"),
+        ("import cmd", "cmd.Cmd", "emptyline", "self"),
+    ],
+)
+def test_wc401_silent_for_standard_library_empty_override(repo, import_line, base, method, args):
+    repo.write(
+        _pay(
+            f"""
+            {import_line}
+
+
+            class Quiet({base}):
+                def {method}({args}):
+                    pass
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "bases, reported",
+    [
+        ("Parent, cmd.Cmd", True),
+        ("cmd.Cmd, Parent", False),
+    ],
+)
+def test_wc401_empty_override_respects_base_order(repo, bases, reported):
+    repo.write(
+        _pay(
+            f"""
+            import abc
+            import cmd
+
+
+            class Parent:
+                @abc.abstractmethod
+                def emptyline(self):
+                    print(1)
+
+
+            class Child({bases}):
+                def emptyline(self):
+                    pass
+            """
+        )
+    )
+    findings = findings_for(repo.check(), "WC401")
+    if reported:
+        (f,) = findings
+        assert f.symbol == "Child.emptyline"
+    else:
+        assert not findings
+
+
+def test_wc401_empty_override_name_alone_is_not_enough(repo):
+    repo.write(
+        _pay(
+            """
+            class Logger:
+                def log_message(self, *args):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Logger.log_message"
+
+
+def test_wc401_empty_override_exemption_does_not_hide_not_implemented(repo):
+    repo.write(
+        _pay(
+            """
+            class Parent:
+                def log(self, message):
+                    print(message)
+
+
+            class Child(Parent):
+                def log(self, message):
+                    raise NotImplementedError
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "# TODO: implement logging\n                    pass",
+        "pass  # TODO: implement logging",
+    ],
+)
+def test_wc401_empty_override_with_todo_is_reported(repo, body):
+    repo.write(
+        _pay(
+            f"""
+            class Parent:
+                def log(self, message):
+                    print(message)
+
+
+            class Child(Parent):
+                def log(self, message):
+                    {body}
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "error"
+    assert "TODO" in f.message
+
+
 def test_wc401_silent_for_aliased_abc_and_protocol(repo):
     repo.write(
         _pay(
@@ -3091,3 +3333,125 @@ def test_wc403_ruff_existing_config_ignores_deleted_flake8(repo):
     findings = [f for f in findings_for(repo.check(), "WC403") if f.severity.value == "warning" and "F821" in f.message]
     assert len(findings) == 1
     assert findings[0].line == 3
+
+
+def test_wc401_override_that_lost_its_body_is_reported(tmp_path):
+    before = """
+    class Loud:
+        def log(self, message):
+            print(message)
+
+    class Quiet(Loud):
+        def log(self, message):
+            print(message.lower())
+    """
+    repo = Repo(tmp_path).write({"app.py": before}).commit()
+    repo.write({"app.py": before.replace("print(message.lower())", "pass")})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "`Quiet.log` lost its implementation" in f.message
+
+
+@pytest.mark.parametrize("names", ['"x,y"', '["x", "y"]', '("x", "y")'])
+def test_wc403_parametrize_names_missing(repo, names):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                f"import pytest\n@pytest.mark.parametrize({names}, [(1, 2)])\ndef test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC403")
+        assert f.symbol == "test_pair"
+        assert "parametrize" in f.message and "`y`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorator",
+    [
+        '@pytest.mark.parametrize("x,z", [(1, 2)])',
+        "@pytest.mark.parametrize(NAMES, [(1, 2)])",
+        '@pytest.mark.parametrize("x,y", VALUES)',
+        '@custom\n@pytest.mark.parametrize("x,y", [(1, 2)])',
+    ],
+)
+def test_wc403_parametrize_names_silent(repo, decorator):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                'NAMES = "x,y"\nVALUES = [(1, 2)]\n'
+                "def custom(func):\n    return func\n"
+                f"{decorator}\n"
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_keyword_and_param(repo):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                '@pytest.mark.parametrize(argnames="x,y", argvalues=[pytest.param(1, 2)])\n'
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_pair" and "`y`" in f.message
+
+
+def test_wc403_parametrize_names_indirect_silent(repo):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                '@pytest.mark.parametrize("x,y", [(1, 2)], indirect=True)\n'
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_existing_mismatch_silent(repo):
+    path = "tests/test_param_names.py"
+    source = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x, z):\n    assert x != z\n'
+    repo.write({path: source}).commit()
+    repo.write({path: source + "# unrelated change\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_signature_changed(repo):
+    path = "tests/test_param_names.py"
+    source = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x, y):\n    assert x != 0\n'
+    repo.write({path: source}).commit()
+    repo.write({path: source.replace("test_pair(x, y)", "test_pair(x, z)")})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_pair" and "`y`" in f.message
+
+
+@pytest.mark.parametrize("in_conftest", [False, True])
+def test_wc403_parametrize_names_autouse_fixture(repo, in_conftest):
+    fixture = 'import pytest\n@pytest.fixture(autouse=True, name="y")\ndef implicit_value():\n    return 2\n'
+    test = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x):\n    assert x == 1\n'
+    if in_conftest:
+        repo.write({"conftest.py": fixture, "tests/test_param_names.py": test})
+    else:
+        repo.write({"tests/test_param_names.py": fixture + test})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("decorator, used", [("@pytest.fixture", ", client"), ("@pytest.fixture(autouse=True)", "")])
+@pytest.mark.parametrize("in_conftest", [False, True])
+def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_conftest):
+    fixture = f"import pytest\n{decorator}\ndef client(y):\n    return y\n"
+    test = f'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x{used}):\n    assert x == 1\n'
+    if in_conftest:
+        repo.write({"conftest.py": fixture, "tests/test_param_names.py": test})
+    else:
+        repo.write({"tests/test_param_names.py": fixture + test})
+    assert not findings_for(repo.check(), "WC403")

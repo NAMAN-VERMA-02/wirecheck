@@ -266,13 +266,43 @@ def _ignored_rules(bracket: str | None) -> set[str]:
     return {_RULE_IDS[key] for key in keys if key in _RULE_IDS}
 
 
+def _simple_statement_edges(tree: ast.Module) -> dict[int, list[tuple[int, int]]]:
+    compound = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        ast.TryStar,
+        ast.Match,
+    )
+    edges: dict[int, list[tuple[int, int]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt) or isinstance(node, compound):
+            continue
+        start, end = node.lineno, node.end_lineno
+        if end is None:
+            continue
+        for line in {start, end}:
+            edges.setdefault(line, []).append((start, end))
+    return edges
+
+
 def _scan_comments(
-    source: str, first_statement_line: int | None = None
+    source: str,
+    first_statement_line: int | None = None,
+    tree: ast.Module | None = None,
 ) -> tuple[dict[int, set[str]], list[Marker], set[str]]:
     """Inline suppressions, whole-file ignores and markers, from comments only."""
     suppressions: dict[int, set[str]] = {}
     file_suppressions: set[str] = set()
     markers: list[Marker] = []
+    edges = None
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             if tok.type != tokenize.COMMENT:
@@ -283,7 +313,16 @@ def _scan_comments(
                 file_suppressions.update(_ignored_rules(f.group(1)))
             m = _SUPPRESS_RE.search(tok.string)
             if m:
-                suppressions.setdefault(line, set()).update(_ignored_rules(m.group(1)))
+                rules = _ignored_rules(m.group(1))
+                suppressions.setdefault(line, set()).update(rules)
+                if rules and tree is not None:
+                    if edges is None:
+                        edges = _simple_statement_edges(tree)
+                    spans = edges.get(line, [])
+                    if len(spans) == 1:
+                        start, end = spans[0]
+                        for covered in range(start, end + 1):
+                            suppressions.setdefault(covered, set()).update(rules)
             n = _NOQA_RE.search(tok.string)
             if n:
                 mapped = {_NOQA_MAP[c.strip().upper()] for c in n.group(1).split(",") if c.strip().upper() in _NOQA_MAP}
@@ -451,6 +490,7 @@ class _Collector(ast.NodeVisitor):
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
+        self.sequence_uses: dict[int, str] = {}  # id(call) -> `CallSite.sequence_use`
         self.none_uses: dict[int, list[tuple[str, int]]] = {}
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
@@ -570,6 +610,12 @@ class _Collector(ast.NodeVisitor):
             digest, size = _body_fingerprint(node)
             # Of two definitions (`try: ... except ImportError:`) only the last is kept, and it may be the fallback.
             constant = "" if qual in self.mod.symbols else pyfacts.constant_return(node)
+
+            result = pyfacts.call_result(node)
+            previous = self.mod.symbols.get(qual)
+            if previous is not None and previous.kind in ("function", "method") and previous.call_result != result:
+                result = ""  # `if ...: async def load() / else: def load()`: either one may be the one that runs
+
             self.mod.symbols[qual] = Symbol(
                 name=node.name,
                 qualname=qual,
@@ -590,8 +636,11 @@ class _Collector(ast.NodeVisitor):
                 type_checking=self.type_checking_depth > 0,
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
-                call_result=pyfacts.call_result(node),
+                call_result=result,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
+                returns_plain_value=(
+                    qual not in self.mod.symbols and not self.type_checking_depth and pyfacts.returns_plain_value(node)
+                ),
                 is_generator=pyfacts.is_generator(node),
             )
             sym = self.mod.symbols[qual]
@@ -805,6 +854,7 @@ class _Collector(ast.NodeVisitor):
                     continue
                 if t.id in self.mod.symbols:
                     self.mod.symbols[t.id].is_generator = False  # `f = wrap(f)`
+                    self.mod.symbols[t.id].call_result = ""
                 self.mod.symbols.setdefault(
                     t.id,
                     Symbol(
@@ -1259,12 +1309,12 @@ class _Collector(ast.NodeVisitor):
         ):
             self.mod.foreign_attr_stores.add(node.attr)
         if (
-            isinstance(node.value, ast.Name)
+            (base := pyfacts.dotted(node.value))
             and isinstance(node.ctx, ast.Load)
             and not self.store_error_depth
             and not self._guarded(node.value, node.attr)
         ):
-            self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
+            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 
@@ -1349,6 +1399,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.dunder_all_partial = True
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
+        site.sequence_use = self.sequence_uses.get(id(node), "")
         site.none_result_uses = self.none_uses.get(id(node), [])
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
@@ -1523,6 +1574,7 @@ def _apply_param_cases(mod: Module, tree: ast.Module) -> None:
                 sym = mod.symbols.get(prefix + stmt.name)
                 if sym is not None and sym.test_asserts >= 0 and sym.line == stmt.lineno:
                     sym.param_cases = pyfacts.param_cases(stmt.decorator_list + shared)
+                    sym.parametrize_missing = pyfacts.parametrize_missing_names(stmt, stmt.decorator_list + shared)
 
 
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:
@@ -1547,7 +1599,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
-    collector.result_uses = pyfacts.result_uses(tree)
+    collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
@@ -1571,7 +1623,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         mod.module_lambdas[bound_name] = None
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
-            sym.returns_only_none = False
+            sym.returns_only_none = sym.returns_plain_value = False
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
@@ -1598,8 +1650,12 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         and use.name not in scope.deleted
     ]
     # Only now is every scope complete: a name may be bound below the line that uses it.
+    # `app.store.save` matters only when `app` is imported, not for every `self.x.y`.
+    imported = {imp.alias.split(".")[0] for imp in mod.imports}
     mod.attr_refs = [
-        r for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True) if not scope.hides(r.base)
+        r
+        for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True)
+        if not scope.hides(head := r.base.split(".")[0]) and (r.base == head or head in imported)
     ]
     mod.name_calls = [
         c
@@ -1628,7 +1684,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     if tree.body:
         first = tree.body[0]
         first_line = min([first.lineno, *(d.lineno for d in getattr(first, "decorator_list", []))])
-    mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line)
+    mod.suppressions, comment_markers, mod.file_suppressions = _scan_comments(source, first_line, tree)
     _classify_coverage_markers(tree, comment_markers, mod.imports)
     mod.markers.extend(comment_markers)
     mod.markers.sort(key=lambda mk: mk.line)

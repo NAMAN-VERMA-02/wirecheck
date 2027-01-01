@@ -69,6 +69,14 @@ def test_files_mode_and_directory_without_git(tmp_path):
     assert not findings_for(only, "WC101")
 
 
+def test_pyw_without_git_skips_stubs_bytecode_and_text(tmp_path):
+    for ext in ("pyw", "pyi", "pyc", "txt"):
+        (tmp_path / f"gui.{ext}").write_text("show_window()\n")
+    result = run_check(tmp_path, use_cache=False)
+    assert result.files_checked == ["gui.pyw"]
+    assert [f.rule for f in result.findings] == ["WC104"]
+
+
 def test_repository_without_commits_treats_everything_as_new(tmp_path):
     root = tmp_path / "fresh"
     root.mkdir()

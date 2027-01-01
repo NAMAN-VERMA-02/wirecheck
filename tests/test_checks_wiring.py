@@ -203,6 +203,22 @@ def test_wc302_new_module_never_imported(repo):
     assert not findings_for(repo.check(), "WC301")  # reported once, at module level
 
 
+def test_wc302_silent_for_a_pyw_script(repo):
+    # A .pyw file is a Windows GUI script, not an importable module: it must be
+    # checked like Python code but never flagged as an unwired module.
+    repo.write({"app/gui.pyw": "def run():\n    return 'gui'\n"})
+    result = repo.check()
+    assert result.files_checked == ["app/gui.pyw"]
+    assert result.findings == []
+
+
+def test_pyw_script_is_parsed_and_checked(repo):
+    repo.write({"app/gui.pyw": "def run():\n    return missing_window()\n"})
+    (f,) = repo.check().findings
+    assert (f.rule, f.path, f.line) == ("WC104", "app/gui.pyw", 2)
+    assert "missing_window" in f.message
+
+
 def test_wc302_is_an_error_when_every_sibling_is_imported(tmp_path):
     from helpers_repo import Repo
 
@@ -744,6 +760,67 @@ def test_wc303_duplicate_route_same_method_and_path(repo):
     assert "show_cart" in f.message and "cart" in f.message
 
 
+def test_wc303_duplicate_route_with_fastapi_keywords(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/cart", tags=["shop"])
+                def cart():
+                    return "cart"
+
+                @app.get("/cart", tags=["api"], status_code=200, summary="Show cart")
+                def show_cart():
+                    return "show_cart"
+            """),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "show_cart" in f.message and "cart" in f.message
+
+
+def test_wc303_silent_for_flask_matching_keywords(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/a", subdomain="one")
+                def a_one():
+                    return "one"
+
+                @app.get("/a", subdomain="two")
+                def a_two():
+                    return "two"
+
+                @app.get("/b", defaults={"page": 1})
+                def b_one():
+                    return "one"
+
+                @app.get("/b", defaults={"page": 2})
+                def b_two():
+                    return "two"
+
+                @app.get("/c", websocket=True)
+                def c_one():
+                    return "one"
+
+                @app.get("/c", websocket=True)
+                def c_two():
+                    return "two"
+
+                @app.get("/d", **options)
+                def d_one():
+                    return "one"
+
+                @app.get("/d", **options)
+                def d_two():
+                    return "two"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
 def test_wc303_silent_for_different_methods_or_non_string_path(repo):
     repo.write(
         {
@@ -791,3 +868,9 @@ def test_wc301_a_parameter_that_a_subclass_reads_is_silent(repo):
     repo.write({"app/net.py": code.format("", "")}).commit()
     repo.write({"app/net.py": code.format(", b=1", " + b")})
     assert not findings_for(repo.check(), "WC301")
+
+
+def test_wc302_module_used_by_a_pyw_script_is_wired(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": ""}).commit()
+    repo.write({"app/lib.py": "def start():\n    return 1\n", "app/gui.pyw": "from app.lib import start\nstart()\n"})
+    assert not findings_for(repo.check(), "WC302")

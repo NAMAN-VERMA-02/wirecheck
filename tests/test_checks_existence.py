@@ -7,6 +7,7 @@ import pytest
 
 from helpers_repo import Repo, findings_for
 from wirecheck.checks.existence import _REMOVED_STDLIB
+from wirecheck.model import Severity
 
 BASE = {
     "pyproject.toml": """
@@ -1055,6 +1056,94 @@ def test_wc103_silent_for_a_file_next_to_the_script(repo):
     assert "`helper.nope`" in f.message
 
 
+_STORE = {"app/store.py": "def save(x):\n    return x\n"}
+
+
+@pytest.mark.parametrize(
+    ("use", "wrong"),
+    [
+        ("import app.store\n\napp.store.svae(1)\n", "app.store.svae"),
+        ("import app.store\n\nprint(app.store.svae)\n", "app.store.svae"),
+        ("import app.store as s\n\ns.svae(1)\n", "s.svae"),
+        ("import app\n\napp.store.svae(1)\n", "app.store.svae"),
+        ("def run():\n    import app.store\n\n    app.store.svae(1)\n", "app.store.svae"),
+        ("import app.store\nimport app.users\n\napp.users.get_user(1)\napp.store.svae(1)\n", "app.store.svae"),
+        ("import app.store\n\napp.store.save(1).upper()\napp.store.svae.x.y\n", "app.store.svae"),
+    ],
+)
+def test_wc103_wrong_name_after_a_dotted_import(repo, use, wrong):
+    repo.write(_STORE).commit()
+    repo.write({"app/api.py": use})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert f.message == f"`{wrong}`: module `app.store` has no `svae`"
+    assert "`save`" in f.hint and f.symbol == "app.store.svae"
+
+
+def test_wc103_dotted_import_reads_the_longest_module(repo):
+    repo.write({"app/db/__init__.py": "", "app/db/store.py": "def save(x):\n    return x\n"}).commit()
+    use = "import app.db.store\n\napp.db.store.save(1)\napp.db.store.svae(1)\napp.db.stroe.save(1)\n"
+    repo.write({"app/api.py": use})
+    found = findings_for(repo.check(), "WC103")
+    assert [(f.line, f.message) for f in found] == [
+        (4, "`app.db.store.svae`: module `app.db.store` has no `svae`"),
+        (5, "`app.db.stroe`: module `app.db` has no `stroe`"),
+    ]
+
+
+def test_wc103_dotted_import_from_a_folder_without_init(repo):
+    repo.write({"tools/store.py": "def save(x):\n    return x\n"}).commit()
+    repo.write({"app/api.py": "import tools.store\n\ntools.store.save(1)\ntools.store.svae(1)\n"})
+    (f,) = findings_for(repo.check(), "WC103")
+    assert f.line == 4 and "`tools.store.svae`" in f.message
+
+
+@pytest.mark.parametrize(
+    "init",
+    [
+        "from .store import Store as store\n",
+        "from app.store import store\n",
+        "store = make_store()\n",
+        "def store():\n    pass\n",
+        "from .store import *\n",
+        "def __getattr__(name):\n    return load(name)\n",
+    ],
+)
+def test_wc103_dotted_import_is_silent_when_the_package_has_its_own_name(repo, init):
+    store = "class Store:\n    pass\n\n\nstore = Store()\n"
+    repo.write({"app/__init__.py": init, "app/store.py": store}).commit()
+    repo.write({"app/api.py": "import app.store\n\napp.store.svae(1)\n"})
+    assert not findings_for(repo.check(), "WC103")
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "app.store.save(1)",
+        "app.store.save.cache.clear()",
+        "app.store.__name__",
+        "app = make_app()\napp.store.svae(1)",
+        "def run(app):\n    app.store.svae(1)",
+        "class A:\n    def run(self):\n        self.app.store.svae(1)",
+        "app.store = fake\napp.store.svae(1)",
+        "app.store.svae = fake\napp.store.svae(1)",
+        "if hasattr(app.store, 'svae'):\n    app.store.svae(1)",
+        "try:\n    app.store.svae(1)\nexcept AttributeError:\n    pass",
+        "app.store.svae(1)  # wirecheck: ignore[WC103]",
+    ],
+)
+def test_wc103_dotted_import_is_silent_when_the_use_is_fine(repo, use):
+    repo.write(_STORE).commit()
+    repo.write({"app/api.py": f"import app.store\n\n{use}\n"})
+    assert not findings_for(repo.check(), "WC103")
+
+
+@pytest.mark.parametrize("store", ["from lib import *\n", "def __getattr__(name):\n    return name\n"])
+def test_wc103_dotted_import_is_silent_for_a_module_with_unknown_names(repo, store):
+    repo.write({"app/store.py": store}).commit()
+    repo.write({"app/api.py": "import app.store\n\napp.store.svae(1)\n"})
+    assert not findings_for(repo.check(), "WC103")
+
+
 # WC104 ------------------------------------------------------------------------------
 def test_wc104_undefined_name(repo):
     repo.write({"app/api.py": "def handler(title):\n    return slugify(title)\n"})
@@ -1693,6 +1782,51 @@ def test_wc101_ignores_gitignored_module(tmp_path):
     )
     wc101 = findings_for(repo.check(), "WC101")
     assert [f.symbol for f in wc101] == ["app.missing", "app.missing"]
+
+
+def _generated_repo(tmp_path, ignore: str = "*_pb2.py\n") -> Repo:
+    return Repo(tmp_path).write({".gitignore": ignore, "app/__init__.py": "", "app/store.py": "X = 1\n"}).commit()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from app import thing_pb2\n\nthing_pb2.Message()\n",
+        "from . import thing_pb2\n\nthing_pb2.Message()\n",
+        "import app.thing_pb2\n\napp.thing_pb2.Message()\n",
+        "import app.store\nimport app.thing_pb2 as pb\n\npb.Message()\napp.thing_pb2.Message()\n",
+    ],
+)
+def test_wc101_wc103_silent_for_a_generated_submodule(tmp_path, code):
+    repo = _generated_repo(tmp_path).write({"app/use.py": code})
+    assert not {"WC101", "WC103"} & set(repo.rules())
+
+
+def test_wc101_wc103_missing_name_next_to_a_generated_submodule(tmp_path):
+    repo = _generated_repo(tmp_path).write(
+        {"app/use.py": "import app.thing_pb2\nfrom app import nothing_here, thing_pb2\n\napp.nothing_else.run()\n"}
+    )
+    found = repo.check()
+    assert [(f.line, f.symbol) for f in findings_for(found, "WC101")] == [(2, "app.nothing_here")]
+    assert [(f.line, f.symbol) for f in findings_for(found, "WC103")] == [(4, "app.nothing_else")]
+
+
+def test_wc101_wc103_report_the_submodule_when_git_does_not_ignore_it(tmp_path):
+    repo = _generated_repo(tmp_path, ignore="*.log\n").write(
+        {"app/use.py": "from app import thing_pb2\nimport app.store\n\napp.thing_pb2.Message()\n"}
+    )
+    found = repo.check()
+    assert [f.symbol for f in findings_for(found, "WC101")] == ["app.thing_pb2"]
+    assert [f.symbol for f in findings_for(found, "WC103")] == ["app.thing_pb2"]
+
+
+def test_wc101_wc103_an_ignored_name_inside_a_plain_module_is_still_missing(tmp_path):
+    repo = _generated_repo(tmp_path).write(
+        {"app/use.py": "from app import store\nfrom app.store import thing_pb2\n\nstore.other_pb2.Message()\n"}
+    )
+    found = repo.check()
+    assert [f.symbol for f in findings_for(found, "WC101")] == ["app.store.thing_pb2"]
+    assert [f.symbol for f in findings_for(found, "WC103")] == ["app.store.other_pb2"]
 
 
 def test_syntax_error_already_present_at_base_is_information(tmp_path):
@@ -2458,3 +2592,205 @@ def test_wc101_uvicorn_run_near_misses_stay_silent(repo, code):
     ).commit("main")
     repo.write({"app/start.py": code})
     assert not findings_for(repo.check(), "WC101")
+
+
+def _argparse_source(body, options='parser.add_argument("--dry-run", action="store_true")'):
+    lines = [*options.splitlines(), "args = parser.parse_args()", *body.splitlines()]
+    head = "import argparse\n\n\ndef main():\n    parser = argparse.ArgumentParser()\n"
+    return head + "".join(f"    {line}\n" for line in lines)
+
+
+def _argparse_findings(tmp_path, source, base="x = 1\n"):
+    repo = Repo(tmp_path).write({"app/cli.py": base}).commit()
+    repo.write({"app/cli.py": source})
+    return findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("options", "read"),
+    [
+        ('parser.add_argument("--dry-run", action="store_true")', "dryrun"),
+        ('parser.add_argument("-n", "--dry-run", "--simulate")', "n"),
+        ('parser.add_argument("-n", "--dry-run", "--simulate")', "simulate"),
+        ('parser.add_argument("--out", dest="target")', "out"),
+        ('parser.add_argument("in-file")', "in_file"),
+        ('group = parser.add_argument_group("g")\ngroup.add_argument("--dry-run")', "dryrun"),
+        ('parser.add_mutually_exclusive_group().add_argument("--dry-run")', "dryrun"),
+        ('parser.add_argument("--version", action="version", version="1")', "version"),
+    ],
+)
+def test_wc201_argparse_option_read_under_a_wrong_name(tmp_path, options, read):
+    [found] = _argparse_findings(tmp_path, _argparse_source(f"print(args.{read})", options))
+    assert f"is stored as `{read}`" in found.message
+
+
+@pytest.mark.parametrize(
+    ("options", "body"),
+    [
+        ('parser.add_argument("--dry-run")', "print(args.dry_run)"),
+        ('parser.add_argument("-v")\nparser.add_argument("in-file")', "print(args.v)"),
+        ('parser.add_argument("--color", action=argparse.BooleanOptionalAction)', "print(args.color)"),
+        ('parser.add_argument("--x", action=MyAction)', "print(args.other)"),
+        ("parser.add_argument(*FLAGS)", "print(args.other)"),
+        ('parser.add_argument("--x", **extra)', "print(args.other)"),
+        ("parser.set_defaults(func=print)", "args.func()"),
+        ('sub = parser.add_subparsers(dest="cmd")', "print(args.other)"),
+        ("add_common(parser)", "print(args.other)"),
+        ("", "args.seen = 1\nprint(args.seen)"),
+        ("", "setup(args)\nprint(args.added)"),
+        ("", "vars(args)['added'] = 1\nprint(args.added)"),
+        ("", "for item in [1, 2]:\n    print(args.added)\n    setup(args)"),
+        ("", 'if hasattr(args, "added"):\n    print(args.added)'),
+        ("", "try:\n    print(args.added)\nexcept AttributeError:\n    pass"),
+        ("", "args = load()\nprint(args.added)"),
+        ("", 'if "added" in args:\n    print(args.added)'),
+        ("", "args.__dict__.update(added=1)\nprint(args.added)"),
+        ("", "import contextlib\nwith contextlib.suppress(AttributeError):\n    print(args.added)"),
+        ('action = parser.add_argument("--x")\naction.dest = "y"', "print(args.y)"),
+    ],
+)
+def test_wc201_argparse_read_that_may_work(tmp_path, options, body):
+    assert not _argparse_findings(tmp_path, _argparse_source(body, options))
+
+
+@pytest.mark.parametrize("arguments", ["parents=[base]", 'prefix_chars="+"'], ids=["parents", "prefix_chars"])
+def test_wc201_argparse_parser_that_cannot_be_known(tmp_path, arguments):
+    source = _argparse_source("print(args.other)").replace("ArgumentParser()", f"ArgumentParser({arguments})")
+    assert not _argparse_findings(tmp_path, source)
+
+
+def test_wc201_argparse_renamed_option_breaks_an_old_read(tmp_path):
+    base = _argparse_source("print(args.dryrun)", 'parser.add_argument("--dryrun")')
+    [found] = _argparse_findings(tmp_path, _argparse_source("print(args.dryrun)"), base=base)
+    assert "`dry_run`" in found.hint
+
+
+def test_wc201_argparse_old_wrong_read_is_not_reported_again(tmp_path):
+    base = _argparse_source("print(args.dryrun)")
+    assert not _argparse_findings(tmp_path, base + "    print(1)\n", base=base)
+
+
+def _syntax_findings(tmp_path, added, *, requires=">=3.9", base="x = 1\n", path="app/mod.py"):
+    repo = Repo(tmp_path)
+    project = f'[project]\nname = "x"\nversion = "0"\nrequires-python = "{requires}"\n'
+    repo.write({"pyproject.toml": project, "app/__init__.py": "", path: base}).commit()
+    repo.write({path: added})
+    return findings_for(repo.check(), "WC100")
+
+
+_MATCH = 'status = "paid"\nmatch status:\n    case "paid":\n        pass\n'
+_EXCEPT_STAR = "try:\n    pass\nexcept* ValueError:\n    pass\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "requires", "needed", "line"),
+    [
+        (_MATCH, ">=3.9", "3.10", 2),
+        (_EXCEPT_STAR, ">=3.10", "3.11", 3),
+        ("type Ids = list[int]\n", ">=3.11", "3.12", 1),
+        ("def first[T](items: list[T]) -> T:\n    return items[0]\n", ">=3.11", "3.12", 1),
+        ("class Box[T]:\n    pass\n", ">=3.11", "3.12", 1),
+    ],
+)
+def test_wc100_syntax_newer_than_requires_python(tmp_path, code, requires, needed, line):
+    if needed == "3.12" and sys.version_info < (3, 12):
+        pytest.skip("this Python cannot parse the syntax")
+    [found] = _syntax_findings(tmp_path, code, requires=requires)
+    assert found.severity == Severity.WARNING and found.line == line
+    assert f"needs Python {needed}" in found.message
+
+
+@pytest.mark.parametrize(
+    ("code", "requires"),
+    [
+        (_MATCH, ">=3.10"),
+        (_EXCEPT_STAR, ">=3.11"),
+        (_MATCH, "<4"),
+        ('match = "paid"\ntype = match\nprint(type, match)\n', ">=3.9"),
+        ("try:\n    pass\nexcept ValueError:\n    pass\n", ">=3.9"),
+        ('from typing import TypeVar\n\nT = TypeVar("T")\n', ">=3.9"),
+    ],
+)
+def test_wc100_syntax_the_project_allows(tmp_path, code, requires):
+    assert not _syntax_findings(tmp_path, code, requires=requires)
+
+
+def test_wc100_file_already_used_the_syntax(tmp_path):
+    assert not _syntax_findings(tmp_path, _MATCH + _MATCH, base=_MATCH)
+
+
+def test_wc100_stub_file(tmp_path):
+    assert not _syntax_findings(tmp_path, _MATCH, path="app/mod.pyi", base="x: int\n")
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "import sys\n\nif sys.version_info >= (3, 10):\n    import app.mod\n",
+        "try:\n    import app.mod\nexcept SyntaxError:\n    pass\n",
+    ],
+)
+def test_wc100_module_imported_only_under_a_guard(tmp_path, guard):
+    Repo(tmp_path).write({"app/main.py": guard})
+    assert not _syntax_findings(tmp_path, _MATCH)
+
+
+@pytest.mark.parametrize(("inner", "count"), [(">=3.10", 0), (">=3.9", 1)])
+def test_wc100_requires_python_of_the_nearest_project(tmp_path, inner, count):
+    project = f'[project]\nname = "tool"\nversion = "0"\nrequires-python = "{inner}"\n'
+    Repo(tmp_path).write({"tool/pyproject.toml": project})
+    outer = ">=3.9" if inner == ">=3.10" else ">=3.12"
+    assert len(_syntax_findings(tmp_path, _MATCH, requires=outer, path="tool/mod.py")) == count
+
+
+@pytest.mark.parametrize(("target", "count"), [("py310", 0), ("py39", 1)])
+def test_wc100_ruff_target_version_of_one_file(tmp_path, target, count):
+    project = f"""
+        [project]
+        name = "x"
+        requires-python = ">=3.9"
+
+        [tool.ruff.per-file-target-version]
+        "app/mod.py" = "{target}"
+    """
+    repo = Repo(tmp_path).write({"pyproject.toml": project, "app/mod.py": "x = 1\n"}).commit()
+    repo.write({"app/mod.py": _MATCH})
+    assert len(findings_for(repo.check(), "WC100")) == count
+
+
+def test_wc100_test_file_that_pytest_may_leave_out(tmp_path):
+    conftest = 'import sys\n\ncollect_ignore = [] if sys.version_info >= (3, 10) else ["test_match.py"]\n'
+    Repo(tmp_path).write({"tests/conftest.py": conftest})
+    assert not _syntax_findings(tmp_path, _MATCH, path="tests/test_match.py")
+
+
+@pytest.mark.parametrize(
+    "tool, head, count",
+    [
+        ("[tool]\nruff = 3\n", "", 1),
+        ("[tool.ruff]\nper-file-target-version = 3\n", "", 1),
+        ("", '# /// script\n# requires-python = ">=3.12"\n# ///\n', 0),
+    ],
+)
+def test_wc100_newer_syntax_odd_ruff_table_and_inline_script(tmp_path, tool, head, count):
+    project = '[project]\nname = "app"\nversion = "1"\nrequires-python = ">=3.9"\n'
+    repo = Repo(tmp_path).write({"pyproject.toml": project + tool}).commit()
+    repo.write({"run.py": head + "match 1:\n    case _:\n        pass\n"})
+    assert len(findings_for(repo.check(), "WC100")) == count
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_wc104_multiline_statement_ignore(repo, first):
+    comment = "  # wirecheck: ignore[WC104]"
+    source = (
+        "def handler():\n"
+        f"    return dict({comment if first else ''}\n"
+        "        total=undefined_total,\n"
+        f"    ){'' if first else comment}\n"
+        "\ndef other():\n"
+        "    return unrelated\n"
+    )
+    repo.write({"app/api.py": source})
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC104")
+        assert "`unrelated`" in f.message

@@ -208,6 +208,21 @@ def test_wc103_silent_for_a_file_next_to_the_notebook(repo, folder):
     assert (f.rule, f.cell_line) == ("WC103", 3)
 
 
+@pytest.mark.parametrize(
+    ("cells", "count"),
+    [
+        (["import app.store", "app.store.svae(1)"], 1),
+        (["import app.store", "app.store.save(1)"], 0),
+        (["import app.store", "app.store.svae(1)", "app = connect()"], 0),
+        (["import app.store", "%run setup.py", "app.store.svae(1)"], 0),
+    ],
+)
+def test_wc103_after_a_dotted_import(repo, cells, count):
+    repo.write({"demo.ipynb": nb(*map(code, cells))})
+    found = findings_for(repo.check(), "WC103")
+    assert [(f.cell, f.message) for f in found] == [(2, "`app.store.svae`: module `app.store` has no `svae`")] * count
+
+
 def test_wc103_silent_for_a_class_named_like_its_file(repo):
     net = "class Net:\n    def make():\n        pass\n"
     repo.write({"app/__init__.py": "from .Net import Net\n", "app/Net.py": net}).commit()

@@ -127,7 +127,7 @@ def import_style_drift(ctx: CheckContext) -> Iterator[Finding]:
 
 def _tests_import(ctx: CheckContext, m: Module) -> bool:
     """Some test file imports the module, whatever the file is called; fixtures alone are not a test."""
-    importers = (ctx.index.modules[name] for name in ctx.index.importers_of(m.name))
+    importers = (mod for name in ctx.index.importers_of(m.name) if (mod := ctx.index.resolve(name)))
     return any(t.is_test and PurePosixPath(t.path).name != "conftest.py" for t in importers)
 
 

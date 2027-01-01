@@ -112,19 +112,20 @@ def test_stop_does_not_block_when_config_fail_on_is_never(fake_engine, repo):
     assert run("claude-stop", {"cwd": str(repo), "session_id": "n", "stop_hook_active": False}) is None
 
 
-def test_post_tool_runs_fast_rules_on_edited_file(fake_engine, repo):
+@pytest.mark.parametrize("filename", ["mod.py", "gui.pyw"])
+def test_post_tool_runs_fast_rules_on_edited_file(fake_engine, repo, filename):
     fake_engine.state["findings"] = [ERR]
     payload = {
         "cwd": str(repo),
         "hook_event_name": "PostToolUse",
         "tool_name": "Edit",
-        "tool_input": {"file_path": str(repo / "pkg" / "mod.py")},
-        "tool_response": {"filePath": str(repo / "pkg" / "mod.py")},
+        "tool_input": {"file_path": str(repo / "pkg" / filename)},
+        "tool_response": {"filePath": str(repo / "pkg" / filename)},
     }
     out = run("claude-post-tool", payload)
     assert out["decision"] == "block" and "WC105" in out["reason"]
     call = fake_engine.calls[0]
-    assert call["paths"] == ["pkg/mod.py"]
+    assert call["paths"] == [f"pkg/{filename}"]
     assert call["rules"] == set(fake_engine.module.FAST_RULES)
 
 

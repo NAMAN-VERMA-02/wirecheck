@@ -606,3 +606,14 @@ def test_check_with_fail_on_never_in_config_reports_and_exits_zero(project, fake
     fake_engine.findings = [ERR]
     assert cli.main(["check", "--root", str(project)]) == 0
     assert "WC201" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [["context", "run things"], ["map"], ["contracts", "--format", "json"]])
+def test_config_warning_once_for_context_map_contracts(project, capsys, args):
+    (project / ".wirecheck.toml").write_text('disabled = ["WC104"]\n')
+    assert cli.main([*args, "--root", str(project)]) == 0
+    out, err = capsys.readouterr()
+    assert out
+    assert err.count("unknown setting 'disabled'") == 1
+    if args[0] == "contracts":
+        assert "conventions" in json.loads(out)
