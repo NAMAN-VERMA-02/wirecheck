@@ -973,6 +973,7 @@ def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
     yield from unresolved_django_settings_paths(ctx)
+    yield from unresolved_pytest_plugins(ctx)
     yield from unresolved_script_entries(ctx)
     yield from stdlib_module_shadowing(ctx)
     yield from missing_url_for_views(ctx)
@@ -1087,6 +1088,64 @@ def unresolved_django_settings_paths(ctx: CheckContext) -> Iterator[Finding]:
                 if parent is not None and (ctx.index.root / parent.path).with_name(name).is_dir():
                     continue  # an app without Python files, only with templates or static files
                 yield finding("WC101", Severity.ERROR, mod, line, message, hint, missing)
+
+
+def _pytest_plugin_modules(tree: ast.AST) -> list[tuple[int, str]]:
+    """Return (lineno, module) pairs from assignments to `pytest_plugins`."""
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        else:
+            continue
+        if node.value is None or not any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in targets):
+            continue
+        values = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value]
+        for value in values:
+            module = _const_str(value)
+            if module and module.strip() and not module.strip().startswith("."):
+                out.append((value.lineno, module.strip()))
+    return out
+
+
+def unresolved_pytest_plugins(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: modules named in `pytest_plugins` that do not exist in this project."""
+    changed = set(ctx.changes.changed_files) | set(ctx.changes.new_files)
+    for path in sorted(changed):
+        mod = ctx.index.by_path.get(path)
+        if mod is None:
+            continue
+        try:
+            source = (ctx.index.root / mod.path).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+        except (OSError, SyntaxError):
+            continue
+        for line, module in _pytest_plugin_modules(tree):
+            if not (mod.path in ctx.changes.new_files or ctx.is_new_line(mod, line)):
+                continue
+            if not ctx.index.is_project_module(module) or ctx.index.resolve(module) is not None:
+                continue
+            parent_name, _, last = module.rpartition(".")
+            parent = ctx.index.resolve(parent_name) if parent_name else None
+            if parent is not None and ctx.index.module_defines(parent, last) is not False:
+                continue
+            if any(name.startswith(module + ".") for name in ctx.index.modules):
+                continue
+            if files_for_module(ctx, module) or _on_disk(ctx, module):
+                continue
+            if ctx.index.is_ignored(_candidate_paths(ctx, module)):
+                continue
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                mod,
+                line,
+                f"`{module}` is not a module in this project",
+                did_you_mean(last, _children(ctx, parent_name)) or "Run `wirecheck map` to see the modules.",
+                module,
+            )
 
 
 def _missing_class_member(ctx: CheckContext, cls: str, attr: str) -> tuple[str, str, str] | None:
