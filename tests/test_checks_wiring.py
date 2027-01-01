@@ -253,6 +253,30 @@ def test_wc302_silent_when_siblings_are_loaded_dynamically(tmp_path):
     assert not findings_for(repo.check(), "WC302")
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "ci/report.py",
+        "dev/seed.py",
+        "hack/release.py",
+        "samples/basic.py",
+        "demos/basic.py",
+        "tutorials/step1.py",
+    ],
+)
+def test_wc302_silent_in_manual_script_folders(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "demo scripts\n"}).commit()
+    repo.write({path: "def run():\n    return 1\n"})
+    assert not findings_for(repo.check(), "WC302")
+
+
+def test_wc302_reports_script_like_file_in_other_folder(tmp_path):
+    repo = Repo(tmp_path).write({"README.md": "demo scripts\n"}).commit()
+    repo.write({"utils/helper.py": "def run():\n    return 1\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.symbol == "utils.helper"
+
+
 def test_wc302_silent_when_imported_or_entry_point(repo):
     repo.write(
         {
