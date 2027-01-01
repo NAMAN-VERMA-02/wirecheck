@@ -266,6 +266,27 @@ def test_wc201_none_result_uses(tmp_path, use, expected_count):
         assert "save(order)" in found[0].hint and "app.py:1" in found[0].hint
 
 
+def test_wc201_none_result_depends(tmp_path):
+    base = "from fastapi import Depends\n\ndef get_db():\n    print(1)\n"
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\ndef get_user(db=Depends(get_db)):\n    db.query()\n"})
+    found = findings_for(repo.check(), "WC201")
+    assert len(found) == 1, found
+    assert "get_db" in found[0].message
+
+def test_wc201_none_result_depends_is_silent_when_it_returns_a_value(tmp_path):
+    base = "from fastapi import Depends\n\ndef get_db():\n    return object()\n"
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\ndef get_user(db=Depends(get_db)):\n    db.query()\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+def test_wc201_none_result_depends_call_form(tmp_path):
+    base = "from fastapi import Depends\n\ndef get_db():\n    print(1)\n"
+    repo = Repo(tmp_path).write({"app.py": base}).commit()
+    repo.write({"app.py": base + "\ndef get_user(db=Depends(get_db())):\n    db.query()\n"})
+    found = findings_for(repo.check(), "WC201")
+    assert len(found) == 1, found
+
 def test_wc201_does_not_treat_constructor_result_as_none(tmp_path):
     existing = "class User:\n    def __init__(self):\n        self.id = 1\n\nuser = User()\n"
     repo = Repo(tmp_path).write({"app.py": existing}).commit()

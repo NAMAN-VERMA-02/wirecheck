@@ -1467,6 +1467,14 @@ class _Collector(ast.NodeVisitor):
                     arg_type = self._receiver_type(first)
             self.mod.name_calls.append(NameCall(callee, site, arg_type))
             self.call_scopes.append(self.scope)
+            # Depends(get_db): get_db is a Name, not a Call, so no NameCall exists for it.
+            # Make a synthetic one sharing this site's none_result_uses, with nargs=0,
+            # so _none_result_misuses can report `db` as the result of get_db.
+            if callee.rsplit(".", 1)[-1] == "Depends" and len(node.args) == 1 and isinstance(node.args[0], ast.Name):
+                import dataclasses as _dc
+                synth = _dc.replace(site, nargs=0, kwnames=[])
+                self.mod.name_calls.append(NameCall(node.args[0].id, synth, ""))
+                self.call_scopes.append(self.scope)
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
