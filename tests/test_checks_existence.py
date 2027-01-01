@@ -1377,6 +1377,52 @@ def test_wc105_method_a_dict_does_not_have(repo):
     assert "`key in d`" in f.hint
 
 
+def test_wc105_parameter_with_builtin_generic_annotation(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                import typing
+
+
+                def add(
+                    rows: list[int],
+                    table: dict[str, int],
+                    tags: set[int],
+                    pair: tuple[int, int],
+                    old: typing.List[int],
+                ):
+                    rows.push(1)
+                    table.has_key("a")
+                    tags.append(1)
+                    pair.push(1)
+                    old.push(1)
+            """,
+        }
+    )
+    found = findings_for(repo.check(), "WC105")
+    assert {f.message for f in found} == {
+        "`rows.push`: `list` has no `push`",
+        "`table.has_key`: `dict` has no `has_key`",
+        "`tags.append`: `set` has no `append`",
+        "`pair.push`: `tuple` has no `push`",
+        "`old.push`: `list` has no `push`",
+    }
+
+
+def test_wc105_generic_annotation_real_methods_and_unknown_stay_silent(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def add(rows: list[int], table: dict[str, int], other: Custom[int]):
+                    rows.append(1)
+                    table.get("a")
+                    other.push(1)
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_on_a_literal_and_an_annotated_parameter(repo):
     repo.write(
         {

@@ -270,7 +270,21 @@ def annotation_type(node: ast.expr | None) -> str:
             node.slice, ast.Tuple
         ):
             return annotation_type(node.slice.elts[0]) if node.slice.elts else ""
-        return ""
+        builtin = {
+            "list": "list",
+            "dict": "dict",
+            "set": "set",
+            "tuple": "tuple",
+            "List": "list",
+            "Dict": "dict",
+            "Set": "set",
+            "Tuple": "tuple",
+            "typing.List": "list",
+            "typing.Dict": "dict",
+            "typing.Set": "set",
+            "typing.Tuple": "tuple",
+        }
+        return builtin.get(head, "")
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         left, right = node.left, node.right
         if isinstance(right, ast.Constant) and right.value is None:
