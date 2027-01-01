@@ -184,10 +184,14 @@ def mine(index: ProjectIndex, exclude_paths: set[str] | None = None) -> Conventi
     if c:
         conv.items[c.key] = c
 
-    # --- broad except that does nothing ---------------------------------------
-    # Only modules with an `except` show how the project treats errors.
+    # --- broad exception suppression that does nothing -----------------------
+    # Modules using except handlers or contextlib.suppress show their error-handling habit.
     swallowing = Counter(
-        "swallowed" if m.swallowed_excepts or m.bare_excepts else "not_swallowed" for m in lib if m.has_except
+        "swallowed"
+        if m.swallowed_excepts or m.bare_excepts or m.swallowed_suppressions
+        else "not_swallowed"
+        for m in lib
+        if m.has_except or m.has_suppress
     )
     c = _majority(swallowing, "errors.swallowed")
     if c:

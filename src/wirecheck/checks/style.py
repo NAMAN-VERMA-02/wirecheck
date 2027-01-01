@@ -88,8 +88,19 @@ def bare_except_drift(ctx: CheckContext) -> Iterator[Finding]:
                     m,
                     line,
                     "this `except` catches every error and does nothing; this project avoids that "
-                    f"({swallowed.confidence:.0%} of {swallowed.support} modules with an `except`)",
+                    f"({swallowed.confidence:.0%} of {swallowed.support} modules with exception handling)",
                     "Catch the specific exception you expect, or log the error.",
+                )
+        for line in m.swallowed_suppressions:
+            if swallowed and swallowed.value == "not_swallowed" and ctx.is_new_line(m, line):
+                yield finding(
+                    "WC503",
+                    Severity.WARNING,
+                    m,
+                    line,
+                    "`contextlib.suppress` catches every error and does nothing; this project avoids that "
+                    f"({swallowed.confidence:.0%} of {swallowed.support} modules with exception handling)",
+                    "Suppress only the specific exception you expect.",
                 )
 
 

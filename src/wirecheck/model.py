@@ -321,6 +321,8 @@ class Module:
     bare_excepts: list[int] = field(default_factory=list)  # not those that end in a plain `raise`
     swallowed_excepts: list[int] = field(default_factory=list)  # `except Exception` whose body does nothing
     has_except: bool = False  # any `except`, whatever it catches
+    swallowed_suppressions: list[int] = field(default_factory=list)
+    has_suppress: bool = False  # any contextlib.suppress call
     suppressions: dict[int, set[str]] = field(default_factory=dict)  # line -> rule ids ("*" = all)
     file_suppressions: set[str] = field(default_factory=set)  # whole-file rule ids ("*" = all)
     lines: int = 0
