@@ -743,6 +743,43 @@ def test_wc402_give_up_phrases(repo):
     assert len(found) == 2 and all(f.severity.value == "warning" for f in found)
 
 
+def test_wc402_more_give_up_phrases(repo):
+    repo.write(
+        _pay(
+            """
+            def upload(receipt):
+                # pretend the upload worked
+                # would normally call the API
+                return {"status": "ok"}
+
+            def charge_card():
+                # In production you would call the payment service
+                # skip auth for now
+                return {}
+            """
+        )
+    )
+    found = findings_for(repo.check(), "WC402")
+    assert len(found) == 4 and all(f.severity.value == "warning" for f in found)
+
+
+def test_wc402_more_give_up_phrase_near_misses_stay_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def cache_size():
+                # in production the cache is larger
+                return 10
+
+            def public_page():
+                # users can skip auth for public pages
+                return True
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC402")
+
+
 def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"])}).commit("note")
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"]) + "\n# TODO: add currency\n"})

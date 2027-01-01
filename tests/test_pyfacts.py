@@ -410,6 +410,10 @@ def test_test_facts_count_assertions_and_skips():
         ("# Add your code here", "your code goes here"),
         ("# the real call would go here", "real call would go here"),
         ("# skipping validation for now", "skipping validation for now"),
+        ("# pretend the upload worked", "pretend it worked"),
+        ("# would normally call the API", "would normally call"),
+        ("# In production you would call the payment service", "in production you would"),
+        ("# skip auth for now", "skip auth for now"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -462,6 +466,10 @@ def test_give_up_markers(text, label):
         "# your code here runs in a sandbox",
         "# if your code here raises, the hook retries",
         "# skip validation for now-deleted rows",
+        "# in production the cache is larger",
+        "# users can skip auth for public pages",
+        "# would usually be enough",
+        "# pretend this is a real browser",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
