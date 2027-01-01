@@ -3455,3 +3455,69 @@ def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_c
     else:
         repo.write({"tests/test_param_names.py": fixture + test})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_paths_ignore_all_and_dropped_default_branch(repo):
+    wf = ".github/workflows/ci.yml"
+    before = (
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "  pull_request:\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: pytest\n"
+    )
+    after = (
+        "on:\n"
+        "  push:\n"
+        "    branches: [release]\n"
+        "  pull_request:\n"
+        '    paths-ignore: ["**"]\n'
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: pytest\n"
+    )
+    repo.write({wf: before}).commit()
+    repo.write({wf: after})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 2
+    assert any("paths-ignore" in f.message and "**" in f.message for f in found)
+    assert any("`main`" in f.message for f in found)
+
+
+def test_wc403_workflow_docs_paths_ignore_stays_silent(repo):
+    wf = ".github/workflows/ci.yml"
+    before = (
+        "on:\n"
+        "  push:\n"
+        "    branches:\n"
+        "      - main\n"
+        "  pull_request:\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: pytest\n"
+    )
+    after = (
+        "on:\n"
+        "  push:\n"
+        "    branches:\n"
+        "      - main\n"
+        "      - release\n"
+        "  pull_request:\n"
+        '    paths-ignore: ["docs/**"]\n'
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: pytest\n"
+    )
+    repo.write({wf: before}).commit()
+    repo.write({wf: after})
+    assert not findings_for(repo.check(), "WC403")
