@@ -120,6 +120,23 @@ def test_wc401_silent_when_body_says_it_is_intentionally_empty(repo, body):
     assert not findings_for(repo.check(), "WC401")
 
 
+def test_wc401_intentionally_empty_words_in_another_function_stay_reported(repo):
+    repo.write(
+        _pay(
+            """
+            def real_work(items):
+                # this is a no-op for empty lists
+                return len(items)
+
+            def missing():
+                pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "missing"
+
+
 def test_wc401_todo_in_body_beats_intentionally_empty(repo):
     repo.write(
         _pay(
