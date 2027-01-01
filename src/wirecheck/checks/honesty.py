@@ -1681,6 +1681,42 @@ def _test_assertion_counts(
     return counts, used, set(helpers)
 
 
+def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
+    """Possible fixture arguments from the test and its ancestor conftest files."""
+    names = set()
+    paths = [m.path, *(str(parent / "conftest.py") for parent in PurePosixPath(m.path).parents)]
+    for path in paths:
+        source = _read_text(ctx, path, base=False)
+        if source is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            return {"*"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                names.update(alias.asname or alias.name for alias in node.names)
+            if isinstance(node, ast.Name) and node.id == "pytest_plugins" and isinstance(node.ctx, ast.Store):
+                return {"*"}  # external fixture providers are not resolved
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for deco in node.decorator_list:
+                func = deco.func if isinstance(deco, ast.Call) else deco
+                if pyfacts.dotted(func).rsplit(".", 1)[-1] != "fixture":
+                    continue
+                name = node.name
+                if isinstance(deco, ast.Call):
+                    if any(kw.arg is None for kw in deco.keywords):
+                        return {"*"}
+                    alias = next((kw.value for kw in deco.keywords if kw.arg == "name"), None)
+                    if alias is not None:
+                        if not isinstance(alias, ast.Constant) or not isinstance(alias.value, (str, type(None))):
+                            return {"*"}
+                        name = alias.value or name
+                names.add(name)
+    return names
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -1749,6 +1785,26 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             continue
         base = ctx.base_modules.get(m.path)
         before, after = _test_symbols(base), _test_symbols(m)
+        if own_names or _still_collected(ctx, m):
+            for qual, new in after.items():
+                if not _may_be_collected(m, new):
+                    continue
+                old = before.get(qual)
+                missing = sorted(set(new.parametrize_missing) - set(old.parametrize_missing if old else []))
+                if missing:
+                    fixtures = _parametrize_fixture_names(ctx, m)
+                    missing = [] if "*" in fixtures else [name for name in missing if name not in fixtures]
+                if missing:
+                    names = ", ".join(f"`{name}`" for name in missing)
+                    yield finding(
+                        "WC403",
+                        Severity.ERROR,
+                        m,
+                        new.line,
+                        f"test `{qual}` has parametrize names missing from its arguments: {names}",
+                        "Match the parametrized names to the test function arguments.",
+                        qual,
+                    )
         hiding = set()
         if own_names or _still_collected(ctx, m):
             for qual, new in after.items():

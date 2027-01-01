@@ -1535,6 +1535,7 @@ def _apply_param_cases(mod: Module, tree: ast.Module) -> None:
                 sym = mod.symbols.get(prefix + stmt.name)
                 if sym is not None and sym.test_asserts >= 0 and sym.line == stmt.lineno:
                     sym.param_cases = pyfacts.param_cases(stmt.decorator_list + shared)
+                    sym.parametrize_missing = pyfacts.parametrize_missing_names(stmt, stmt.decorator_list + shared)
 
 
 def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Module:

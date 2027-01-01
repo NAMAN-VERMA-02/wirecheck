@@ -3349,3 +3349,97 @@ def test_wc401_override_that_lost_its_body_is_reported(tmp_path):
     repo.write({"app.py": before.replace("print(message.lower())", "pass")})
     (f,) = findings_for(repo.check(), "WC401")
     assert "`Quiet.log` lost its implementation" in f.message
+
+
+@pytest.mark.parametrize("names", ['"x,y"', '["x", "y"]', '("x", "y")'])
+def test_wc403_parametrize_names_missing(repo, names):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                f"import pytest\n@pytest.mark.parametrize({names}, [(1, 2)])\ndef test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC403")
+        assert f.symbol == "test_pair"
+        assert "parametrize" in f.message and "`y`" in f.message
+
+
+@pytest.mark.parametrize(
+    "decorator",
+    [
+        '@pytest.mark.parametrize("x,z", [(1, 2)])',
+        "@pytest.mark.parametrize(NAMES, [(1, 2)])",
+        '@pytest.mark.parametrize("x,y", VALUES)',
+        '@custom\n@pytest.mark.parametrize("x,y", [(1, 2)])',
+    ],
+)
+def test_wc403_parametrize_names_silent(repo, decorator):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                'NAMES = "x,y"\nVALUES = [(1, 2)]\n'
+                "def custom(func):\n    return func\n"
+                f"{decorator}\n"
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_keyword_and_param(repo):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                '@pytest.mark.parametrize(argnames="x,y", argvalues=[pytest.param(1, 2)])\n'
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_pair" and "`y`" in f.message
+
+
+def test_wc403_parametrize_names_indirect_silent(repo):
+    repo.write(
+        {
+            "tests/test_param_names.py": (
+                "import pytest\n"
+                '@pytest.mark.parametrize("x,y", [(1, 2)], indirect=True)\n'
+                "def test_pair(x, z):\n    assert x != z\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_existing_mismatch_silent(repo):
+    path = "tests/test_param_names.py"
+    source = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x, z):\n    assert x != z\n'
+    repo.write({path: source}).commit()
+    repo.write({path: source + "# unrelated change\n"})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_parametrize_names_signature_changed(repo):
+    path = "tests/test_param_names.py"
+    source = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x, y):\n    assert x != 0\n'
+    repo.write({path: source}).commit()
+    repo.write({path: source.replace("test_pair(x, y)", "test_pair(x, z)")})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.symbol == "test_pair" and "`y`" in f.message
+
+
+@pytest.mark.parametrize("in_conftest", [False, True])
+def test_wc403_parametrize_names_autouse_fixture(repo, in_conftest):
+    fixture = 'import pytest\n@pytest.fixture(autouse=True, name="y")\ndef implicit_value():\n    return 2\n'
+    test = 'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x):\n    assert x == 1\n'
+    if in_conftest:
+        repo.write({"conftest.py": fixture, "tests/test_param_names.py": test})
+    else:
+        repo.write({"tests/test_param_names.py": fixture + test})
+    assert not findings_for(repo.check(), "WC403")

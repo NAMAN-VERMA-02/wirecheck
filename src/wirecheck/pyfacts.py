@@ -896,6 +896,40 @@ def test_facts(
     return asserts, skips, exact, weak
 
 
+def parametrize_missing_names(node: FunctionNode, decorators: list[ast.expr]) -> list[str]:
+    """Literal parametrized names missing from a test's declared arguments."""
+    names = set()
+    for deco in decorators:
+        if not isinstance(deco, ast.Call) or dotted(deco.func) != "pytest.mark.parametrize":
+            return []  # unknown decorators may change the signature
+        if any(isinstance(arg, ast.Starred) for arg in deco.args):
+            return []
+        if any(kw.arg is None for kw in deco.keywords):
+            return []
+        keywords = {kw.arg: kw.value for kw in deco.keywords}
+        indirect = keywords.get("indirect", deco.args[2] if len(deco.args) > 2 else None)
+        if indirect is not None and not (isinstance(indirect, ast.Constant) and indirect.value is False):
+            return []  # indirect fixture resolution is not known here
+        argnames = deco.args[0] if deco.args else keywords.get("argnames")
+        values = deco.args[1] if len(deco.args) > 1 else keywords.get("argvalues")
+        if not isinstance(values, (ast.List, ast.Tuple)) or any(isinstance(v, ast.Starred) for v in values.elts):
+            return []
+        if isinstance(argnames, ast.Constant) and isinstance(argnames.value, str):
+            current = [name.strip() for name in argnames.value.split(",") if name.strip()]
+        elif isinstance(argnames, (ast.List, ast.Tuple)) and all(
+            isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argnames.elts
+        ):
+            current = [item.value for item in argnames.elts]
+        else:
+            return []
+        if not current or any(not name.isidentifier() for name in current):
+            return []
+        names.update(current)
+    args = node.args
+    declared = {arg.arg for arg in args.posonlyargs + args.args + args.kwonlyargs}
+    return sorted(names - declared)
+
+
 def param_cases(decorators: list[ast.expr]) -> int:
     """Different cases that `parametrize` decorators write out; 0 without any, or when one list is not literal."""
     counts = []

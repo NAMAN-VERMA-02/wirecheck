@@ -96,6 +96,7 @@ class Symbol:
     test_patched_calls: list[str] = field(default_factory=list)  # monkeypatched targets asserted directly
     test_unchecked: str = ""  # "no-assert" | "bare-compare" when a test checks nothing
     hidden_tests: list[int] = field(default_factory=list)  # lines of earlier tests that this one replaces
+    parametrize_missing: list[str] = field(default_factory=list)
     param_cases: int = 0  # cases written out in `parametrize` decorators (0 = none, or not known)
     property_value: str = ""  # definite literal or simple return annotation for a property getter
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
