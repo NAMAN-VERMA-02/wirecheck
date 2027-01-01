@@ -102,6 +102,45 @@ def test_wc101_django_settings_near_misses_stay_silent(repo, code):
     assert not findings_for(repo.check(), "WC101")
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        'from django.urls import include, path\n\nurlpatterns = [path("shop/", include("app.ulrs"))]\n',
+        'from django.urls import include\n\nurlpatterns = [include(("app.ulrs", "shop"))]\n',
+        'from django.urls import include as incl\n\nurlpatterns = [incl("app.ulrs")]\n',
+    ],
+)
+def test_wc101_django_include_with_missing_module(repo, source):
+    repo.write({"app/urls.py": source})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "`app.ulrs` is not a module in this project" in f.message
+    assert f.line == 3
+
+
+def test_wc101_django_include_valid_and_external_modules_stay_silent(repo):
+    repo.write(
+        {
+            "app/__init__.py": "",
+            "app/urls.py": "",
+            "app/api.py": """
+                from django.urls import include, path
+
+                urlpatterns = [
+                    path("shop/", include("app.urls")),
+                    include(("app.urls", "shop")),
+                    include("rest_framework.urls"),
+                ]
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_non_django_include_stays_silent(repo):
+    repo.write({"app/api.py": 'from mylib import include\n\ninclude("app.nope")\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_django_settings_added_with_plus(repo):
     repo.write({"app/billing/__init__.py": ""}).commit("billing")
     repo.write({"app/dev.py": 'INSTALLED_APPS = []\nINSTALLED_APPS += ["app.bliling"]\n'})

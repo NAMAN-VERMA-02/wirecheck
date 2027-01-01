@@ -1427,6 +1427,8 @@ class _Collector(ast.NodeVisitor):
         literal_import = self._import_module_literal(node)
         if literal_import is not None:
             self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
+        elif (include_import := self._django_include_literal(node)) is not None:
+            self.mod.dynamic_import_calls.append(DynamicImport(include_import, node.lineno, in_try=self.try_depth > 0))
         if (callee := pyfacts.dotted(func)) and (patched := pyfacts.patch_target(node, callee)):
             patched.in_try = self.try_depth > 0 or self.patch_error_depth > 0
             self.patches.append((callee, patched, self.scope))
@@ -1482,6 +1484,19 @@ class _Collector(ast.NodeVisitor):
         if not arg.value or arg.value.startswith("."):
             return None
         return arg.value
+
+    def _django_include_literal(self, node: ast.Call) -> str | None:
+        """The module string passed to Django's `urls.include()`."""
+        callee = pyfacts.dotted(node.func)
+        if not callee or pyfacts._imported_dotted(callee, self.mod.imports) != "django.urls.include":
+            return None
+        arg = node.args[0] if node.args else None
+        if isinstance(arg, ast.Tuple) and arg.elts:
+            arg = arg.elts[0]
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            return None
+        value = arg.value.strip()
+        return value if value and not value.startswith(".") else None
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if node.value in pyfacts.PYTEST_ENV_VARS:
