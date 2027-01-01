@@ -1714,6 +1714,8 @@ def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
                             return {"*"}
                         name = alias.value or name
                 names.add(name)
+                # a test may also pass a value to a fixture that it uses
+                names.update(arg.arg for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
     return names
 
 

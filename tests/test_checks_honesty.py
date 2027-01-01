@@ -3443,3 +3443,15 @@ def test_wc403_parametrize_names_autouse_fixture(repo, in_conftest):
     else:
         repo.write({"tests/test_param_names.py": fixture + test})
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize("decorator, used", [("@pytest.fixture", ", client"), ("@pytest.fixture(autouse=True)", "")])
+@pytest.mark.parametrize("in_conftest", [False, True])
+def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_conftest):
+    fixture = f"import pytest\n{decorator}\ndef client(y):\n    return y\n"
+    test = f'import pytest\n@pytest.mark.parametrize("x,y", [(1, 2)])\ndef test_pair(x{used}):\n    assert x == 1\n'
+    if in_conftest:
+        repo.write({"conftest.py": fixture, "tests/test_param_names.py": test})
+    else:
+        repo.write({"tests/test_param_names.py": fixture + test})
+    assert not findings_for(repo.check(), "WC403")
