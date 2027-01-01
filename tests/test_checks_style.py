@@ -365,3 +365,63 @@ def test_wc505_silent_for_a_test_under_another_name(repo, path, code):
 def test_wc505_still_reports_a_module_without_a_test(repo, path, code):
     repo.write({**CART, path: code})
     assert "app.cart" in {f.symbol for f in findings_for(repo.check(), "WC505")}
+
+
+def _suppress(repo, source: str) -> list:
+    """WC503 findings for a module using contextlib.suppress."""
+    repo.write({
+        "app/store.py": source,
+        "app/mod0.py": "import app.store\n" + _module(0),
+    })
+    return findings_for(repo.check(), "WC503")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import contextlib\n"
+        "def store(order):\n"
+        "    with contextlib.suppress(Exception):\n"
+        "        order.save()\n",
+
+        "import contextlib as cl\n"
+        "def store(order):\n"
+        "    with cl.suppress(BaseException):\n"
+        "        order.save()\n",
+
+        "from contextlib import suppress\n"
+        "def store(order):\n"
+        "    with suppress(Exception):\n"
+        "        order.save()\n",
+
+        "from contextlib import suppress as ignore\n"
+        "def store(order):\n"
+        "    with ignore(BaseException):\n"
+        "        order.save()\n",
+    ],
+)
+def test_broad_contextlib_suppress_is_reported(repo, source):
+    (f,) = _suppress(repo, source)
+    assert (f.path, f.line) == ("app/store.py", 3)
+    assert "contextlib.suppress" in f.message
+    assert "specific exception" in f.hint
+
+
+def test_specific_contextlib_suppress_is_not_reported(repo):
+    source = (
+        "import contextlib\n"
+        "def store(order):\n"
+        "    with contextlib.suppress(FileNotFoundError):\n"
+        "        order.save()\n"
+    )
+    assert not _suppress(repo, source)
+
+
+def test_shadowed_contextlib_suppress_is_not_reported(repo):
+    source = (
+        "import contextlib\n"
+        "def store(contextlib, order):\n"
+        "    with contextlib.suppress(Exception):\n"
+        "        order.save()\n"
+    )
+    assert not _suppress(repo, source)

@@ -2246,6 +2246,35 @@ def _is_contextlib_suppress(
     return _imported_dotted(callee, imports) == "contextlib.suppress"
 
 
+def item_uses_contextlib_suppress(
+    item: ast.withitem,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    call = item.context_expr
+    return (
+        isinstance(call, ast.Call)
+        and _is_contextlib_suppress(dotted(call.func), imports, shadowed)
+    )
+
+
+def item_suppresses_every_error(
+    item: ast.withitem,
+    imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,
+    shadowed: Container[str] = (),
+) -> bool:
+    call = item.context_expr
+    if not item_uses_contextlib_suppress(item, imports, shadowed):
+        return False
+    return any(
+        any(
+            dotted(part).removeprefix("builtins.") in ("Exception", "BaseException")
+            for part in (arg.elts if isinstance(arg, ast.Tuple) else [arg])
+        )
+        for arg in call.args
+    )
+
+
 def item_suppresses_file_error(
     item: ast.withitem,
     imports: list[ImportRef] | tuple[ImportRef, ...] | None = None,

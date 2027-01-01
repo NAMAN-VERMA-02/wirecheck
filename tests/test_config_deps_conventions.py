@@ -1787,3 +1787,21 @@ def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
 def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
     write(tmp_path, {"requirements.txt": requirement + "\n"})
     assert "paylib" in declared_distributions(tmp_path)
+
+
+def test_errors_swallowed_convention_includes_contextlib_suppress(tmp_path):
+    write(
+        tmp_path,
+        {
+            "app/a.py": (
+                "import contextlib\n"
+                "\n"
+                "with contextlib.suppress(Exception):\n"
+                "    run()\n"
+            )
+        },
+    )
+    idx = build_index(tmp_path, load_config(tmp_path), use_cache=False)
+    conv = mine(idx)
+
+    assert conv.items["errors.swallowed"].value == "swallowed"

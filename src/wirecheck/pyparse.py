@@ -1119,6 +1119,15 @@ class _Collector(ast.NodeVisitor):
 
             self.visit(item)
 
+            if pyfacts.item_uses_contextlib_suppress(
+                item, imports=self.mod.imports, shadowed=shadowed
+            ):
+                self.mod.has_suppress = True
+                if pyfacts.item_suppresses_every_error(
+                    item, imports=self.mod.imports, shadowed=shadowed
+                ):
+                    self.mod.swallowed_suppressions.append(node.lineno)
+
             if suppresses_file and pyfacts.item_suppresses_file_error(
                 item, imports=self.mod.imports, shadowed=shadowed
             ):
