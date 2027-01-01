@@ -395,6 +395,148 @@ def test_wc201_none_result_is_silent_in_a_test_that_patches_the_function(repo):
     assert not findings_for(repo.check(), "WC201")
 
 
+PLAIN = "def load(key=None):\n    return [1]\n"
+
+
+def _await_findings(tmp_path, store, use):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store}).commit()
+    repo.write({"app/run.py": use})
+    return findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        PLAIN,
+        "def load():\n    print('x')\n",
+        "def load(key=None):\n    if key:\n        return\n    return None\n",
+        "def load(ok=True):\n    return 'a' if ok else {'b': 1}\n",
+        "def load():\n    rows = []\n    rows.append(1)\n    return rows\n",
+        "def load() -> list[int]:\n    return [1]\n",
+        "def load():\n    async def later():\n        return fetch()\n    return [1]\n",
+    ],
+    ids=["list", "no-return", "bare-return", "either", "name", "annotated", "inner-function"],
+)
+def test_wc201_await_of_a_plain_function(tmp_path, store):
+    (f,) = _await_findings(tmp_path, store, "from app.store import load\n\n\nasync def run():\n    await load()\n")
+    assert (f.path, f.line, f.symbol) == ("app/run.py", 5, "app.store.load")
+    assert f.message == "`load(...)` is not async and its result cannot be awaited"
+    assert "Remove the `await`" in f.hint and "`load(" in f.hint and "app/store.py:1" in f.hint
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        "async def load():\n    return [1]\n",
+        "def load():\n    return fetch()\n",
+        "def load(ok=True):\n    if ok:\n        return [1]\n    return fetch()\n",
+        "def load(task=None):\n    return task\n",
+        "def load() -> list[int]:\n    return fetch()\n",
+        "def load():\n    task = None\n    task = fetch()\n    return task\n",
+        "def load():\n    task = None\n    def go():\n        nonlocal task\n        task = fetch()\n"
+        "    go()\n    return task\n",
+        "def load(event=None):\n    task = None\n    match event:\n        case {'task': task}:\n            pass\n"
+        "    return task\n",
+        "from app.tools import background\n\n\n@background\ndef load():\n    return [1]\n",
+        "import types\n\n\n@types.coroutine\ndef load():\n    yield 1\n",
+        "def load():\n    yield 1\n",
+        "def load():\n    ...\n",
+        "def load():\n    raise NotImplementedError\n",
+        PLAIN + "\n\nload = wrap(load)\n",
+        PLAIN + "\n\ndef use_async():\n    global load\n    load = fetch\n",
+        f"if FAST:\n    async def load():\n        return [1]\nelse:\n    {PLAIN.replace(chr(10), chr(10) + '    ')}\n",
+        f"try:\n    from fast import load\nexcept ImportError:\n    {PLAIN.replace(chr(10), chr(10) + '    ')}\n",
+    ],
+    ids=[
+        "async",
+        "call",
+        "one-unknown-return",
+        "parameter",
+        "annotation-only",
+        "reassigned-name",
+        "nonlocal-name",
+        "match-name",
+        "decorated",
+        "types-coroutine",
+        "generator",
+        "placeholder",
+        "not-implemented",
+        "wrapped-later",
+        "global-rebound",
+        "two-definitions",
+        "import-fallback",
+    ],
+)
+def test_wc201_await_is_silent_when_the_result_may_be_awaitable(tmp_path, store):
+    assert not _await_findings(tmp_path, store, "import app.store\n\n\nasync def run():\n    await app.store.load()\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "async def run():\n    return load()",
+        "async def run(load):\n    await load()",
+        "async def run():\n    async def load(): ...\n    await load()",
+        "async def run():\n    rows = load()\n    if inspect.isawaitable(rows):\n        rows = await rows",
+        "async def run():\n    try:\n        await load()\n    except TypeError:\n        load()",
+        "async def run():\n    with pytest.raises(TypeError):\n        await load()",
+        "async def run():\n    await asyncio.to_thread(load)",
+        "async def run():\n    await load()  # wirecheck: ignore[WC201]",
+    ],
+)
+def test_wc201_await_is_silent_when_the_use_is_fine(tmp_path, body):
+    use = f"import asyncio\nimport inspect\nimport pytest\nfrom app.store import load\n\n\n{body}\n"
+    assert not _await_findings(tmp_path, PLAIN, use)
+
+
+def test_wc201_await_reports_wrong_arguments_only_once(tmp_path):
+    use = "from app.store import load\n\n\nasync def run():\n    await load(1, 2)\n"
+    (f,) = _await_findings(tmp_path, PLAIN, use)
+    assert "takes at most 1" in f.message
+
+
+def test_wc201_await_is_silent_when_the_function_is_replaced(tmp_path):
+    use = "import app.store\n\napp.store.load = fetch\n\n\nasync def run():\n    await app.store.load()\n"
+    assert not _await_findings(tmp_path, PLAIN, use)
+
+
+def test_wc201_await_is_silent_in_a_test_file(repo):
+    repo.write({"app/store.py": PLAIN}).commit()
+    test = "from unittest import mock\n\nimport app.store\n\n\nasync def test_a():\n"
+    test += (
+        "    with mock.patch('app.store.load', mock.AsyncMock()):\n        assert await app.store.load() is not None\n"
+    )
+    repo.write({"tests/test_store.py": test})
+    assert not findings_for(repo.check(), "WC201")
+
+
+PLAIN_METHOD = "class Store:\n    def load(self):\n        return [1]\n"
+
+
+@pytest.mark.parametrize(
+    ("store", "count"),
+    [
+        (PLAIN_METHOD, 1),
+        (PLAIN_METHOD + "\n\nclass Quiet(Store):\n    pass\n", 1),
+        (PLAIN_METHOD + "\n\nclass Remote(Store):\n    async def load(self):\n        return [2]\n", 0),
+        (PLAIN_METHOD + "\n\nclass Remote(AsyncBase, Store):\n    pass\n", 0),
+        (PLAIN_METHOD.replace("Store", "StoreMixin") + "\n\nclass Store(StoreMixin):\n    pass\n", 0),
+        (PLAIN_METHOD + "\n    def __init__(self, load):\n        self.load = load\n", 0),
+        (PLAIN_METHOD.replace("class", "@make_async\nclass"), 0),
+    ],
+    ids=["plain", "subclass", "async-override", "outside-base", "mixin", "instance-attribute", "class-decorator"],
+)
+def test_wc201_await_of_a_plain_method(tmp_path, store, count):
+    use = "from app.store import Store\n\n\nasync def run(store: Store):\n    await store.load()\n"
+    found = _await_findings(tmp_path, store, use)
+    assert [f.message for f in found] == ["`Store.load(...)` is not async and its result cannot be awaited"] * count
+
+
+def test_wc201_await_is_silent_for_an_awaitable_class(tmp_path):
+    store = "class Job:\n    def __init__(self):\n        self.x = 1\n\n    def __await__(self):\n        yield\n"
+    assert not _await_findings(tmp_path, store, "from app.store import Job\n\n\nasync def run():\n    await Job()\n")
+
+
 def test_wc201_method_call_on_typed_receiver(repo):
     repo.write(_append("app/api.py", "def again(repo: Repo):\n    return repo.get('k', 1, 2)\n"))
     (f,) = findings_for(repo.check(), "WC201")
@@ -516,6 +658,105 @@ def test_wc201_super_init(repo, bases, call, problem):
 )
 def test_wc201_super_init_silent(repo, code):
     repo.write({"app/child.py": f"{SUPER_INIT}\n\n{code}"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+SUPER_METHOD = """import ext
+
+
+class Base:
+    def total(self):
+        return 0
+
+    def add(self, item):
+        return item
+
+    @classmethod
+    def build(cls, name):
+        return name
+
+    @staticmethod
+    def parse(text):
+        return text
+
+    @property
+    def label(self):
+        return str
+
+    @ext.inject
+    def wrapped(self):
+        pass
+
+    def __new__(cls, *args):
+        return super().__new__(cls)
+
+
+class Mid(Base):
+    pass
+
+
+class Extra:
+    def total(self, a):
+        return a
+"""
+
+
+def _method(bases, call, header="run(self, *args, **opts)", decorator=""):
+    return f"class Child({bases}):\n{decorator}    def {header}:\n        {call}\n"
+
+
+@pytest.mark.parametrize(
+    "code, problem",
+    [
+        (_method("Base", "super().total(1, 2)"), "`Base.total(...)` takes at most 0"),
+        (_method("Base", "super().add()"), "missing required argument `item`"),
+        (_method("Base", "super().add(itme=1)"), "has no parameter `itme`"),
+        (_method("Mid", "super().add()"), "missing required argument `item`"),  # inherited from `Base`
+        (_method("Base", "super().build()"), "missing required argument `name`"),
+        (_method("Base", "super().parse()"), "missing required argument `text`"),
+        (_method("Base", "super().build()", "make(cls)", "    @classmethod\n"), "missing required argument `name`"),
+    ],
+)
+def test_wc201_super_method(repo, code, problem):
+    repo.write({"app/child.py": f"{SUPER_METHOD}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message, f
+    assert "Signature:" in f.hint and "app/child.py" in f.hint
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        _method("Base", "super().total()"),
+        _method("Base", "super().add(item=1)"),
+        _method("Mid", "super().add(1)"),
+        _method("Base", 'super().build("a")'),
+        _method("Base", 'super().parse("a")'),
+        _method("Base", "super().total(*args)"),
+        _method("Base", "super().total(**opts)"),
+        _method("Base", "super().label()"),  # calls what the property gives
+        _method("Base", "super().wrapped(1)"),
+        _method("Base", "super().missing(1)"),  # that is WC105
+        _method("Base", "super().__new__(cls)", "__new__(cls)"),
+        # in a class method the object is passed by hand
+        _method("Base", "super().add(obj, 1)", "make(cls, obj)", "    @classmethod\n"),
+        _method("Base", "super().total(obj)", "__new__(cls, obj)"),
+        _method("Base", "super().total(1, 2)", "run(x)", "    @staticmethod\n"),
+        _method("Base", "super().total(obj)", "make(cls, obj)", "    @ext.class_method\n"),
+        # with several bases, here or further down, the final class decides what comes next
+        _method("Base, Extra", "super().total(1)"),
+        _method("Base", "super().total(1)") + "\n\nclass Final(Child, Extra):\n    pass\n",
+        "class Both(Mid, Extra):\n    pass\n\n\n" + _method("Both", "super().total(1)"),
+        # a base that cannot be read completely
+        _method("ext.Model", "super().total(1)"),
+        "class Outer(ext.Model):\n    pass\n\n\n" + _method("Outer", "super().total(1)"),
+        "class Made(Base):\n    total = ext.make()\n\n\n" + _method("Made", "super().total(1)"),
+        "try:\n    from ext import Web\nexcept ImportError:\n    class Web:\n        def total(self):\n"
+        "            pass\n\n\n" + _method("Web", "super().total(1)"),
+    ],
+)
+def test_wc201_super_method_silent(repo, code):
+    repo.write({"app/child.py": f"{SUPER_METHOD}\n\n{code}"})
     assert not findings_for(repo.check(), "WC201")
 
 
@@ -2006,6 +2247,15 @@ def test_wc203_config_names_the_new_place_of_a_renamed_file(repo):
     assert f.path == "Dockerfile"
 
 
+def test_wc203_workflow_still_starts_a_renamed_pyw_script(repo):
+    workflow = ".github/workflows/gui.yml"
+    repo.write({"app/gui.pyw": "print(1)\n", workflow: "      - run: python app/gui.pyw\n"}).commit("gui")
+    repo.git("mv", "app/gui.pyw", "app/launcher.pyw")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.symbol) == (workflow, "app/gui.pyw")
+    assert "app/launcher.pyw" in f.hint
+
+
 def test_wc203_module_that_became_a_package_still_runs_by_name(repo):
     docker = "CMD python -m app.worker\nRUN python app/worker.py\n"
     repo.write({"app/worker.py": "X = 1\n", "Dockerfile": docker}).commit("p")
@@ -2767,3 +3017,188 @@ def test_wc201_typed_dict_unrelated_get_or_update_still_reports(tmp_path, guard)
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
     (f,) = findings_for(repo.check(), "WC201")
     assert (f.line, f.message) == (10, "`Movie` has no key `titel`")
+
+
+# WC201: a new call of an `async` function without `await` --------------------------------
+ASYNC_LOAD = "async def load(): ...\n"
+
+
+def _unawaited(tmp_path, models, body, head="import asyncio\nfrom models import load\n", name="main.py"):
+    r = Repo(tmp_path / "unawaited")
+    r.write({"models.py": models, name: head})
+    r.commit("base")
+    r.write({name: head + body + "\n"})
+    return [f for f in findings_for(r.check(), "WC201") if "does not await it" in f.message]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "async def f(): load()",
+        "async def f(): return len(load())",
+        "async def f(): return load()[0]",
+        "async def f(): return load().name",
+        "async def f():\n    for x in load():\n        pass",
+        "async def f(): x = load(); return x[0]",
+        "def f(): load()",
+        "load()",
+    ],
+)
+def test_wc201_call_of_an_async_function_without_await(tmp_path, body):
+    (f,) = _unawaited(tmp_path, ASYNC_LOAD, body)
+    assert "`load` is async (models.py:1)" in f.message and "await load(...)" in f.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "async def f(): await load()",
+        "async def f(): return load()",
+        "async def f(): asyncio.create_task(load())",
+        "async def f(): await asyncio.gather(load(), load())",
+        "async def f(): x = load(); await x",
+        "async def f(): return [await c for c in [load()]]",
+        "asyncio.run(load())",
+        "def f(): load().close()",
+        "def f(load): load()",
+    ],
+)
+def test_wc201_coroutine_that_may_still_be_awaited(tmp_path, body):
+    assert not _unawaited(tmp_path, ASYNC_LOAD, body)
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        "def load(): ...\n",
+        "async def load():\n    yield 1\n",
+        "from contextlib import asynccontextmanager as acm\n@acm\nasync def load():\n    yield 1\n",
+        "from x import sync\n@sync\nasync def load(): ...\n",
+        "from x import sync\nasync def load(): ...\nload = sync(load)\n",
+        "try:\n    def load(): return 1\nexcept ImportError:\n    async def load(): return 1\n",
+    ],
+)
+def test_wc201_call_that_may_not_give_a_coroutine(tmp_path, models):
+    assert not _unawaited(tmp_path, models, "def f():\n    with load():\n        pass\n    load()")
+
+
+@pytest.mark.parametrize(
+    "models, body, count",
+    [
+        ("", "def f(cart: Cart): cart.total()", 1),
+        ("    async def run(self): self.total()\n", "", 0),
+        ("    total = sync(total)\n", "def f(cart: Cart): cart.total()", 0),
+        ("", "class Plain(Cart):\n    def total(self): return 1\ndef f(cart: Cart): cart.total()", 0),
+        ("", "def f(cart: Cart):\n    cart.total = int\n    cart.total()", 0),
+    ],
+)
+def test_wc201_async_method_without_await(tmp_path, models, body, count):
+    source = "class Cart:\n    async def total(self): return 1\n" + models
+    assert len(_unawaited(tmp_path, source, body, "from models import Cart\n")) == count
+
+
+def test_wc201_async_method_without_await_in_its_own_class(tmp_path):
+    r = Repo(tmp_path / "own")
+    r.write({"models.py": "class Cart:\n    async def total(self): return 1\n"})
+    r.commit("base")
+    r.write(
+        {
+            "models.py": "class Cart:\n    async def total(self): return 1\n    async def run(self):\n        self.total()\n"
+        }
+    )
+    (f,) = findings_for(r.check(), "WC201")
+    assert f.line == 4 and "`Cart.total` is async" in f.message
+
+
+def test_wc201_patched_async_function_in_a_test(tmp_path):
+    body = "def test_load(monkeypatch):\n    monkeypatch.setattr(models, 'load', lambda: 1)\n    models.load()"
+    assert not _unawaited(tmp_path, ASYNC_LOAD, body, "import models\n", "test_main.py")
+
+
+def test_wc201_unawaited_call_reports_only_new_calls(tmp_path):
+    r = Repo(tmp_path / "old")
+    r.write({"models.py": ASYNC_LOAD, "main.py": "from models import load\ndef f(): load()\n"})
+    r.commit("base")
+    r.write({"main.py": "from models import load\ndef f(): load()\ndef g(): pass\n"})
+    assert not findings_for(r.check(), "WC201")
+
+
+_LOADER = """
+def load():
+    return [1]
+
+
+class Store:
+    def rows(self):
+        return [1]
+"""
+_GENERATOR = """
+def load():
+    yield 1
+
+
+class Store:
+    def rows(self):
+        yield from [1]
+"""
+_IMPORTS = "from app.load import Store, load\n"
+
+
+def _generator_findings(tmp_path, caller, before=_LOADER, after=_GENERATOR):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/load.py": before, "app/use.py": caller}).commit()
+    repo.write({"app/load.py": after})
+    return findings_for(repo.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    ("caller", "label", "use"),
+    [
+        (_IMPORTS + "len(load())\n", "load", "len()"),
+        (_IMPORTS + "load()[0]\n", "load", "[...]"),
+        ("from app.load import load as fetch\nfetch()[1:]\n", "load", "[...]"),
+        ("from app import load\nlen(load.load())\n", "load", "len()"),
+        (_IMPORTS + "def f():\n    store = Store()\n    return len(store.rows())\n", "Store.rows", "len()"),
+        (_IMPORTS + "def f(store: Store):\n    return store.rows()[0]\n", "Store.rows", "[...]"),
+    ],
+)
+def test_wc202_function_that_becomes_a_generator(tmp_path, caller, label, use):
+    (f,) = _generator_findings(tmp_path, caller)
+    assert f.path == "app/use.py"
+    assert f.message.startswith(f"`{label}` now has a `yield` (app/load.py:")
+    assert f"so `{use}` on its result raises TypeError" in f.message
+    assert "`list(...)`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "for row in load():\n    print(row)\n",
+        "len(list(load()))\n",
+        "list(load())[0]\n",
+        "rows = load()\n",
+        "def len(x):\n    return 0\n\n\nlen(load())\n",
+        "import pytest\nwith pytest.raises(TypeError):\n    len(load())\n",
+        "def f(store):\n    return len(store.rows())\n",
+        "class Fixed(Store):\n    def rows(self):\n        return [1]\n\n\n"
+        "def f(store: Store):\n    return len(store.rows())\n",
+        "from app import load as module\nmodule.load = lambda: [1]\nlen(load())\n",
+    ],
+)
+def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, caller):
+    assert not _generator_findings(tmp_path, _IMPORTS + caller)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_LOADER, _LOADER.replace("return [1]\n\n", "def inner():\n        yield 1\n\n    return list(inner())\n\n")),
+        (_GENERATOR, _GENERATOR.replace("yield 1", "yield 2")),
+        (_LOADER, "from app.deco import collect\n\n\n@collect\ndef load():\n    yield 1\n"),
+        ("def load():\n    raise NotImplementedError\n", "def load():\n    yield 1\n"),
+        ("def load():\n    print()\n", "def load():\n    yield 1\n"),
+        (_LOADER, "def load():\n    yield 1\n\n\nload = list_of(load)\n"),
+    ],
+    ids=["nested-yield", "was-a-generator", "decorated", "was-a-stub", "returned-none", "wrapped"],
+)
+def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
+    assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)

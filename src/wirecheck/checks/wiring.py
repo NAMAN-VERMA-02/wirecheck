@@ -8,6 +8,8 @@ import re
 from collections.abc import Iterator
 from pathlib import PurePosixPath
 
+from ..gitdiff import PYTHON_SUFFIXES
+from ..index import ProjectIndex
 from ..model import Finding, Module, Severity, Symbol
 from . import CheckContext, finding, location
 
@@ -108,7 +110,7 @@ def _missed_hub(ctx: CheckContext, m: Module):
     if hub is None or m.name in _imports_of(ctx.index.modules.get(hub.hub_module)):
         return None
     idx = ctx.index
-    if any(i in idx.modules and not idx.modules[i].is_test for i in idx.importers_of(m.name)):
+    if _application_imports(idx, idx.importers_of(m.name)):
         return None  # used directly by other code: a helper, not a plugin
     return hub
 
@@ -263,13 +265,18 @@ def missed_registrations(ctx: CheckContext) -> Iterator[Finding]:
         )
 
 
+def _application_imports(idx: ProjectIndex, importers: set[str]) -> bool:
+    """Whether code other than tests is among the importers: a module, or a script such as `gui.pyw`."""
+    return any((mod := idx.resolve(name)) is not None and not mod.is_test for name in importers)
+
+
 def _unwired_kind(ctx: CheckContext, m: Module) -> str:
     """'none' (nothing imports it), 'tests' (only tests do) or '' (wired or unknowable)."""
     idx = ctx.index
     if idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
         return ""
     importers = idx.importers_of(m.name)
-    if any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+    if _application_imports(idx, importers):
         return ""
     return "tests" if importers else "none"
 
@@ -292,7 +299,7 @@ def _sibling_wiring(ctx: CheckContext, m: Module) -> tuple[int, int]:
             continue
         total += 1
         importers = idx.importers_of(other.name)
-        if idx.config_mentions(other.name) or any(i in idx.modules and not idx.modules[i].is_test for i in importers):
+        if idx.config_mentions(other.name) or _application_imports(idx, importers):
             wired += 1
     return total, wired
 
@@ -772,7 +779,7 @@ def _missing_env_example_vars(ctx: CheckContext) -> Iterator[Finding]:
     template_vars_cache: dict[str, set[str]] = {}
     base_vars: set[str] = set()
     for rel, base_src in ctx.changes.base_sources.items():
-        if rel.endswith(".py") and base_src:
+        if rel.endswith(PYTHON_SUFFIXES) and base_src:
             base_vars.update(name for _, name in _required_environ_reads(base_src))
 
     for m in ctx.changed_modules():
@@ -829,7 +836,7 @@ def co_change_missed(ctx: CheckContext) -> Iterator[Finding]:
         partner = rule.consequent
         if partner in touched or not ctx.index.has_file(partner) or rule.antecedent in ctx.changes.new_files:
             continue
-        code = partner.endswith(".py")
+        code = partner.endswith(PYTHON_SUFFIXES)
         yield finding(
             "WC304",
             Severity.WARNING if code else Severity.INFO,

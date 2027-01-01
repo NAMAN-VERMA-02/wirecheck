@@ -245,6 +245,248 @@ def test_wc401_silent_for_abstract_protocol_base_and_noop(repo):
     assert not findings_for(repo.check(), "WC401")
 
 
+def test_wc401_silent_for_empty_override_of_concrete_method(repo):
+    repo.write(
+        _pay(
+            """
+            class Loud:
+                def log(self, message):
+                    print(message)
+
+
+            class Quiet(Loud):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize("body", ["pass", "...", "raise NotImplementedError"])
+def test_wc401_empty_override_of_placeholder_stays_silent(repo, body):
+    repo.write(
+        _pay(
+            f"""
+            class Parent:
+                def log(self, message):
+                    {body}
+
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert all(f.symbol != "Child.log" for f in findings_for(repo.check(), "WC401"))
+
+
+@pytest.mark.parametrize("body, count", [("...", 0), ("print(message)", 1)])
+def test_wc401_empty_override_of_abstract_method_with_a_body_is_reported(repo, body, count):
+    repo.write(
+        _pay(
+            f"""
+            from abc import ABC, abstractmethod
+
+
+            class Parent(ABC):
+                @abstractmethod
+                def log(self, message):
+                    {body}
+
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    assert [f.symbol for f in findings_for(repo.check(), "WC401")] == ["Child.log"] * count
+
+
+@pytest.mark.parametrize(
+    "import_line, decorator",
+    [
+        ("from abc import abstractmethod as abstract", "abstract"),
+        ("import abc as a", "a.abstractmethod"),
+    ],
+)
+def test_wc401_empty_override_of_aliased_abstract_method_is_reported(repo, import_line, decorator):
+    repo.write(
+        _pay(
+            f"""
+            from abc import ABC
+            {import_line}
+
+            class Parent(ABC):
+                @{decorator}
+                def log(self, message):
+                    print(message)
+
+            class Child(Parent):
+                def log(self, message):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+
+
+@pytest.mark.parametrize(
+    "abstract_decorator, decorator, args",
+    [
+        ("abc.abstractclassmethod", "classmethod", "cls, message"),
+        ("abc.abstractstaticmethod", "staticmethod", "message"),
+    ],
+)
+def test_wc401_empty_override_of_legacy_abstract_method_is_reported(repo, abstract_decorator, decorator, args):
+    repo.write(
+        _pay(
+            f"""
+            import abc
+
+
+            class Parent(abc.ABC):
+                @{abstract_decorator}
+                def log({args}):
+                    print(message)
+
+
+            class Child(Parent):
+                @{decorator}
+                def log({args}):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "warning"
+
+
+@pytest.mark.parametrize(
+    "import_line, base, method, args",
+    [
+        ("from http.server import BaseHTTPRequestHandler", "BaseHTTPRequestHandler", "log_message", "self, *args"),
+        ("from http.server import BaseHTTPRequestHandler as Handler", "Handler", "log_message", "self, *args"),
+        ("import cmd", "cmd.Cmd", "emptyline", "self"),
+    ],
+)
+def test_wc401_silent_for_standard_library_empty_override(repo, import_line, base, method, args):
+    repo.write(
+        _pay(
+            f"""
+            {import_line}
+
+
+            class Quiet({base}):
+                def {method}({args}):
+                    pass
+            """
+        )
+    )
+    assert not findings_for(repo.check(), "WC401")
+
+
+@pytest.mark.parametrize(
+    "bases, reported",
+    [
+        ("Parent, cmd.Cmd", True),
+        ("cmd.Cmd, Parent", False),
+    ],
+)
+def test_wc401_empty_override_respects_base_order(repo, bases, reported):
+    repo.write(
+        _pay(
+            f"""
+            import abc
+            import cmd
+
+
+            class Parent:
+                @abc.abstractmethod
+                def emptyline(self):
+                    print(1)
+
+
+            class Child({bases}):
+                def emptyline(self):
+                    pass
+            """
+        )
+    )
+    findings = findings_for(repo.check(), "WC401")
+    if reported:
+        (f,) = findings
+        assert f.symbol == "Child.emptyline"
+    else:
+        assert not findings
+
+
+def test_wc401_empty_override_name_alone_is_not_enough(repo):
+    repo.write(
+        _pay(
+            """
+            class Logger:
+                def log_message(self, *args):
+                    pass
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Logger.log_message"
+
+
+def test_wc401_empty_override_exemption_does_not_hide_not_implemented(repo):
+    repo.write(
+        _pay(
+            """
+            class Parent:
+                def log(self, message):
+                    print(message)
+
+
+            class Child(Parent):
+                def log(self, message):
+                    raise NotImplementedError
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "# TODO: implement logging\n                    pass",
+        "pass  # TODO: implement logging",
+    ],
+)
+def test_wc401_empty_override_with_todo_is_reported(repo, body):
+    repo.write(
+        _pay(
+            f"""
+            class Parent:
+                def log(self, message):
+                    print(message)
+
+
+            class Child(Parent):
+                def log(self, message):
+                    {body}
+            """
+        )
+    )
+    (f,) = findings_for(repo.check(), "WC401")
+    assert f.symbol == "Child.log"
+    assert f.severity.value == "error"
+    assert "TODO" in f.message
+
+
 def test_wc401_silent_for_aliased_abc_and_protocol(repo):
     repo.write(
         _pay(
@@ -2958,3 +3200,152 @@ def test_wc403_removed_trigger_when_something_else_starts_the_tests(tmp_path, tr
     repo = Repo(tmp_path).write({path: workflow("push", "pytest")}).commit("base")
     repo.write({path: workflow(trigger, "pytest"), **{p: workflow(*args) for p, args in extra.items()}})
     assert bool(findings_for(repo.check(), "WC403")) is reported
+
+
+def test_wc403_ruff_new_ignored_rule(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("F821" in f.message for f in findings)
+
+
+def test_wc403_ruff_resorted_ignore_stays_silent(repo):
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["E501", "F821"]\n'}).commit("base")
+    repo.write({"pyproject.toml": '[tool.ruff.lint]\nignore = ["F821", "E501"]\n'})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_mypy_ignore_errors_true(repo):
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\n"}).commit("base")
+    repo.write({"pyproject.toml": "[tool.mypy]\nstrict = true\nignore_errors = true\n"})
+    findings = findings_for(repo.check(), "WC403")
+    assert any("ignore_errors" in f.message for f in findings)
+
+
+@pytest.mark.parametrize(
+    "old, new, reported",
+    [
+        # the settings of the issue, in a project that had none
+        ("", '[tool.ruff.lint]\nignore = ["F821"]\n', "F821"),
+        ("[tool.ruff]\n", '[tool.ruff]\nextend-ignore = [\n  "F821",\n]\n', "F821"),
+        ('[tool.ruff.lint]\nselect = ["ALL"]\n', '[tool.ruff.lint]\nselect = ["ALL"]\nignore = ["D"]\n', "D"),
+        ('[tool.ruff.lint]\nignore = ["E501"]\n', '[tool.ruff.lint]\nignore = ["E"]\n', "E"),
+        # moved to the new section, or made narrower
+        ('[tool.ruff]\nignore = ["F821"]\n', '[tool.ruff.lint]\nextend-ignore = ["F821"]\n', None),
+        ('[tool.ruff.lint]\nignore = ["E"]\n', '[tool.ruff.lint]\nignore = ["E501"]\n', None),
+        # the rule did not run before
+        (
+            '[tool.ruff.lint]\nselect = ["E"]\n',
+            '[tool.ruff.lint]\nselect = ["E", "D"]\nignore = ["D203"]\n',
+            None,
+        ),
+        ('[tool.ruff.lint]\nselect = ["E"]\n', '[tool.ruff.lint]\nselect = ["E"]\nignore = ["ERA001"]\n', None),
+        ("", '[tool.ruff.lint]\nselect = ["E", "F"]\nignore = ["E501"]\n', None),
+        ("", '[tool.ruff.lint]\nignore = ["F821"]  # wirecheck: ignore[WC403]\n', None),
+        # one module only, and a value of the wrong type
+        ("", '[[tool.mypy.overrides]]\nmodule = "app.gen"\nignore_errors = true\n', None),
+        ("", '[tool]\nruff = 3\nmypy = "x"\n', None),
+    ],
+)
+def test_wc403_switched_off_linter_settings(repo, old, new, reported):
+    project = '[project]\nname = "x"\nversion = "1"\n'
+    repo.write({"pyproject.toml": project + old}).commit("base")
+    repo.write({"pyproject.toml": project + new})
+    found = findings_for(repo.check(), "WC403")
+    assert [f.symbol for f in found] == ([reported] if reported else [])
+    if reported:
+        assert f'"{reported}"' in (project + new).splitlines()[found[0].line - 1]
+
+
+def test_wc403_linter_settings_read_the_staged_file(repo):
+    project = '[project]\nname = "x"\nversion = "1"\n'
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.mypy]\nignore_errors = true\n"}).git("add", "-A")
+    repo.write({"pyproject.toml": project})
+    assert len(findings_for(repo.check(staged=True), "WC403")) == 1
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_linter_settings_moved_from_ruff_toml_or_new_project(repo):
+    lint = '[tool.ruff.lint]\nignore = ["F821"]\n'
+    repo.write({"pyproject.toml": "[project]\nname = 'x'\n", "ruff.toml": 'lint.ignore = ["F821"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write({"pyproject.toml": "[project]\nname = 'x'\n" + lint, "tools/pyproject.toml": lint})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ('select = ["F"]\nignore = ["F821"]', ["F821"]),
+        ('ignore = ["D203"]', []),
+    ],
+)
+def test_wc403_ruff_default_selection(repo, config, expected):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write({"pyproject.toml": project + "[tool.ruff.lint]\n" + config + "\n"})
+    assert [f.symbol for f in findings_for(repo.check(), "WC403")] == expected
+
+
+def test_wc403_linter_migration_compares_both_tools(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project, "ruff.toml": 'lint.ignore = ["F401"]\n'}).commit("base")
+    repo.delete("ruff.toml")
+    repo.write(
+        {"pyproject.toml": project + '[tool.ruff.lint]\nignore = ["F401", "F821"]\n[tool.mypy]\nignore_errors = true\n'}
+    )
+    assert {f.symbol for f in findings_for(repo.check(), "WC403")} == {"F821", "ignore_errors"}
+
+
+def test_wc403_suppression_belongs_to_the_setting_line(repo):
+    project = "[project]\nname = 'app'\n"
+    repo.write({"pyproject.toml": project}).commit("base")
+    repo.write(
+        {
+            "pyproject.toml": project
+            + """# "F821" ignore_errors = true  # wirecheck: ignore[WC403]
+[tool.ruff.lint]
+ignore = [
+    "F821",
+]
+[tool.mypy]
+ignore_errors = true
+"""
+        }
+    )
+    assert {(f.symbol, f.line) for f in findings_for(repo.check(), "WC403")} == {("F821", 6), ("ignore_errors", 9)}
+
+
+def test_wc403_ruff_existing_config_ignores_deleted_flake8(repo):
+    repo.write(
+        {
+            "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\n',
+            ".flake8": "[flake8]\nignore = F821\n",
+        }
+    ).commit("base")
+    (repo.root / ".flake8").unlink()
+    repo.write(
+        {
+            "pyproject.toml": '[tool.ruff.lint]\nselect = ["F"]\nignore = ["F821"]\n',
+        }
+    )
+    findings = [f for f in findings_for(repo.check(), "WC403") if f.severity.value == "warning" and "F821" in f.message]
+    assert len(findings) == 1
+    assert findings[0].line == 3
+
+
+def test_wc401_override_that_lost_its_body_is_reported(tmp_path):
+    before = """
+    class Loud:
+        def log(self, message):
+            print(message)
+
+    class Quiet(Loud):
+        def log(self, message):
+            print(message.lower())
+    """
+    repo = Repo(tmp_path).write({"app.py": before}).commit()
+    repo.write({"app.py": before.replace("print(message.lower())", "pass")})
+    (f,) = findings_for(repo.check(), "WC401")
+    assert "`Quiet.log` lost its implementation" in f.message

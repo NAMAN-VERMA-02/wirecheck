@@ -251,6 +251,12 @@ def test_mine_transactions_directly():
     assert mine_transactions([["x.py", "y.py"]]).rules == {}
 
 
+def test_pyw_can_trigger_and_receive_co_change_checks():
+    hist = mine_transactions([["gui.pyw", "app.py"]] * 3)
+    assert _rule(hist, "gui.pyw", "app.py").support == 3
+    assert _rule(hist, "app.py", "gui.pyw").support == 3
+
+
 def test_default_include():
     for ok in ["a.py", "a.pyi", "s.sql", "c.yaml", "c.yml", "d.json", "p.toml", "t.html", "t.jinja", "t.j2", "x.proto"]:
         assert default_include(ok), ok

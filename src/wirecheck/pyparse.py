@@ -42,6 +42,48 @@ _NOQA_RE = re.compile(r"#\s*noqa\s*:\s*([A-Z0-9,\s]+)", re.IGNORECASE)
 _NO_COVER_RE = re.compile(r"#\s*pragma\s*:\s*no\s+cover\b", re.IGNORECASE)
 
 
+_FIND_SPEC_CALLS = frozenset({"find_spec", "util.find_spec", "importlib.util.find_spec"})
+
+
+def _find_spec_name(node: ast.expr) -> str | None:
+    """Top-level package name from a positive `find_spec("pkg")` call, if known statically."""
+    if not isinstance(node, ast.Call):
+        return None
+    if pyfacts.dotted(node.func) == "bool" and len(node.args) == 1 and not node.keywords:
+        return _find_spec_name(node.args[0])
+    if pyfacts.dotted(node.func) not in _FIND_SPEC_CALLS:
+        return None
+    arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        top = arg.value.split(".", 1)[0]
+        if top.isidentifier():
+            return top
+    return None
+
+
+def _is_none_const(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _find_spec_packages(test: ast.expr) -> set[str]:
+    """Top-level package names positively checked by `find_spec(...)` in an `if` condition."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        pkgs: set[str] = set()
+        for value in test.values:
+            pkgs |= _find_spec_packages(value)
+        return pkgs
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], (ast.IsNot, ast.NotEq)):
+        left, right = test.left, test.comparators[0]
+        if _is_none_const(right) and (name := _find_spec_name(left)):
+            return {name}
+        if _is_none_const(left) and (name := _find_spec_name(right)):
+            return {name}
+        return set()
+    if name := _find_spec_name(test):
+        return {name}
+    return set()
+
+
 def _names_name_error(node: ast.expr | None) -> bool:
     """Check if an exception type or tuple contains NameError.
 
@@ -409,12 +451,22 @@ class _Collector(ast.NodeVisitor):
         self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
         self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
+        self.sequence_uses: dict[int, str] = {}  # id(call) -> `CallSite.sequence_use`
         self.none_uses: dict[int, list[tuple[str, int]]] = {}
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
         self.annotation_depth = 0
         self.name_error_depth = 0  # inside `try: ... except NameError` and friends
+        self.find_spec_guards: list[set[str]] = []  # packages probed by enclosing `find_spec(...)` checks
+
+    def _is_optional_import(self, module: str, level: int) -> bool:
+        if self.try_depth > 0:
+            return True
+        if level != 0 or not module:
+            return False
+        top = module.split(".", 1)[0]
+        return any(top in pkgs for pkgs in self.find_spec_guards)
 
     # -- receiver typing ---------------------------------------------------
     def _lookup(self, name: str) -> str:
@@ -519,6 +571,12 @@ class _Collector(ast.NodeVisitor):
             digest, size = _body_fingerprint(node)
             # Of two definitions (`try: ... except ImportError:`) only the last is kept, and it may be the fallback.
             constant = "" if qual in self.mod.symbols else pyfacts.constant_return(node)
+
+            result = pyfacts.call_result(node)
+            previous = self.mod.symbols.get(qual)
+            if previous is not None and previous.kind in ("function", "method") and previous.call_result != result:
+                result = ""  # `if ...: async def load() / else: def load()`: either one may be the one that runs
+
             self.mod.symbols[qual] = Symbol(
                 name=node.name,
                 qualname=qual,
@@ -539,8 +597,11 @@ class _Collector(ast.NodeVisitor):
                 type_checking=self.type_checking_depth > 0,
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
-                call_result=pyfacts.call_result(node),
+                call_result=result,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
+                returns_plain_value=(
+                    qual not in self.mod.symbols and not self.type_checking_depth and pyfacts.returns_plain_value(node)
+                ),
                 is_generator=pyfacts.is_generator(node),
             )
             sym = self.mod.symbols[qual]
@@ -754,6 +815,7 @@ class _Collector(ast.NodeVisitor):
                     continue
                 if t.id in self.mod.symbols:
                     self.mod.symbols[t.id].is_generator = False  # `f = wrap(f)`
+                    self.mod.symbols[t.id].call_result = ""
                 self.mod.symbols.setdefault(
                     t.id,
                     Symbol(
@@ -857,7 +919,7 @@ class _Collector(ast.NodeVisitor):
                     name=None,
                     alias=alias.asname or alias.name,
                     line=node.lineno,
-                    in_try=self.try_depth > 0,
+                    in_try=self._is_optional_import(alias.name, 0),
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
@@ -882,7 +944,7 @@ class _Collector(ast.NodeVisitor):
                         line=node.lineno,
                         level=node.level,
                         is_star=True,
-                        in_try=self.try_depth > 0,
+                        in_try=self._is_optional_import(target, node.level),
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                         version_checked=self.version_depth > 0,
@@ -899,7 +961,7 @@ class _Collector(ast.NodeVisitor):
                     alias=local,
                     line=node.lineno,
                     level=node.level,
-                    in_try=self.try_depth > 0,
+                    in_try=self._is_optional_import(target, node.level),
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
@@ -1066,6 +1128,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.is_entry = True
         is_debug = pyfacts.is_debug_guard(test)
         versioned = self._reads_version(test)
+        spec_pkgs = _find_spec_packages(test)
         pos_guards, neg_guards = pyfacts.file_existence_guards(
             test, imports=self.mod.imports, shadowed=self._shadowed_imports()
         )
@@ -1075,6 +1138,8 @@ class _Collector(ast.NodeVisitor):
             self.type_checking_depth += 1
         if is_debug:
             self.debug_depth += 1
+        if spec_pkgs:
+            self.find_spec_guards.append(spec_pkgs)
         main_guard = is_main and not self.func_depth
         if main_guard:
             self.main_depth += 1
@@ -1089,6 +1154,8 @@ class _Collector(ast.NodeVisitor):
 
         if main_guard:
             self.main_depth -= 1
+        if spec_pkgs:
+            self.find_spec_guards.pop()
         if is_debug:
             self.debug_depth -= 1
         if is_tc:
@@ -1203,12 +1270,12 @@ class _Collector(ast.NodeVisitor):
         ):
             self.mod.foreign_attr_stores.add(node.attr)
         if (
-            isinstance(node.value, ast.Name)
+            (base := pyfacts.dotted(node.value))
             and isinstance(node.ctx, ast.Load)
             and not self.store_error_depth
             and not self._guarded(node.value, node.attr)
         ):
-            self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
+            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 
@@ -1305,6 +1372,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.special_uses.append(MemberAccess(_dotted(node.args[0]) or "?", typ, "__len__", node.lineno))
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
+        site.sequence_use = self.sequence_uses.get(id(node), "")
         site.none_result_uses = self.none_uses.get(id(node), [])
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
@@ -1503,7 +1571,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
-    collector.result_uses = pyfacts.result_uses(tree)
+    collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
@@ -1527,7 +1595,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         mod.module_lambdas[bound_name] = None
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
-            sym.returns_only_none = False
+            sym.returns_only_none = sym.returns_plain_value = False
     mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
@@ -1554,8 +1622,12 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         and use.name not in scope.deleted
     ]
     # Only now is every scope complete: a name may be bound below the line that uses it.
+    # `app.store.save` matters only when `app` is imported, not for every `self.x.y`.
+    imported = {imp.alias.split(".")[0] for imp in mod.imports}
     mod.attr_refs = [
-        r for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True) if not scope.hides(r.base)
+        r
+        for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True)
+        if not scope.hides(head := r.base.split(".")[0]) and (r.base == head or head in imported)
     ]
     mod.name_calls = [
         c

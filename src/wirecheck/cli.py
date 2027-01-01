@@ -40,11 +40,11 @@ def _root(arg: str | None) -> Path:
     return find_repo_root(p)
 
 
-def _load_config(root: Path, *, staged: bool = False):
+def _load_config(root: Path, *, staged: bool = False, warn_unknown: bool = True):
     from .config import load_config
 
     try:
-        return load_config(root, staged=staged)
+        return load_config(root, staged=staged, _warn_unknown=warn_unknown)
     except SystemExit as exc:  # load_config reports bad TOML this way
         raise UsageError(str(exc).removeprefix("wirecheck: ")) from exc
 
@@ -223,7 +223,7 @@ def cmd_context(args: argparse.Namespace) -> int:
     from .repomap import build_context
 
     root = _root(args.root)
-    _load_config(root)
+    _load_config(root, warn_unknown=False)
     sys.stdout.write(build_context(root, args.task, budget_tokens=args.budget, changed=args.changed or None))
     return EXIT_OK
 
@@ -232,7 +232,7 @@ def cmd_map(args: argparse.Namespace) -> int:
     from .repomap import load_contracts, render_map
 
     root = _root(args.root)
-    _load_config(root)
+    _load_config(root, warn_unknown=False)
     index, _conv, _cfg = load_contracts(root)
     sys.stdout.write(render_map(index, args.task or "", budget_tokens=args.budget, focus=args.focus or None))
     return EXIT_OK
@@ -300,7 +300,7 @@ def render_contracts(root: Path, fmt: str = "text") -> str:
 
 def cmd_contracts(args: argparse.Namespace) -> int:
     root = _root(args.root)
-    _load_config(root)
+    _load_config(root, warn_unknown=False)
     sys.stdout.write(render_contracts(root, args.format))
     return EXIT_OK
 

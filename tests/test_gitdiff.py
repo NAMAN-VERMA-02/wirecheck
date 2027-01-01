@@ -11,6 +11,7 @@ import pytest
 from wirecheck.gitdiff import (
     ChangeSet,
     GitError,
+    StagedTree,
     _parse_added_lines,
     _parse_raw_numstat,
     _unquote,
@@ -155,6 +156,16 @@ def test_binary_files_are_ignored(tmp_path):
     cs = collect_changes(repo, "HEAD", only_python=False)
     assert "blob.py" not in cs.added_lines
     assert cs.added_lines["a.py"] == {1}
+
+
+def test_staged_pyw_is_python_source(tmp_path):
+    repo = make_repo(tmp_path)
+    for ext in ("pyw", "pyi", "pyc", "txt"):
+        (repo / f"gui.{ext}").write_bytes(b"# coding: cp1252\ntitle = '\x80'\n")
+    git(repo, "add", "-f", "gui.pyw", "gui.pyi", "gui.pyc", "gui.txt")
+    cs = collect_changes(repo, "HEAD", only_python=True, staged=True)
+    assert cs.changed_files == ["gui.pyw"]
+    assert "€" in StagedTree.load(repo).read(cs.changed_files, 1024)["gui.pyw"]
 
 
 def test_staged_mode_reads_the_index(tmp_path):
@@ -397,15 +408,17 @@ def test_deleted_other_tracks_non_python_delete_rename_and_binary(tmp_path):
     write(repo, "data/old.json", '{"legacy": true}\n' * 10)
     (repo / "data/model.bin").write_bytes(b"\x00\x01\x02\x03")
     write(repo, "app/gone.py", "x = 1\n")
+    write(repo, "app/gui.pyw", "import tkinter as tk\n")
     commit(repo)
 
     (repo / "data/rates.json").unlink()
     (repo / "data/model.bin").unlink()
     (repo / "app/gone.py").unlink()
+    (repo / "app/gui.pyw").unlink()
     git(repo, "mv", "data/old.json", "data/new.json")
 
     cs_py = collect_changes(repo, "HEAD", only_python=True)
-    assert cs_py.deleted_files == {"app/gone.py"}
+    assert cs_py.deleted_files == {"app/gone.py", "app/gui.pyw"}
     assert cs_py.deleted_other == {
         "data/rates.json": "",
         "data/model.bin": "",
@@ -413,12 +426,12 @@ def test_deleted_other_tracks_non_python_delete_rename_and_binary(tmp_path):
     }
 
     cs_all = collect_changes(repo, "HEAD", only_python=False)
-    assert cs_all.deleted_files == {"app/gone.py", "data/rates.json", "data/model.bin"}
+    assert cs_all.deleted_files == {"app/gone.py", "app/gui.pyw", "data/rates.json", "data/model.bin"}
     assert cs_all.deleted_other == cs_py.deleted_other
 
     # `paths` filtering restricts `deleted_other` just like Python changes.
     cs_filtered = collect_changes(repo, "HEAD", paths=["app"])
-    assert cs_filtered.deleted_files == {"app/gone.py"}
+    assert cs_filtered.deleted_files == {"app/gone.py", "app/gui.pyw"}
     assert cs_filtered.deleted_other == {}
     cs_data = collect_changes(repo, "HEAD", paths=["data/old.json"])
     assert cs_data.deleted_other == {"data/old.json": "data/new.json"}

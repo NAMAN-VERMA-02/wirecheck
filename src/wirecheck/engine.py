@@ -71,7 +71,7 @@ def _collect(
             missing = _missing_paths(root, paths, set())
             if missing:
                 raise ValueError("no such path: " + ", ".join(missing))
-        listed = [p for p in list_files(root, cfg) if p.endswith(".py") or gitdiff.is_notebook(p)]
+        listed = [p for p in list_files(root, cfg) if gitdiff.has_code(p)]
         if paths is not None:
             wanted = gitdiff._normalise_paths(root, paths)
             listed = [p for p in listed if gitdiff._selected(p, wanted)]
@@ -297,7 +297,7 @@ def run_check(
             added_lines={
                 path: lines
                 for path, lines in changes.added_lines.items()
-                if not path.endswith(".py") and not cfg.is_excluded(path)
+                if not path.endswith(gitdiff.PYTHON_SUFFIXES) and not cfg.is_excluded(path)
             },
         )
         conflict_findings = list(merge_conflicts(conflict_changes))
@@ -322,11 +322,14 @@ def run_check(
         deleted_files={
             p
             for p in changes.deleted_files
-            if p.endswith(".py") or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p)
+            if p.endswith(gitdiff.PYTHON_SUFFIXES) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p)
         }
         | set(removed_workflows),
         renamed_from={p: v for p, v in changes.renamed_from.items() if kept(p)},
-        base_sources={**{p: v for p, v in changes.base_sources.items() if kept(p)}, **removed_workflows},
+        base_sources={
+            **{p: v for p, v in changes.base_sources.items() if kept(p) or gitdiff.is_linter_config(p)},
+            **removed_workflows,
+        },
         current_sources={p: v for p, v in changes.current_sources.items() if kept(p)},
     )
     has_python_changes = bool(changes.added_lines or changes.deleted_files)
