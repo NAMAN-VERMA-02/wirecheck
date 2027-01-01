@@ -232,10 +232,14 @@ def lookup(index, name: str, limit: int = 20) -> str:
     name = name.strip()
     out: list[str] = []
     seen: set[tuple[str, str]] = set()
+    hidden: set[tuple[str, str]] = set()
 
     def add(mod, sym) -> None:
         key = (mod.name, sym.qualname)
-        if key in seen or len(seen) >= limit:
+        if key in seen or key in hidden:
+            return
+        if len(seen) >= limit:
+            hidden.add(key)
             return
         seen.add(key)
         out.extend(_symbol_entry(index, mod, sym))
@@ -246,6 +250,8 @@ def lookup(index, name: str, limit: int = 20) -> str:
         tops = [s for s in sorted(mod.symbols.values(), key=lambda s: s.line) if "." not in s.qualname]
         for s in tops[:40]:
             out.append(f"  {s.kind} {s.qualname}  line {s.line}" + (f": {s.signature}" if s.signature else ""))
+        for s in tops[40:]:
+            hidden.add((mod.name, s.qualname))
     # dotted path: longest module prefix + qualname
     parts = name.split(".")
     for i in range(len(parts) - 1, 0, -1):
@@ -261,7 +267,10 @@ def lookup(index, name: str, limit: int = 20) -> str:
             if sym.qualname == name or sym.name == name:
                 add(mod, sym)
     if out:
-        return "\n".join(out) + "\n"
+        text = "\n".join(out)
+        if hidden:
+            text += f"\n... {len(hidden)} more; ask for a dotted name to see one"
+        return text + "\n"
     names = sorted({s.name for m in index.modules.values() for s in m.symbols.values()})
     last = parts[-1]
     close = difflib.get_close_matches(last, names, n=5, cutoff=0.6)

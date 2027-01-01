@@ -229,3 +229,42 @@ def test_check_tool_in_process(project, monkeypatch):
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "wirecheck_check", "arguments": {}}}
     )
     assert err["result"]["isError"] is True and "engine bug" in err["result"]["content"][0]["text"]
+
+
+def test_lookup_says_when_the_list_is_cut():
+    from wirecheck.model import Module, Symbol
+
+    def sym(name, line, module="app.mod"):
+        return Symbol(name=name, qualname=name, kind="function", module=module,
+                      path="app/mod.py", line=line, end_line=line + 1)
+
+    def idx(modules):
+        return types.SimpleNamespace(modules=modules)
+
+    # Exactly 40 top-level names and exactly 20 matches: no truncation line.
+    mod40 = Module(path="app/mod.py", name="app.mod",
+                   symbols={f"fn{i}": sym(f"fn{i}", i) for i in range(40)})
+    text = mcp_server.lookup(idx({"app.mod": mod40}), "app.mod")
+    assert "  function fn39  line 39" in text
+    assert "more; ask for a dotted name" not in text
+    twenty = idx({f"m{i}": Module(path=f"m{i}.py", name=f"m{i}",
+                                   symbols={"target": sym("target", 1, f"m{i}")})
+                  for i in range(20)})
+    text = mcp_server.lookup(twenty, "target")
+    assert "function m19.target" in text
+    assert "more; ask for a dotted name" not in text
+
+    # 41 module names: the 41st is reported as missing.
+    mod41 = Module(path="app/mod.py", name="app.mod",
+                   symbols={f"fn{i}": sym(f"fn{i}", i) for i in range(41)})
+    text = mcp_server.lookup(idx({"app.mod": mod41}), "app.mod")
+    assert text.endswith("... 1 more; ask for a dotted name to see one\n")
+    assert "fn40" not in text
+
+    # 25 matching symbols: 20 shown, 5 reported as cut.
+    twenty_five = idx({f"m{i}": Module(path=f"m{i}.py", name=f"m{i}",
+                                        symbols={"target": sym("target", 1, f"m{i}")})
+                       for i in range(25)})
+    text = mcp_server.lookup(twenty_five, "target")
+    assert text.endswith("... 5 more; ask for a dotted name to see one\n")
+    assert sum(line.startswith("function ") for line in text.splitlines()) == 20
