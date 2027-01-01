@@ -30,6 +30,7 @@ from ..pyfacts import (
     _walk_own,
     annotation_type,
     dotted,
+    excerpt,
     local_types,
     normalise_data_path,
 )
@@ -2197,7 +2198,7 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
 
 
 def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    """WC201: `raise` with a literal, or `raise`/`except` with a project class that does not inherit from `BaseException`."""
     known: dict[str, bool] = {}  # class -> it is certainly no exception
     for m in ctx.changed_modules():
         source = _read_text(ctx, m.path, encoding="utf-8-sig")
@@ -2211,6 +2212,18 @@ def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Raise) and node.exc is not None:
                 if not ctx.is_new_line(m, node.lineno):
+                    continue
+                if isinstance(node.exc, (ast.Constant, ast.JoinedStr)):
+                    shown = excerpt(ast.unparse(node.exc))
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        node.lineno,
+                        f"`raise` uses literal `{shown}`, which is not an exception",
+                        "Raise an exception instance (a subclass of `BaseException`), such as `raise ValueError(...)`.",
+                        "raise",
+                    )
                     continue
                 target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
                 yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)
