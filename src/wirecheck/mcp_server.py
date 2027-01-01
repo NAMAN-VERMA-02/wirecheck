@@ -131,6 +131,23 @@ TOOLS: list[dict] = [
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
+    {
+        "name": "wirecheck_explain",
+        "title": "Explain a rule",
+        "description": (
+            "Explain what a wirecheck rule means by its ID (e.g. `WC303`) or name, using the "
+            "project's rule documentation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "rule": {"type": "string", "description": "Rule ID or name, e.g. `WC303`."},
+            },
+            "required": ["rule"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
 ]
 
 
@@ -281,11 +298,32 @@ def tool_lookup(args: dict) -> str:
     return lookup(index, name)
 
 
+def tool_explain(args: dict) -> str:
+    rule = args.get("rule")
+    if not isinstance(rule, str) or not rule.strip():
+        raise ToolError("`rule` is required")
+    from .report import rule_docs, rule_names
+
+    names = rule_names()
+    docs = rule_docs()
+    key = rule.strip()
+    rid = key.upper()
+    if rid not in names and rid not in docs:
+        rid = {v.lower(): k for k, v in names.items()}.get(key.lower(), rid)
+    if rid not in names and rid not in docs:
+        known = ", ".join(sorted(set(names) | set(docs))) or "none"
+        raise ToolError(f"unknown rule {rule!r}; known rules: {known}")
+    title = f"{rid} {names.get(rid, '')}".strip()
+    body = docs.get(rid, "No detailed explanation is available for this rule yet.")
+    return title + "\n" + "-" * len(title) + "\n" + body + "\n"
+
+
 TOOL_FUNCS = {
     "wirecheck_check": tool_check,
     "wirecheck_context": tool_context,
     "wirecheck_contracts": tool_contracts,
     "wirecheck_lookup": tool_lookup,
+    "wirecheck_explain": tool_explain,
 }
 
 
