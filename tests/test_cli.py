@@ -333,6 +333,32 @@ def test_context_map_contracts(project, capsys):
     assert capsys.readouterr().out.startswith("# Project conventions")
 
 
+def test_map_focus_rejects_missing_and_outside_paths(project, capsys):
+    assert cli.main(["map", "--root", str(project), "--focus", "app/stroe.py"]) == 2
+    io = capsys.readouterr()
+    assert io.out == ""
+    assert "--focus: no such path: app/stroe.py" in io.err
+
+    assert cli.main(["map", "--root", str(project), "--focus", "app/a.py", "app/missing.py"]) == 2
+    io = capsys.readouterr()
+    assert io.out == ""
+    assert "--focus: no such path: app/missing.py" in io.err
+    assert "app/a.py" not in io.err
+
+    outside = project.parent / "outside.py"
+    outside.write_text("x = 1\n")
+    assert cli.main(["map", "--root", str(project), "--focus", str(outside)]) == 2
+    io = capsys.readouterr()
+    assert io.out == ""
+    assert f"--focus: no such path: {outside}" in io.err
+
+
+def test_context_changed_allows_new_file(project, capsys):
+    assert cli.main(["context", "add store", "--root", str(project), "--changed", "app/new_file.py"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("# wirecheck contract card: add store")
+
+
 def test_install_commands(project, capsys):
     assert cli.main(["install", "claude", "--root", str(project)]) == 0
     settings = json.loads((project / ".claude" / "settings.json").read_text())
