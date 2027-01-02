@@ -1989,11 +1989,11 @@ def _plain_literal_bindings(source: str | None) -> set[str]:
 
 
 def _handlers_catch_type_error(handlers: list[ast.ExceptHandler]) -> bool:
-    """True when any handler catches TypeError, Exception, or BaseException (single or tuple)."""
+    """True when any handler catches TypeError, Exception, BaseException or everything (single or tuple)."""
     caught = {"TypeError", "Exception", "BaseException"}
     for h in handlers:
         t = h.type
-        if isinstance(t, ast.Name) and t.id in caught:
+        if t is None or (isinstance(t, ast.Name) and t.id in caught):
             return True
         if isinstance(t, ast.Tuple) and any(isinstance(elt, ast.Name) and elt.id in caught for elt in t.elts):
             return True
@@ -2001,16 +2001,16 @@ def _handlers_catch_type_error(handlers: list[ast.ExceptHandler]) -> bool:
 
 
 def _with_expects_type_error(items: list[ast.withitem]) -> bool:
-    """True for `with pytest.raises(TypeError)` / `assertRaises(TypeError)` style guards."""
+    """True for `with pytest.raises(TypeError)`, `assertRaises(TypeError)` and `suppress(TypeError)`."""
     caught = {"TypeError", "Exception", "BaseException"}
     for item in items:
         expr = item.context_expr
         if not isinstance(expr, ast.Call):
             continue
         name = _dotted(expr.func) or ""
-        if name.rsplit(".", 1)[-1] not in {"raises", "assertRaises", "assertRaisesRegex"}:
+        if name.rsplit(".", 1)[-1] not in {"raises", "assertRaises", "assertRaisesRegex", "suppress"}:
             continue
-        for arg in expr.args[:1]:
+        for arg in expr.args:
             if isinstance(arg, ast.Name) and arg.id in caught:
                 return True
             if isinstance(arg, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in caught for e in arg.elts):
@@ -2018,57 +2018,39 @@ def _with_expects_type_error(items: list[ast.withitem]) -> bool:
     return False
 
 
-def _callable_guard_name(test: ast.expr) -> str | None:
-    """Return dotted callee name when `test` is `callable(X)`."""
-    if (
-        isinstance(test, ast.Call)
-        and isinstance(test.func, ast.Name)
-        and test.func.id == "callable"
-        and len(test.args) == 1
-    ):
-        return _dotted(test.args[0])
-    return None
+def _names_with_unknown_use(m: Module, tree: ast.Module) -> set[str]:
+    """Names that a module tests with `callable` or `isinstance`, patches, or binds again outside functions.
+
+    Which value they hold at one place depends on the program flow, so their uses stay silent.
+    """
+    names = {p.target.rsplit(".", 1)[-1] for p in m.patch_targets}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args and _dotted(node.func) in ("callable", "isinstance"):
+            names.add(_dotted(node.args[0]) or "")
+    scopes = [tree.body, *(node.body for node in ast.walk(tree) if isinstance(node, ast.ClassDef))]
+    return names | {name for body in scopes for name in _scope_bindings(body)}
 
 
-def _guarded_call_lines(source: str | None) -> set[tuple[int, str]]:
-    """Call `(line, callee)` guarded by `callable(callee)` or `try ... except TypeError`."""
-    if source is None:
-        return set()
-    try:
-        tree = ast.parse(source.removeprefix("\ufeff"))
-    except SyntaxError:
-        return set()
+def _scope_bindings(body: list[ast.stmt]) -> set[str]:
+    """Names that a scope binds by assignment, loop, `match` pattern or `except ... as`."""
+    names: set[str] = set()
+    for node in _walk_own(body):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler)) and node.name:
+            names.add(node.name)
+    return names
+
+
+def _guarded_call_lines(tree: ast.Module) -> set[tuple[int, str]]:
+    """Call `(line, callee)` whose TypeError the code expects."""
     guarded: set[tuple[int, str]] = set()
-
-    def walk(node: ast.AST, in_try: bool, callable_ok: frozenset[str]) -> None:
-        if isinstance(node, (ast.Try, ast.TryStar)) and _handlers_catch_type_error(node.handlers):
+    for node in ast.walk(tree):
+        if (isinstance(node, (ast.Try, ast.TryStar)) and _handlers_catch_type_error(node.handlers)) or (
+            isinstance(node, (ast.With, ast.AsyncWith)) and _with_expects_type_error(node.items)
+        ):
             for stmt in node.body:
-                walk(stmt, True, callable_ok)
-            for other in (*node.handlers, *node.orelse, *node.finalbody):
-                walk(other, in_try, callable_ok)
-            return
-        if isinstance(node, ast.IfExp):
-            guard = _callable_guard_name(node.test)
-            walk(node.test, in_try, callable_ok)
-            walk(node.body, in_try, callable_ok | ({guard} if guard else frozenset()))
-            walk(node.orelse, in_try, callable_ok)
-            return
-        if isinstance(node, ast.If):
-            guard = _callable_guard_name(node.test)
-            walk(node.test, in_try, callable_ok)
-            for stmt in node.body:
-                walk(stmt, in_try, callable_ok | ({guard} if guard else frozenset()))
-            for stmt in node.orelse:
-                walk(stmt, in_try, callable_ok)
-            return
-        if isinstance(node, ast.Call):
-            callee = _dotted(node.func)
-            if callee and (in_try or callee in callable_ok):
-                guarded.add((node.lineno, callee))
-        for child in ast.iter_child_nodes(node):
-            walk(child, in_try, callable_ok)
-
-    walk(tree, False, frozenset())
+                guarded |= {(c.lineno, _dotted(c.func) or "") for c in ast.walk(stmt) if isinstance(c, ast.Call)}
     return guarded
 
 
@@ -2101,22 +2083,23 @@ def _non_call_value_use(node: ast.AST, parent: ast.AST | None) -> str | None:
         if (
             isinstance(parent.op, ast.Mod)
             and parent.right is node
-            and isinstance(parent.left, ast.Constant)
-            and isinstance(parent.left.value, str)
+            and not (isinstance(parent.left, ast.Constant) and isinstance(parent.left.value, (int, float)))
         ):
-            return None
+            return None  # the left side may be a format string
         return "arithmetic/binary operator"
     if isinstance(parent, ast.UnaryOp) and parent.operand is node and not isinstance(parent.op, ast.Not):
         return "unary operator"
     if isinstance(parent, ast.AugAssign) and parent.value is node:
         return "augmented assignment"
     if isinstance(parent, ast.Compare):
-        if parent.left is node:
-            ops = parent.ops
-        else:
-            ops = [parent.ops[i] for i, c in enumerate(parent.comparators) if c is node]
-        if any(not isinstance(op, (ast.Is, ast.IsNot, ast.Eq, ast.NotEq)) for op in ops):
-            return "comparison"
+        operands = [parent.left, *parent.comparators]
+        ordered = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+        for i, op in enumerate(parent.ops):
+            # `LIMIT in rows` works with a function, `x in LIMIT` does not.
+            if (isinstance(op, ordered) and node in operands[i : i + 2]) or (
+                isinstance(op, (ast.In, ast.NotIn)) and operands[i + 1] is node
+            ):
+                return "comparison"
     if isinstance(parent, ast.Subscript) and parent.value is node:
         return "subscripting"
     if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
@@ -2173,10 +2156,9 @@ def _visit_value_uses(
             params.add(node.args.kwarg.arg)
         body_bound = set(params)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body_bound |= _scope_bindings(node.body)
             for sub in _walk_own(node.body):
-                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
-                    body_bound.add(sub.id)
-                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     body_bound.add(sub.name)
         next_bound = local_bound | body_bound
         for child in ast.iter_child_nodes(node):
@@ -2260,14 +2242,19 @@ def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
             if m.language != "python" or m.parse_error or m.has_star_import:
                 continue
             guarded: set[tuple[int, str]] | None = None
+            unknown: set[str] = set()
             for nc in m.name_calls:
                 if nc.call.expects_error or ctx.is_new_line(m, nc.call.line):
                     continue
                 ref = idx.resolve_dotted(m, nc.callee)
                 if ref is not None and ref.fq in to_value:
                     if guarded is None:
-                        guarded = _guarded_call_lines(_read_text(ctx, m.path, encoding="utf-8-sig"))
-                    if (nc.call.line, nc.callee) in guarded:
+                        try:
+                            tree = ast.parse(_read_text(ctx, m.path, encoding="utf-8-sig") or "")
+                        except SyntaxError:
+                            break
+                        guarded, unknown = _guarded_call_lines(tree), _names_with_unknown_use(m, tree)
+                    if (nc.call.line, nc.callee) in guarded or nc.callee in unknown:
                         continue
                     sym = to_value[ref.fq]
                     yield finding(
@@ -2295,7 +2282,8 @@ def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
                 tree = ast.parse(source)
             except SyntaxError:
                 continue
-            yield from _visit_value_uses(ctx, m, tree, None, frozenset(), False, to_func, written, set())
+            unknown = _names_with_unknown_use(m, tree)
+            yield from _visit_value_uses(ctx, m, tree, None, frozenset(unknown), False, to_func, written, set())
 
 
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:

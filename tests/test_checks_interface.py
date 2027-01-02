@@ -3818,6 +3818,31 @@ def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
     assert not findings_for(repo.check(), "WC201")
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        ("def LIMIT():\n    return 5\n", "LIMIT = 5\n", "x = callable(LIMIT) and LIMIT()\n"),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "def f():\n    if not callable(LIMIT):\n        return 1\n    return LIMIT()\n",
+        ),
+        ("def LIMIT():\n    return 5\n", "LIMIT = 5\n", "with suppress(TypeError):\n    LIMIT()\n"),
+        ("def LIMIT():\n    return 5\n", "LIMIT = 5\n", "try:\n    LIMIT()\nexcept:\n    pass\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "x = LIMIT + 1 if isinstance(LIMIT, int) else LIMIT()\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "with suppress(TypeError):\n    LIMIT + 1\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "for LIMIT in range(3):\n    print(LIMIT + 1)\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "class A:\n    LIMIT = 3\n    X = LIMIT + 1\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "x = LIMIT in [1]\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "TEXT = 'limit: %s'\nx = TEXT % LIMIT\n"),
+    ],
+)
+def test_wc202_function_value_swap_silent_when_the_use_may_be_right(tmp_path, before, after, use):
+    repo = Repo(tmp_path).write({"app/c.py": before, "app/u.py": f"from app.c import LIMIT\n\n{use}"}).commit()
+    repo.write({"app/c.py": after})
+    assert not findings_for(repo.check(), "WC202")
+
+
 def _swap_findings(tmp_path, before: str, after: str, caller: str) -> list:
     r = Repo(tmp_path / "swap")
     r.write({"app/__init__.py": "", "app/limits.py": before, "app/use.py": caller})
