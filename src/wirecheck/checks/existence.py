@@ -113,11 +113,19 @@ _HOST_SUPPLIED_MODULES = frozenset(
     {
         "bpy",  # Blender
         "bmesh",  # Blender
+        "mathutils",  # Blender
         "gdb",  # GDB
         "lldb",  # LLDB
         "idaapi",  # IDA Pro
         "idc",  # IDA Pro
         "maya",  # Autodesk Maya
+        "nuke",  # Nuke
+        "FreeCAD",  # FreeCAD
+        "qgis",  # QGIS
+        "arcpy",  # ArcGIS
+        "sublime",  # Sublime Text
+        "vim",  # Vim
+        "xbmcgui",  # Kodi
         "hou",  # SideFX Houdini
         "unreal",  # Unreal Engine
         "machine",  # MicroPython
