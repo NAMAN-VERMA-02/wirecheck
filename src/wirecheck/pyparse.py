@@ -1511,6 +1511,8 @@ class _Collector(ast.NodeVisitor):
         literal_import = self._import_module_literal(node)
         if literal_import is not None:
             self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
+        for celery_module in self._celery_module_literals(node):
+            self.mod.dynamic_import_calls.append(DynamicImport(celery_module, node.lineno, in_try=self.try_depth > 0))
         if (callee := pyfacts.dotted(func)) and (patched := pyfacts.patch_target(node, callee)):
             patched.in_try = self.try_depth > 0 or self.patch_error_depth > 0
             self.patches.append((callee, patched, self.scope))
@@ -1566,6 +1568,33 @@ class _Collector(ast.NodeVisitor):
         if not arg.value or arg.value.startswith("."):
             return None
         return arg.value
+
+    def _celery_module_literals(self, node: ast.Call) -> list[str]:
+        """Module names that Celery imports from `Celery(include=[...])` or `app.autodiscover_tasks([...])`."""
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "autodiscover_tasks":
+            names = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "packages"), None)
+        elif self._is_celery_class(func):
+            names = next((k.value for k in node.keywords if k.arg == "include"), None)
+        else:
+            return []
+        if not isinstance(names, (ast.List, ast.Tuple)):
+            return []
+        return [
+            e.value
+            for e in names.elts
+            if isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value and not e.value.startswith(".")
+        ]
+
+    def _is_celery_class(self, func: ast.expr) -> bool:
+        """Whether `func` names `celery.Celery`, through `import celery` or `from celery import Celery`."""
+        if isinstance(func, ast.Name):
+            return func.id in {imp.alias for imp in self.mod.imports if imp.module == "celery" and imp.name == "Celery"}
+        if isinstance(func, ast.Attribute) and func.attr == "Celery" and isinstance(func.value, ast.Name):
+            return func.value.id in {
+                imp.alias for imp in self.mod.imports if imp.module == "celery" and imp.name is None
+            }
+        return False
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if node.value in pyfacts.PYTEST_ENV_VARS:
