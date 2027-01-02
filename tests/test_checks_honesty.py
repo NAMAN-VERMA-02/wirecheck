@@ -1281,6 +1281,144 @@ def test_wc403_skip_that_always_applies_stays_an_error(repo, lines):
     assert "now skipped" in f.message and f.severity.value == "error"
 
 
+def test_wc403_raises_widened_and_match_dropped(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_exc():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='empty'):\n"
+        "        int('x')\n"
+        "def test_lookup():\n"
+        "    with pytest.raises(KeyError):\n"
+        "        {}['a']\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_exc():\n"
+        "    with pytest.raises(Exception):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_lookup():\n"
+        "    with pytest.raises(LookupError):\n"
+        "        {}['a']\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 3
+    assert any("`ValueError` to `Exception`" in f.message for f in found)
+    assert any("dropped `match=`" in f.message for f in found)
+    assert any("`KeyError` to `LookupError`" in f.message for f in found)
+
+
+def test_wc403_raises_narrowed_or_updated_match_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_narrow():\n"
+        "    with pytest.raises(Exception):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='old'):\n"
+        "        int('x')\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_narrow():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='new'):\n"
+        "        int('x')\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_match_replaced_by_assert_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = "import pytest\ndef test_msg():\n    with pytest.raises(ValueError, match='empty'):\n        int('x')\n"
+    after = (
+        "import pytest\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError) as e:\n"
+        "        int('x')\n"
+        "    assert 'empty' in str(e.value)\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_reordered_blocks_stay_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_two():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "    with pytest.raises(Exception):\n"
+        "        1 / 0\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_two():\n"
+        "    with pytest.raises(Exception):\n"
+        "        1 / 0\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_shadowed_builtin_name_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "class ConnectionError(Exception):\n"
+        "    pass\n"
+        "def test_conn():\n"
+        "    with pytest.raises(ConnectionError):\n"
+        "        raise ConnectionError()\n"
+    )
+    after = (
+        "import pytest\n"
+        "class ConnectionError(Exception):\n"
+        "    pass\n"
+        "def test_conn():\n"
+        "    with pytest.raises(OSError):\n"
+        "        raise OSError()\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        ("ValueError, match='empty'", "ValueError", "message = str(e.value)\n    assert 'empty' in message"),
+        ("ValueError, match='empty'", "ValueError", "check_error(e)"),
+        ("ValueError, match='empty'", "ValueError, check=is_empty", "pass"),
+        ("ValueError", "Exception", "assert type(e.value) is ValueError"),
+        ("ValueError", "Exception, match='empty'", "pass"),
+    ],
+)
+def test_wc403_raises_that_checks_the_error_in_another_way_is_silent(repo, before, after, use):
+    test = "import pytest\n\ndef test_a():\n    with pytest.raises({}) as e:\n        parse('x')\n    {}\n"
+    repo.write({"tests/test_a.py": test.format(before, "pass")}).commit()
+    repo.write({"tests/test_a.py": test.format(after, use)})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_skip_moves_out_of_or_into_an_if(repo):
     inside = _charge_with("    if sys.platform == 'win32':\n        pytest.skip('posix only')")
     always = _charge_with("    pytest.skip('posix only')")

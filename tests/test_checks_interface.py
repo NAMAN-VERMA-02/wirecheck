@@ -4086,6 +4086,171 @@ def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
     assert not findings_for(repo.check(), "WC201")
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        ("def LIMIT():\n    return 5\n", "LIMIT = 5\n", "x = callable(LIMIT) and LIMIT()\n"),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "def f():\n    if not callable(LIMIT):\n        return 1\n    return LIMIT()\n",
+        ),
+        ("def LIMIT():\n    return 5\n", "LIMIT = 5\n", "with suppress(TypeError):\n    LIMIT()\n"),
+        ("def LIMIT():\n    return 5\n", "LIMIT = 5\n", "try:\n    LIMIT()\nexcept:\n    pass\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "x = LIMIT + 1 if isinstance(LIMIT, int) else LIMIT()\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "with suppress(TypeError):\n    LIMIT + 1\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "for LIMIT in range(3):\n    print(LIMIT + 1)\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "class A:\n    LIMIT = 3\n    X = LIMIT + 1\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "x = LIMIT in [1]\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "TEXT = 'limit: %s'\nx = TEXT % LIMIT\n"),
+    ],
+)
+def test_wc202_function_value_swap_silent_when_the_use_may_be_right(tmp_path, before, after, use):
+    repo = Repo(tmp_path).write({"app/c.py": before, "app/u.py": f"from app.c import LIMIT\n\n{use}"}).commit()
+    repo.write({"app/c.py": after})
+    assert not findings_for(repo.check(), "WC202")
+
+
+def _swap_findings(tmp_path, before: str, after: str, caller: str) -> list:
+    r = Repo(tmp_path / "swap")
+    r.write({"app/__init__.py": "", "app/limits.py": before, "app/use.py": caller})
+    r.commit("base")
+    r.write({"app/limits.py": after})
+    return findings_for(r.check(), "WC202")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "caller", "expected"),
+    [
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT\nprint(LIMIT())\n",
+            "plain value",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app import limits\nprint(limits.LIMIT())\n",
+            "plain value",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT as lim\nprint(lim())\n",
+            "plain value",
+        ),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nx = LIMIT + 1\n", "function"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nok = LIMIT < 10\n", "function"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app import limits\nx = limits.LIMIT + 1\n", "function"),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT as lim\nx = lim + 1\n",
+            "function",
+        ),
+        (
+            "ITEMS = [1, 2]\n",
+            "def ITEMS():\n    return [1, 2]\n",
+            "from app.limits import ITEMS\nx = ITEMS[0]\n",
+            "function",
+        ),
+    ],
+)
+def test_wc202_function_value_swaps(tmp_path, before, after, caller, expected):
+    (f,) = _swap_findings(tmp_path, before, after, caller)
+    assert f.path == "app/use.py"
+    assert expected in f.message
+    assert "app/limits.py:" in f.message
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "caller"),
+    [
+        ("def LIMIT():\n    return 5\n", "LIMIT = lambda: 5\n", "from app.limits import LIMIT\nprint(LIMIT())\n"),
+        (
+            "def LIMIT():\n    return 5\n",
+            "def other(): return 5\nLIMIT = other\n",
+            "from app.limits import LIMIT\nprint(LIMIT())\n",
+        ),
+        ("def LIMIT():\n    return 5\n", "LIMIT = make()\n", "from app.limits import LIMIT\nprint(LIMIT())\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\ndef f(): return LIMIT\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nhandler = LIMIT\n"),
+        ("LIMIT = 5\n", "def LIMIT():\n    return 5\n", "from app.limits import LIMIT\nprint(LIMIT)\n"),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ndef f(LIMIT): return LIMIT + 1\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ntry:\n    x = LIMIT + 1\nexcept TypeError:\n    x = 0\n",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT\nx = LIMIT() if callable(LIMIT) else LIMIT\n",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT\ntry:\n    x = LIMIT()\nexcept TypeError:\n    x = LIMIT\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ntry:\n    x = LIMIT + 1\nexcept (TypeError, ValueError):\n    x = 1\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "import pytest\nfrom app.limits import LIMIT\nwith pytest.raises(TypeError):\n    LIMIT + 1\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\nx = [LIMIT + 1 for LIMIT in range(3)]\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ns = 'limit: %s' % LIMIT\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "if True:\n    def LIMIT():\n        return 5\nelse:\n    LIMIT = 5\n",
+            "from app.limits import LIMIT\nx = LIMIT + 1\n",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "if True:\n    def LIMIT():\n        return 5\nelse:\n    LIMIT = 5\n",
+            "from app.limits import LIMIT\nx = LIMIT()\n",
+        ),
+    ],
+    ids=[
+        "replaced-with-lambda",
+        "replaced-with-alias",
+        "replaced-with-factory-call",
+        "returned-as-reference",
+        "stored-as-reference",
+        "passed-as-argument",
+        "shadowed-param",
+        "caught-type-error",
+        "callable-guard",
+        "call-caught-type-error",
+        "tuple-except-type-error",
+        "pytest-raises-type-error",
+        "comprehension-shadowing",
+        "percent-format-string",
+        "conditional-branch-value-to-func",
+        "conditional-branch-func-to-value",
+    ],
+)
+def test_wc202_function_value_swap_near_misses_stay_silent(tmp_path, before, after, caller):
+    assert not _swap_findings(tmp_path, before, after, caller)
+
+
 def test_wc203_deleted_template_still_rendered_by_bare_name(tmp_path):
     repo = (
         Repo(tmp_path)

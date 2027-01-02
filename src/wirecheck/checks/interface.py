@@ -1959,14 +1959,357 @@ def _broken_abstract_constructors(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+def _is_plain_literal_expr(node: ast.expr) -> bool:
+    """True when an expression definitely produces a non-callable plain value."""
+    if isinstance(node, (ast.Constant, ast.JoinedStr)):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_plain_literal_expr(elt) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            k is not None and _is_plain_literal_expr(k) and _is_plain_literal_expr(v)
+            for k, v in zip(node.keys, node.values, strict=True)
+        )
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Invert, ast.Not)):
+        return _is_plain_literal_expr(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_plain_literal_expr(node.left) and _is_plain_literal_expr(node.right)
+    return False
+
+
+def _plain_literal_bindings(source: str | None) -> set[str]:
+    """Top-level names assigned exactly once to a definitely non-callable literal."""
+    if source is None:
+        return set()
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except SyntaxError:
+        return set()
+    counts: Counter[str] = Counter()
+    literals: dict[str, bool] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    counts[target.id] += 1
+                    literals[target.id] = _is_plain_literal_expr(stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            counts[stmt.target.id] += 1
+            literals[stmt.target.id] = _is_plain_literal_expr(stmt.value)
+        else:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+                    counts[sub.id] += 1
+    return {name for name, is_lit in literals.items() if is_lit and counts[name] == 1}
+
+
+def _handlers_catch_type_error(handlers: list[ast.ExceptHandler]) -> bool:
+    """True when any handler catches TypeError, Exception, BaseException or everything (single or tuple)."""
+    caught = {"TypeError", "Exception", "BaseException"}
+    for h in handlers:
+        t = h.type
+        if t is None or (isinstance(t, ast.Name) and t.id in caught):
+            return True
+        if isinstance(t, ast.Tuple) and any(isinstance(elt, ast.Name) and elt.id in caught for elt in t.elts):
+            return True
+    return False
+
+
+def _with_expects_type_error(items: list[ast.withitem]) -> bool:
+    """True for `with pytest.raises(TypeError)`, `assertRaises(TypeError)` and `suppress(TypeError)`."""
+    caught = {"TypeError", "Exception", "BaseException"}
+    for item in items:
+        expr = item.context_expr
+        if not isinstance(expr, ast.Call):
+            continue
+        name = _dotted(expr.func) or ""
+        if name.rsplit(".", 1)[-1] not in {"raises", "assertRaises", "assertRaisesRegex", "suppress"}:
+            continue
+        for arg in expr.args:
+            if isinstance(arg, ast.Name) and arg.id in caught:
+                return True
+            if isinstance(arg, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in caught for e in arg.elts):
+                return True
+    return False
+
+
+def _names_with_unknown_use(m: Module, tree: ast.Module) -> set[str]:
+    """Names that a module tests with `callable` or `isinstance`, patches, or binds again outside functions.
+
+    Which value they hold at one place depends on the program flow, so their uses stay silent.
+    """
+    names = {p.target.rsplit(".", 1)[-1] for p in m.patch_targets}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args and _dotted(node.func) in ("callable", "isinstance"):
+            names.add(_dotted(node.args[0]) or "")
+    scopes = [tree.body, *(node.body for node in ast.walk(tree) if isinstance(node, ast.ClassDef))]
+    return names | {name for body in scopes for name in _scope_bindings(body)}
+
+
+def _scope_bindings(body: list[ast.stmt]) -> set[str]:
+    """Names that a scope binds by assignment, loop, `match` pattern or `except ... as`."""
+    names: set[str] = set()
+    for node in _walk_own(body):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler)) and node.name:
+            names.add(node.name)
+    return names
+
+
+def _guarded_call_lines(tree: ast.Module) -> set[tuple[int, str]]:
+    """Call `(line, callee)` whose TypeError the code expects."""
+    guarded: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, (ast.Try, ast.TryStar)) and _handlers_catch_type_error(node.handlers)) or (
+            isinstance(node, (ast.With, ast.AsyncWith)) and _with_expects_type_error(node.items)
+        ):
+            for stmt in node.body:
+                guarded |= {(c.lineno, _dotted(c.func) or "") for c in ast.walk(stmt) if isinstance(c, ast.Call)}
+    return guarded
+
+
+def _conditionally_defined_names(source: str | None) -> set[str]:
+    """Top-level names defined inside `if`/`try`/`match` branches where either branch may run."""
+    if source is None:
+        return set()
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.If, ast.Try, ast.TryStar, ast.Match)):
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(sub.name)
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    names.add(sub.id)
+    return names
+
+
+def _comp_target_names(target: ast.AST) -> set[str]:
+    return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)}
+
+
+def _non_call_value_use(node: ast.AST, parent: ast.AST | None) -> str | None:
+    """Short label when `node` is used as a value that fails or breaks for a function."""
+    if isinstance(parent, ast.BinOp) and (parent.left is node or parent.right is node):
+        if (
+            isinstance(parent.op, ast.Mod)
+            and parent.right is node
+            and not (isinstance(parent.left, ast.Constant) and isinstance(parent.left.value, (int, float)))
+        ):
+            return None  # the left side may be a format string
+        return "arithmetic/binary operator"
+    if isinstance(parent, ast.UnaryOp) and parent.operand is node and not isinstance(parent.op, ast.Not):
+        return "unary operator"
+    if isinstance(parent, ast.AugAssign) and parent.value is node:
+        return "augmented assignment"
+    if isinstance(parent, ast.Compare):
+        operands = [parent.left, *parent.comparators]
+        ordered = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+        for i, op in enumerate(parent.ops):
+            # `LIMIT in rows` works with a function, `x in LIMIT` does not.
+            if (isinstance(op, ordered) and node in operands[i : i + 2]) or (
+                isinstance(op, (ast.In, ast.NotIn)) and operands[i + 1] is node
+            ):
+                return "comparison"
+    if isinstance(parent, ast.Subscript) and parent.value is node:
+        return "subscripting"
+    if isinstance(parent, (ast.For, ast.AsyncFor, ast.comprehension)) and parent.iter is node:
+        return "iteration"
+    return None
+
+
+def _visit_value_uses(
+    ctx: CheckContext,
+    m: Module,
+    node: ast.AST,
+    parent: ast.AST | None,
+    local_bound: frozenset[str],
+    tried: bool,
+    to_func: dict[str, Symbol],
+    names: set[str],
+    reported: set[tuple[int, str]],
+) -> Iterator[Finding]:
+    idx = ctx.index
+    if isinstance(node, (ast.Try, ast.TryStar)) and _handlers_catch_type_error(node.handlers):
+        for stmt in node.body:
+            yield from _visit_value_uses(ctx, m, stmt, node, local_bound, True, to_func, names, reported)
+        for other in (*node.handlers, *node.orelse, *node.finalbody):
+            yield from _visit_value_uses(ctx, m, other, node, local_bound, tried, to_func, names, reported)
+        return
+
+    if isinstance(node, (ast.With, ast.AsyncWith)) and _with_expects_type_error(node.items):
+        for item in node.items:
+            yield from _visit_value_uses(ctx, m, item, node, local_bound, tried, to_func, names, reported)
+        for stmt in node.body:
+            yield from _visit_value_uses(ctx, m, stmt, node, local_bound, True, to_func, names, reported)
+        return
+
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        comp_bound = set(local_bound)
+        for gen in node.generators:
+            yield from _visit_value_uses(ctx, m, gen.iter, gen, frozenset(comp_bound), tried, to_func, names, reported)
+            comp_bound |= _comp_target_names(gen.target)
+            for cond in gen.ifs:
+                yield from _visit_value_uses(ctx, m, cond, gen, frozenset(comp_bound), tried, to_func, names, reported)
+        frozen = frozenset(comp_bound)
+        if isinstance(node, ast.DictComp):
+            yield from _visit_value_uses(ctx, m, node.key, node, frozen, tried, to_func, names, reported)
+            yield from _visit_value_uses(ctx, m, node.value, node, frozen, tried, to_func, names, reported)
+        else:
+            yield from _visit_value_uses(ctx, m, node.elt, node, frozen, tried, to_func, names, reported)
+        return
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        params = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if node.args.vararg:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.add(node.args.kwarg.arg)
+        body_bound = set(params)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body_bound |= _scope_bindings(node.body)
+            for sub in _walk_own(node.body):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    body_bound.add(sub.name)
+        next_bound = local_bound | body_bound
+        for child in ast.iter_child_nodes(node):
+            if child in getattr(node, "decorator_list", ()) or child in getattr(node.args, "defaults", ()):
+                yield from _visit_value_uses(ctx, m, child, node, local_bound, tried, to_func, names, reported)
+            else:
+                yield from _visit_value_uses(ctx, m, child, node, next_bound, tried, to_func, names, reported)
+        return
+
+    if not tried and isinstance(node, (ast.Name, ast.Attribute)):
+        dotted_name = _dotted(node)
+        if dotted_name and dotted_name.rsplit(".", 1)[-1] in names and dotted_name.split(".", 1)[0] not in local_bound:
+            use = _non_call_value_use(node, parent)
+            line = getattr(node, "lineno", 0)
+            if use is not None and line and not ctx.is_new_line(m, line):
+                ref = idx.resolve_dotted(m, dotted_name)
+                if ref is not None and ref.fq in to_func and (line, ref.fq) not in reported:
+                    reported.add((line, ref.fq))
+                    sym = to_func[ref.fq]
+                    yield finding(
+                        "WC202",
+                        Severity.ERROR,
+                        m,
+                        line,
+                        f"`{sym.name}` is now a function ({sym.path}:{sym.line}), not a plain value (used in {use})",
+                        f"Call `{dotted_name}()` here, or keep `{sym.name}` as a plain value.",
+                        ref.fq,
+                    )
+            if dotted_name and isinstance(node, ast.Attribute):
+                # Do not separately flag the attribute's receiver Name when the attribute itself matched.
+                return
+
+    for child in ast.iter_child_nodes(node):
+        yield from _visit_value_uses(ctx, m, child, node, local_bound, tried, to_func, names, reported)
+
+
+def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC202: callers broken when a top-level function becomes a plain value or vice versa."""
+    idx = ctx.index
+    to_value: dict[str, Symbol] = {}
+    to_func: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if (
+            base is None
+            or m.language != "python"
+            or m.parse_error
+            or m.has_star_import
+            or _BINDS_BY_STRING & m.referenced_names
+        ):
+            continue
+        new_literals: set[str] | None = None
+        old_literals: set[str] | None = None
+        new_source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        conditional = _conditionally_defined_names(new_source)
+        for qual, sym in m.symbols.items():
+            if "." in qual or sym.name in idx.foreign_attr_stores or sym.name in conditional:
+                continue
+            old = base.symbols.get(qual)
+            if old is None:
+                continue
+            fq = f"{m.name}.{qual}"
+            if (
+                old.kind == "function"
+                and not old.decorators
+                and sym.kind in ("constant", "variable")
+                and sym.name not in m.module_lambdas
+            ):
+                if new_literals is None:
+                    new_literals = _plain_literal_bindings(new_source)
+                if sym.name in new_literals:
+                    to_value[fq] = sym
+            elif old.kind in ("constant", "variable") and sym.kind == "function" and not sym.decorators:
+                if old_literals is None:
+                    old_literals = _plain_literal_bindings(ctx.changes.base_sources.get(m.path))
+                if old.name in old_literals:
+                    to_func[fq] = sym
+
+    if to_value:
+        for m in idx.every_module():
+            if m.language != "python" or m.parse_error or m.has_star_import:
+                continue
+            guarded: set[tuple[int, str]] | None = None
+            unknown: set[str] = set()
+            for nc in m.name_calls:
+                if nc.call.expects_error or ctx.is_new_line(m, nc.call.line):
+                    continue
+                ref = idx.resolve_dotted(m, nc.callee)
+                if ref is not None and ref.fq in to_value:
+                    if guarded is None:
+                        try:
+                            tree = ast.parse(_read_text(ctx, m.path, encoding="utf-8-sig") or "")
+                        except SyntaxError:
+                            break
+                        guarded, unknown = _guarded_call_lines(tree), _names_with_unknown_use(m, tree)
+                    if (nc.call.line, nc.callee) in guarded or nc.callee in unknown:
+                        continue
+                    sym = to_value[ref.fq]
+                    yield finding(
+                        "WC202",
+                        Severity.ERROR,
+                        m,
+                        nc.call.line,
+                        f"`{sym.name}` is now a plain value ({sym.path}:{sym.line}), not a function, "
+                        "so this call raises TypeError",
+                        f"Remove the call parentheses on `{nc.callee}`, or keep `{sym.name}` as a function.",
+                        ref.fq,
+                    )
+
+    if to_func:
+        func_names = {sym.name for sym in to_func.values()}
+        for m in idx.every_module():
+            if m.language != "python" or m.parse_error or m.has_star_import:
+                continue
+            aliases = {imp.alias for imp in m.imports if imp.name in func_names}
+            written = func_names | aliases
+            source = _read_text(ctx, m.path, encoding="utf-8-sig")
+            if source is None:
+                continue
+            try:
+                tree = ast.parse(source)
+            except SyntaxError:
+                continue
+            unknown = _names_with_unknown_use(m, tree)
+            yield from _visit_value_uses(ctx, m, tree, None, frozenset(unknown), False, to_func, written, set())
+
+
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
     """WC202: callers broken by a new signature, a property/method change, a lost context manager or return value,
-    or a function that became or stopped being async or became a generator."""
+    a function/value swap, or a function that became or stopped being async or became a generator."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
     yield from _async_callers(ctx)
     yield from _lost_context_manager_uses(ctx)
     yield from _generator_callers(ctx)
+    yield from _function_value_swaps(ctx)
     yield from _lost_return_callers(ctx)
     yield from _broken_abstract_constructors(ctx)
     changed = _changed_signatures(ctx)
