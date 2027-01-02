@@ -1466,16 +1466,26 @@ def test_wc403_same_file_helpers_use_staged_source(repo):
     "body",
     [
         "    return\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
+        "    raise RuntimeError('stop')\n    assert charge(1) == 100\n    assert charge(0) == 0\n",
+        "    if False:\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+        "    while False:\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
         "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except AssertionError:\n        pass\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except AssertionError as e:\n        print(e)\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except Exception:\n        pass\n",
+        "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except BaseException:\n        pass\n",
         "    try:\n        assert charge(1) == 100\n        assert charge(0) == 0\n    except:\n        pass\n",
         "    with contextlib.suppress(AssertionError):\n"
         "        assert charge(1) == 100\n"
         "        assert charge(0) == 0\n",
         "    with contextlib.suppress(Exception):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+        "    with contextlib.suppress(BaseException):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
+        "    with suppress(AssertionError):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
     ],
 )
 def test_wc403_unreached_or_swallowed_assertions(repo, body):
-    text = dedent(BASE["tests/test_pay.py"]).replace("import pytest", "import contextlib\nimport pytest")
+    text = dedent(BASE["tests/test_pay.py"]).replace(
+        "import pytest", "import contextlib\nfrom contextlib import suppress\nimport pytest"
+    )
     text = text.replace("    assert charge(1) == 100\n    assert charge(0) == 0\n", body)
     repo.write({"tests/test_pay.py": text})
     (f,) = findings_for(repo.check(), "WC403")
@@ -1504,6 +1514,12 @@ def test_wc403_unreached_or_swallowed_assertions(repo, body):
         "        assert charge(0) == 0\n"
         "    except AssertionError as e:\n"
         "        pytest.fail(str(e))\n",
+        "    try:\n"
+        "        assert charge(1) == 100\n"
+        "        assert charge(0) == 0\n"
+        "    except AssertionError as e:\n"
+        "        assert 'bad' in str(e)\n",
+        "    with pytest.raises(AssertionError):\n        assert charge(1) == 100\n        assert charge(0) == 0\n",
     ],
 )
 def test_wc403_silent_for_reached_assertions(repo, body):

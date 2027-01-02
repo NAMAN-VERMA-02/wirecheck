@@ -890,21 +890,46 @@ def is_generator(node: FunctionNode) -> bool:
 
 
 def _unreachable_assertions(body: list[ast.stmt]) -> set[int]:
-    """Nodes whose assertions never count: after a top-level return or inside a swallowed try/with."""
+    """Nodes whose assertions never count: after return/raise, in `if`/`while False`, or in a swallowed try/with."""
     ignored: set[int] = set()
-    for i, stmt in enumerate(body):
-        if isinstance(stmt, ast.Return):
-            for later in body[i + 1 :]:
-                ignored.update(id(n) for n in ast.walk(later))
-            break
-    for sub in _walk_own(body):
-        swallowed = (isinstance(sub, ast.Try) and _catches_assertion_error(sub)) or (
-            isinstance(sub, (ast.With, ast.AsyncWith)) and _suppresses_assertion_error(sub)
-        )
-        if not swallowed:
-            continue
-        for stmt in sub.body:
+
+    def mark(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
             ignored.update(id(n) for n in ast.walk(stmt))
+
+    def scan(stmts: list[ast.stmt]) -> None:
+        for i, stmt in enumerate(stmts):
+            if isinstance(stmt, (ast.Return, ast.Raise)):
+                mark(stmts[i + 1 :])
+                return
+            if isinstance(stmt, (ast.If, ast.While)):
+                if isinstance(stmt.test, ast.Constant) and not stmt.test.value:
+                    mark(stmt.body)
+                else:
+                    scan(stmt.body)
+                scan(stmt.orelse)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                scan(stmt.body)
+                scan(stmt.orelse)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                if _suppresses_assertion_error(stmt):
+                    mark(stmt.body)
+                else:
+                    scan(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                if _catches_assertion_error(stmt):
+                    mark(stmt.body)
+                else:
+                    scan(stmt.body)
+                for handler in stmt.handlers:
+                    scan(handler.body)
+                scan(stmt.orelse)
+                scan(stmt.finalbody)
+            elif isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    scan(case.body)
+
+    scan(body)
     return ignored
 
 
@@ -2102,11 +2127,27 @@ def _names_attribute_error(node: ast.expr | None) -> bool:
 _ASSERTION_ERRORS = {"AssertionError", "Exception", "BaseException"}
 
 
+def _checks_exception_var(body: list[ast.stmt], name: str | None) -> bool:
+    """Whether an `except ... as name:` handler asserts or checks the bound exception variable."""
+    if not name:
+        return False
+    for n in _walk_own(body):
+        if isinstance(n, ast.Assert) and any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(n.test)):
+            return True
+        if (
+            isinstance(n, ast.Call)
+            and dotted(n.func).rsplit(".", 1)[-1].startswith("assert")
+            and any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(n))
+        ):
+            return True
+    return False
+
+
 def _catches_assertion_error(node: ast.Try) -> bool:
     """A `try` whose handlers swallow a failed assertion (bare `except`, AssertionError, Exception...)."""
     for h in node.handlers:
         if h.type is None or _names_exception(h.type, _ASSERTION_ERRORS):
-            return not any(
+            return not _checks_exception_var(h.body, h.name) and not any(
                 isinstance(n, ast.Raise) or (isinstance(n, ast.Call) and dotted(n.func).rsplit(".", 1)[-1] == "fail")
                 for n in _walk_own(h.body)
             )
