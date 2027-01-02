@@ -2437,6 +2437,49 @@ def test_wc105_indexing_is_silent_when_a_decorator_rebuilds_the_class(repo):
     assert not findings_for(repo.check(), "WC105")
 
 
+_LEN_BOX = "class Box:\n    def run(self):\n        pass\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def f(b: Box):\n    return len(b)\n",
+        "def f():\n    b = Box()\n    return len(b)\n",
+        "class Sub(Box):\n    pass\n\n\ndef f(s: Sub):\n    return len(s)\n",
+        "class Box:\n    def __getitem__(self, key):\n        return 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+    ],
+)
+def test_wc105_len_on_a_class_without_len(repo, code):
+    repo.write({"app/box.py": f"{_LEN_BOX}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__len__" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Box:\n    def __len__(self):\n        return 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+        "class Base:\n    def __len__(self):\n        return 0\n\n\nclass Box(Base):\n    pass\n\n\ndef f(b: Box):\n    return len(b)\n",
+        "class Sub(Box):\n    def __len__(self):\n        return 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+        "class Box(list):\n    pass\n\n\ndef f(b: Box):\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef f(b: list):\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef f(b: Box):\n    len = lambda x: 1\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef len(x):\n    return 1\n\n\ndef f(b: Box):\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef f(b: Box):\n    if isinstance(b, dict):\n        return len(b)\n",
+        f'{_LEN_BOX}\n\ndef f(b: Box):\n    return len(b) if hasattr(b, "__len__") else 0\n',
+        f"{_LEN_BOX}\n\ndef f(b: Box):\n    try:\n        return len(b)\n    except TypeError:\n        return 0\n",
+        f"{_LEN_BOX}\n\nBox.__len__ = lambda self: 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+        f'{_LEN_BOX}\n\nsetattr(Box, "__len__", lambda self: 0)\n\n\ndef f(b: Box):\n    return len(b)\n',
+        "from typing import Protocol\n\n\nclass Box(Protocol):\n    x: int\n\n\ndef f(b: Box):\n    return len(b)\n",
+        'def indexable(cls):\n    return type(cls.__name__, (cls,), {"__len__": lambda self: 0})\n\n\n@indexable\nclass Box:\n    pass\n\n\ndef f(b: Box):\n    return len(b)\n',
+        "class Box:\n    def __new__(cls):\n        return []\n\n\ndef f(b: Box):\n    return len(b)\n",
+    ],
+)
+def test_wc105_len_on_a_sized_class_is_silent(repo, code):
+    repo.write({"app/box.py": code})
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_indexing_is_silent_when_new_returns_another_type(repo):
     repo.write(
         {
