@@ -18,7 +18,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .config import Config, cache_dir
@@ -57,6 +57,8 @@ _CONFIG_SUFFIXES = {
 }  # notebooks import code too; units and timers start a module
 _HANDLER_CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini", "crontab"}
+_TEMPLATE_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+_TEMPLATE_NAME_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
@@ -349,6 +351,7 @@ class ProjectIndex:
     scripts: dict[str, Module] = field(default_factory=dict)  # path -> Module
     manifests: list[str] = field(default_factory=list)  # directories with dependency manifests
     config_refs: set[str] = field(default_factory=set)
+    template_refs: set[str] = field(default_factory=set)
     text_files: list[str] = field(default_factory=list)
     top_packages: set[str] = field(default_factory=set)
     stats: dict = field(default_factory=dict)
@@ -767,7 +770,7 @@ class ProjectIndex:
         if info.dynamic or "__new__" in info.methods:
             return None
         if name in info.own_members() or (
-            name.startswith("__") and name.endswith("__") and name not in ("__getitem__", "__iter__")
+            name.startswith("__") and name.endswith("__") and name not in ("__getitem__", "__len__", "__iter__")
         ):
             return True
         unknown = False
@@ -1075,6 +1078,7 @@ def _module_from_dict(d: dict) -> Module:
     d["member_stores"] = _Deferred(d["member_stores"], _member_access)
     d["subscript_uses"] = _Deferred(d["subscript_uses"], _member_access)
     d["iter_uses"] = _Deferred(d["iter_uses"], _member_access)
+    d["len_uses"] = _Deferred(d["len_uses"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     d["nameerror_guarded"] = {tuple(x) for x in d["nameerror_guarded"]}  # JSON turns tuples into lists
     for key in _SET_FIELDS:
@@ -1284,11 +1288,15 @@ def build_index(
         files = sorted(p for p in staged_tree.blobs if not cfg.is_excluded(p))
     py_files = [f for f in files if f.endswith(PYTHON_SUFFIXES) and not (f in overrides and overrides[f] is None)]
     text_files = [p for p in files if Path(p).suffix in _CONFIG_SUFFIXES or Path(p).name in _CONFIG_NAMES]
+    template_files = [
+        p for p in files if "templates" in PurePosixPath(p).parts[:-1] and Path(p).suffix.lower() not in PYTHON_SUFFIXES
+    ]
     if staged_tree is None:
         sources = _read_sources(root, py_files, overrides, cfg)
     else:
         sources = staged_tree.read(py_files, cfg.max_file_bytes)
         config_text = staged_tree.read(text_files, cfg.max_file_bytes)
+        template_text = staged_tree.read(template_files, cfg.max_file_bytes)
     roots = detect_source_roots(root, py_files, cfg, files=files, sources=sources)
     index = ProjectIndex(root=root, config=cfg, source_roots=roots)
     index.manifests = manifest_dirs(files)
@@ -1360,6 +1368,19 @@ def build_index(
                 mod = index.modules.get(mod_path.replace("/", ".")) or index.by_path.get(f"{mod_path}.py")
                 if mod is not None and (func in mod.symbols or func in mod.top_bound):
                     index.config_refs.add(f"{mod.name}.{func}")
+
+    for rel in template_files:
+        if staged_tree is not None:
+            text = template_text.pop(rel, "")
+        else:
+            try:
+                if (root / rel).stat().st_size > cfg.max_file_bytes:
+                    continue
+                text = (root / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+        for tag in _TEMPLATE_TAG_RE.findall(text):
+            index.template_refs.update(_TEMPLATE_NAME_RE.findall(tag))
 
     index.stats = {"modules": len(index.by_path), "parsed": parsed, "cache_hits": hits}
     return index

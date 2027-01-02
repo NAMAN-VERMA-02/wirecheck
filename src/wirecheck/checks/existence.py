@@ -969,6 +969,45 @@ def unresolved_uvicorn_targets(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, mod, node.lineno, message, hint, missing)
 
 
+# Code that can bind names without spelling them out.
+_BINDS_BY_STRING = {"globals", "locals", "vars", "exec", "eval", "modules"}
+
+
+def unresolved_dunder_all(ctx: CheckContext) -> Iterator[Finding]:
+    """Names newly listed in a literal __all__ that the module never binds."""
+    for m in ctx.changed_modules():
+        if m.dunder_all_partial or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        base = ctx.base_modules.get(m.path)
+        if base is not None and (base.parse_error or base.dunder_all_partial):
+            continue
+        for name, line in m.dunder_all_lines.items():
+            if not ctx.is_new_line(m, line):
+                continue
+            if base is not None and (name in base.dunder_all_lines or name in base.symbols or name in base.top_bound):
+                continue  # Existing bad exports are not new; removed bindings belong to WC203.
+            if ctx.index.module_binds(m, name) is not False:
+                continue
+            if m.is_package:
+                child = f"{m.name}.{name}"
+                if (
+                    _on_disk(ctx, child)
+                    or _generated_submodule(ctx, m, name)
+                    or any(other.startswith(child + ".") for other in ctx.index.modules)
+                ):
+                    continue
+            similar = did_you_mean(name, _public_names(m) | _children(ctx, m.name))
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                m,
+                line,
+                f"`__all__` lists `{name}`, which is not defined or imported in `{m.name}`",
+                f"Define or import `{name}`, or remove it from `__all__`. {similar}".strip(),
+                f"{m.name}.{name}",
+            )
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
@@ -977,6 +1016,7 @@ def wc101(ctx: CheckContext) -> Iterator[Finding]:
     yield from stdlib_module_shadowing(ctx)
     yield from missing_url_for_views(ctx)
     yield from unresolved_uvicorn_targets(ctx)
+    yield from unresolved_dunder_all(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
@@ -1691,7 +1731,7 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
-        for acc in [*m.subscript_uses, *m.iter_uses]:
+        for acc in [*m.subscript_uses, *m.len_uses, *m.iter_uses]:
             cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
             if cls is None or (cls, acc.attr) in reported:
                 continue
@@ -1712,6 +1752,8 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             name = cls.rsplit(".", 1)[-1]
             if acc.attr == "__iter__":
                 call, advice = f"for item in {acc.receiver}", "do not loop over it."
+            elif acc.attr == "__len__":
+                call, advice = f"len({acc.receiver})", "do not call `len()` on it."
             else:
                 call, advice = f"{acc.receiver}[...]", "do not index it."
             yield finding(

@@ -2437,6 +2437,49 @@ def test_wc105_indexing_is_silent_when_a_decorator_rebuilds_the_class(repo):
     assert not findings_for(repo.check(), "WC105")
 
 
+_LEN_BOX = "class Box:\n    def run(self):\n        pass\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def f(b: Box):\n    return len(b)\n",
+        "def f():\n    b = Box()\n    return len(b)\n",
+        "class Sub(Box):\n    pass\n\n\ndef f(s: Sub):\n    return len(s)\n",
+        "class Box:\n    def __getitem__(self, key):\n        return 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+    ],
+)
+def test_wc105_len_on_a_class_without_len(repo, code):
+    repo.write({"app/box.py": f"{_LEN_BOX}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__len__" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Box:\n    def __len__(self):\n        return 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+        "class Base:\n    def __len__(self):\n        return 0\n\n\nclass Box(Base):\n    pass\n\n\ndef f(b: Box):\n    return len(b)\n",
+        "class Sub(Box):\n    def __len__(self):\n        return 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+        "class Box(list):\n    pass\n\n\ndef f(b: Box):\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef f(b: list):\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef f(b: Box):\n    len = lambda x: 1\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef len(x):\n    return 1\n\n\ndef f(b: Box):\n    return len(b)\n",
+        f"{_LEN_BOX}\n\ndef f(b: Box):\n    if isinstance(b, dict):\n        return len(b)\n",
+        f'{_LEN_BOX}\n\ndef f(b: Box):\n    return len(b) if hasattr(b, "__len__") else 0\n',
+        f"{_LEN_BOX}\n\ndef f(b: Box):\n    try:\n        return len(b)\n    except TypeError:\n        return 0\n",
+        f"{_LEN_BOX}\n\nBox.__len__ = lambda self: 0\n\n\ndef f(b: Box):\n    return len(b)\n",
+        f'{_LEN_BOX}\n\nsetattr(Box, "__len__", lambda self: 0)\n\n\ndef f(b: Box):\n    return len(b)\n',
+        "from typing import Protocol\n\n\nclass Box(Protocol):\n    x: int\n\n\ndef f(b: Box):\n    return len(b)\n",
+        'def indexable(cls):\n    return type(cls.__name__, (cls,), {"__len__": lambda self: 0})\n\n\n@indexable\nclass Box:\n    pass\n\n\ndef f(b: Box):\n    return len(b)\n',
+        "class Box:\n    def __new__(cls):\n        return []\n\n\ndef f(b: Box):\n    return len(b)\n",
+    ],
+)
+def test_wc105_len_on_a_sized_class_is_silent(repo, code):
+    repo.write({"app/box.py": code})
+    assert not findings_for(repo.check(), "WC105")
+
+
 _ITER_BOX = "class Box:\n    def run(self):\n        pass\n"
 
 
@@ -3129,3 +3172,81 @@ def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
         }
     )
     assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "export", ['__all__ = ["save_all"]', '__all__ = ("save_all",)', '__all__ = []\n__all__ += ["save_all"]']
+)
+def test_wc101_new_dunder_all_name(repo, export):
+    repo.write({"app/store.py": export + "\ndef save_everything(): pass\n"})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "app/store.py"
+    assert f.line == len(export.splitlines())
+    assert f.symbol == "app.store.save_all"
+    assert "__all__" in f.message and "save_all" in f.message
+    assert "save_all" in f.hint
+
+
+def test_wc101_new_dunder_all_name_on_existing_line(repo):
+    repo.write({"app/store.py": '__all__ = ["old_missing", "load"]\ndef load(): pass\n'}).commit()
+    repo.write({"app/store.py": '__all__ = ["old_missing", "load", "new_missing"]\ndef load(): pass\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.symbol == "app.store.new_missing"
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "\ndef save_all(): pass\n",
+        "\nfrom requests import get as save_all\n",
+        "\nfrom requests import *\n",
+        "\ndef __getattr__(name): return None\n",
+        "\nimport lazy\n__getattr__, __dir__, _ = lazy.attach(__name__)\n",
+        "\nfrom app.users import get_user\n__all__ += extra_exports\n",
+        '\n__all__.remove("save_all")\n',
+        '\nglobals()["save_all"] = lambda: None\n',
+        "\ntry:\n    from fast import save_all\nexcept ImportError:\n    save_all = None\n",
+    ],
+)
+def test_wc101_new_dunder_all_name_silent(repo, tail):
+    repo.write({"app/store.py": '__all__ = ["save_all"]\n' + tail})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_existing_dunder_all_name_unchanged(repo):
+    repo.write({"app/store.py": '__all__ = ["missing"]\n'}).commit()
+    repo.write({"app/store.py": '__all__ = ["missing"]\nvalue = 1\n'})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_dunder_all_removed_binding_is_wc203(repo):
+    repo.write({"app/store.py": '__all__ = ["load"]\ndef load(): pass\n'}).commit()
+    repo.write({"app/store.py": '__all__ = ["load", "new"]\nnew = 1\n'})
+    result = repo.check()
+    assert not findings_for(result, "WC101")
+    assert findings_for(result, "WC203")
+
+
+def test_wc101_dunder_all_submodule_export(repo):
+    repo.write(
+        {
+            "app/pkg/__init__.py": '__all__ = ["child"]\n',
+            "app/pkg/child.py": "value = 1\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize(
+    "name, files",
+    [
+        ("fast", {"app/fast.pyx": "def go(): return 1\n"}),
+        ("a_pb2", {".gitignore": "app/a_pb2.py\n"}),
+        ("ns", {"app/ns/child.py": "value = 1\n"}),
+    ],
+)
+def test_wc101_dunder_all_unindexed_submodule(repo, name, files):
+    repo.write(files).commit()
+    repo.write({"app/__init__.py": f'__all__ = ["{name}", "missing"]\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.symbol == "app.missing"

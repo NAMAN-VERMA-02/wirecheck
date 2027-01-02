@@ -37,7 +37,7 @@ from ..pyfacts import (
 )
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
-from .existence import _script_entry_line, defined_in_any_copy
+from .existence import _BINDS_BY_STRING, _script_entry_line, defined_in_any_copy
 from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
@@ -1940,10 +1940,6 @@ def _call_targets_filtered(
                 target = _method_target(idx, cls, acc.attr, via_instance=True)
                 if target is not None:
                     yield acc.call, target
-
-
-# Code that uses these can define a name without spelling it out: `globals()[name] = ...`, `sys.modules[__name__]`.
-_BINDS_BY_STRING = {"globals", "locals", "vars", "exec", "eval", "modules"}
 
 
 def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
