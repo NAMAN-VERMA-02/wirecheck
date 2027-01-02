@@ -2855,3 +2855,26 @@ def test_async_claim_unbacked_without_async_def():
 
 def test_async_safe_is_not_an_async_claim():
     assert [c for c in C.extract_claims("`run` is now async-safe.") if c.kind == "async_symbol"] == []
+
+
+@pytest.mark.parametrize(
+    "message,path,added",
+    [
+        ("Made `run` async.", "app/run.js", ["async function run() {"]),  # other languages
+        ("Made `run` async.", "app/run.js", ["const run = async () => {"]),
+        ("Made `run` async.", "app/cart.js", ["    async run() {"]),
+        ("Made `run` async.", "src/cart.rs", ["async fn run() {"]),
+        ("Converted `PaymentClient` to async.", "app/client.py", ["    async def fetch(self):"]),  # not a function
+        ("Converted `app.cart` to async.", "app/cart.py", ["async def fetch():"]),
+        ("Made `cart.py` async.", "app/cart.py", ["async def fetch():"]),
+    ],
+)
+def test_async_claim_unknown_when_not_plain_python_def(message, path, added):
+    (v,) = C.check_report(message, ev(C.FileDiff(path, added=added)))[0]
+    assert v.status == "unknown"
+
+
+def test_conditional_async_is_not_a_claim():
+    assert [
+        c for c in C.extract_claims("If `run` is now async, callers must await it.") if c.kind == "async_symbol"
+    ] == []

@@ -1746,7 +1746,15 @@ def _async_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     for m in _ASYNC_CLAIM.finditer(st):
         if negation and _NEGATION.search(st[: m.start()]):
             continue
-        name = (m.group("name") or m.group("name2")).rsplit(".", 1)[-1]
+        if re.search(r"\b(if|when|unless)\b", st[: m.start()], re.I):  # a condition, not a report
+            continue
+        full = m.group("name") or m.group("name2")
+        # A file name (`cart.py`) keeps its full name, so it can only be unknown.
+        name = (
+            full
+            if full.rsplit(".", 1)[-1] in {"py", "js", "ts", "tsx", "jsx", "rs", "go", "java", "rb"}
+            else full.rsplit(".", 1)[-1]
+        )
         out.append(Claim("async_symbol", no, st, verb="change", target=name))
     return out
 
@@ -2505,7 +2513,12 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "backed", f"the change adds `async def {claim.target}` in {hit[0]}")
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
-        return Verdict(claim, "unbacked", f"the change adds no `async def {claim.target}` line")
+        # Only a plain Python `def` proves the claim false; other languages and
+        # non-function names (a class, module or file) stay unknown.
+        plain = re.compile(rf"^\s*def\s+{re.escape(claim.target)}\s*\(")
+        if any(f.path.lower().endswith(".py") and plain.search(line) for f in files for line in f.added):
+            return Verdict(claim, "unbacked", f"the change adds no `async def {claim.target}` line")
+        return Verdict(claim, "unknown", f"no plain Python `def {claim.target}` to check the claim against")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):
