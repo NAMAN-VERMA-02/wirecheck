@@ -12,6 +12,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from difflib import get_close_matches
 from itertools import chain
 from pathlib import PurePosixPath
 
@@ -510,6 +511,167 @@ def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
         yield from _visit_for_loops(ctx, m, tree, frozenset(), False)
 
 
+def _pytest_imports(tree: ast.Module) -> dict[str, str]:
+    """Map local import names to their qualified names for decorator recognition."""
+    names = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0]
+                )
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{'.' * node.level}{node.module or ''}.{alias.name}"
+    return names
+
+
+def _pytest_decorator(deco: ast.expr, imports: dict[str, str]) -> str:
+    name = dotted(deco.func if isinstance(deco, ast.Call) else deco)
+    first, _, rest = name.partition(".")
+    return ".".join(part for part in (imports[first], rest) if part) if first in imports else ""
+
+
+def _fixture_arguments(node: ast.FunctionDef | ast.AsyncFunctionDef, imports: dict[str, str]) -> list[ast.arg]:
+    """Only arguments pytest will request; unknown decorators may rewrite the signature."""
+    args = node.args.args[: len(node.args.args) - len(node.args.defaults)]
+    supplied = set()
+    mocks = 0
+    for deco in node.decorator_list:
+        name = _pytest_decorator(deco, imports)
+        if not isinstance(deco, ast.Call) or any(isinstance(a, ast.Starred) for a in deco.args):
+            return []
+        if any(kw.arg is None for kw in deco.keywords):
+            return []
+        keywords = {kw.arg: kw.value for kw in deco.keywords}
+        if name == "pytest.mark.parametrize":
+            argnames = deco.args[0] if deco.args else keywords.get("argnames")
+            if isinstance(argnames, ast.Constant) and isinstance(argnames.value, str):
+                supplied.update(part.strip() for part in argnames.value.split(","))
+            elif isinstance(argnames, (ast.List, ast.Tuple)) and all(
+                isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argnames.elts
+            ):
+                supplied.update(item.value for item in argnames.elts)
+            else:
+                return []
+        elif name in {"unittest.mock.patch", "unittest.mock.patch.object", "mock.patch", "mock.patch.object"}:
+            # Explicit replacements do not inject an argument; only the simple default form is known.
+            if len(deco.args) != (2 if name.endswith(".object") else 1) or "new" in keywords:
+                return []
+            mocks += 1
+        elif name == "hypothesis.given":
+            if deco.args:
+                args = args[: -len(deco.args)]
+            supplied.update(keywords)
+        else:
+            return []
+    required_kwonly = [
+        arg for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True) if default is None
+    ]
+    return [arg for arg in args[mocks:] + required_kwonly if arg.arg not in supplied]
+
+
+def _fixture_typos(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: likely misspellings of fixtures visible to a changed pytest function."""
+    builtin_fixtures = {
+        "cache",
+        "capsys",
+        "capsysbinary",
+        "capfd",
+        "capfdbinary",
+        "caplog",
+        "doctest_namespace",
+        "monkeypatch",
+        "pytestconfig",
+        "record_property",
+        "record_testsuite_property",
+        "recwarn",
+        "request",
+        "tmp_path",
+        "tmp_path_factory",
+        "tmpdir",
+        "tmpdir_factory",
+    }
+    for m in ctx.changed_modules():
+        if m.language != "python" or not m.is_test or m.has_star_import or PurePosixPath(m.path).name == "conftest.py":
+            continue
+        paths = [m.path, *(str(parent / "conftest.py") for parent in PurePosixPath(m.path).parents)]
+        fixtures: dict[str, tuple[str, int]] = {}
+        known = set(builtin_fixtures)
+        test_tree = None
+        for path in paths:
+            source = _read_text(ctx, path, encoding="utf-8-sig")
+            if source is None:
+                if path == m.path or ctx.index.module_at(path) is not None:
+                    break
+                continue
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, ValueError):
+                break
+            if path == m.path:
+                test_tree = tree
+            # Explicit external plugins and custom collection/parametrization can supply unseen fixtures.
+            if any(
+                isinstance(node, ast.Name)
+                and node.id in {"pytest_plugins", "pytestmark"}
+                and isinstance(node.ctx, ast.Store)
+                or isinstance(node, ast.FunctionDef)
+                and node.name == "pytest_generate_tests"
+                or isinstance(node, ast.ImportFrom)
+                and any(alias.name == "*" for alias in node.names)
+                for node in ast.walk(tree)
+            ):
+                break
+            imports = _pytest_imports(tree)
+            known.update(imports)
+            for node in tree.body:
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for deco in node.decorator_list:
+                    if _pytest_decorator(deco, imports) not in {"pytest.fixture", "pytest_asyncio.fixture"}:
+                        continue
+                    name = node.name
+                    if isinstance(deco, ast.Call):
+                        alias = next((kw.value for kw in deco.keywords if kw.arg == "name"), None)
+                        if any(kw.arg is None for kw in deco.keywords) or (
+                            alias is not None
+                            and not (isinstance(alias, ast.Constant) and isinstance(alias.value, (str, type(None))))
+                        ):
+                            # The effective fixture name is not known.
+                            name = ""
+                        elif alias is not None:
+                            name = alias.value or name
+                    if name:
+                        fixtures.setdefault(name, (path, node.lineno))
+                    known.add(name)
+        else:
+            if test_tree is None or "" in known:
+                continue
+            imports = _pytest_imports(test_tree)
+            known.update(fixtures)
+            for node in test_tree.body:
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test_"):
+                    continue
+                for arg in _fixture_arguments(node, imports):
+                    if arg.arg in known or not ctx.is_new_line(m, arg.lineno):
+                        continue
+                    matches = get_close_matches(arg.arg, sorted(fixtures), n=2, cutoff=0.75)
+                    if len(matches) != 1:
+                        continue
+                    match = matches[0]
+                    path, line = fixtures[match]
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        arg.lineno,
+                        f"test `{node.name}` requests an unknown fixture `{arg.arg}`",
+                        f"Did you mean `{match}`? Fixture defined at {path}:{line}.",
+                        f"{m.name}.{node.name}",
+                    )
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: calls to modules, calls with incompatible arguments, `await` on a plain function,
     `for`/`async for` on the wrong kind of function, or a method that is tested without calling it."""
@@ -518,6 +680,7 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     yield from _uncalled_methods(ctx)
     yield from methods_without_self(ctx)
     yield from _bad_for_loops(ctx)
+    yield from _fixture_typos(ctx)
     for m in ctx.changed_modules():
         yield from _calls_to_modules(ctx, m)
         for call, target in _call_targets(ctx, m):
