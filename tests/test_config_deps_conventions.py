@@ -1787,3 +1787,49 @@ def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
 def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
     write(tmp_path, {"requirements.txt": requirement + "\n"})
     assert "paylib" in declared_distributions(tmp_path)
+
+
+@pytest.mark.parametrize(("filename", "prefix"), [("tox.toml", ""), ("pyproject.toml", "tool.tox.")])
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_tox_toml_deps(tmp_path, filename, prefix, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app.py": "",
+                filename: f"""
+            [{prefix}env_run_base]
+            deps = ["respx", {{ replace = "ref", key = "not_a_dependency" }}]
+            [{prefix}env.docs]
+            deps = ["mkdocs-gen", "-r deps/extra"]
+            [{prefix}env.test]
+            deps = ["another_fake_pkg>=1"]
+        """,
+                "deps/extra": "extra_fake_pkg\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app.py": "import respx\nimport mkdocs_gen\nimport extra_fake_pkg\nimport another_fake_pkg\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete(filename, "deps/extra")
+    assert not findings_for(repo.check(staged=staged), "WC102")
+
+
+def test_tox_toml_ignores_replacements_and_unrelated_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "tox.toml": """
+        [env_run_base]
+        deps = [{ replace = "ref", key = "unrelated" }]
+        [env.docs]
+        deps = "wrong_shape"
+        [other]
+        deps = ["unrelated"]
+    """
+        },
+    )
+    assert "unrelated" not in declared_distributions(tmp_path)
+    assert "wrong-shape" not in declared_distributions(tmp_path)

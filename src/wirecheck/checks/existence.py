@@ -1404,6 +1404,12 @@ def _has_snakemake_file(ctx: CheckContext) -> bool:
     return any(PurePosixPath(p).name == "Snakefile" or p.endswith(".smk") for p in paths)
 
 
+def _is_jupyter_or_ipython_config(m: Module) -> bool:
+    """Whether the file is a Jupyter or IPython config file."""
+    name = PurePosixPath(m.path).name
+    return name == "ipython_config.py" or fnmatch(name, "jupyter_*_config.py")
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
@@ -1429,6 +1435,8 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                     has_snakemake_file = _has_snakemake_file(ctx)
                 if has_snakemake_file:
                     continue
+            if use.name == "get_config" and _is_jupyter_or_ipython_config(m):
+                continue
             reported.add(use.name)
             if isinstance(use, HiddenUse):
                 yield finding(
@@ -1660,6 +1668,20 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
+            if acc.via_property:
+                owner_name, prop_name = acc.via_property.split(".", 1)
+                owner_fq = f"{m.name}.{owner_name}"
+                if any(
+                    prop_name in d_info.methods
+                    or prop_name in d_info.class_attrs
+                    or prop_name in d_info.instance_attrs
+                    or prop_name in d_info.attr_types
+                    or prop_name in d_info.property_types
+                    or prop_name in d_info.fields
+                    for d in idx.descendants(owner_fq)
+                    if (found := idx.class_info(d)) is not None and (d_info := found[1]) is not None
+                ):
+                    continue  # a subclass may override the property with another type
             if idx.class_has_member(cls, acc.attr) is not False:
                 continue
             # `super()` never looks in a subclass, so there the name of an override proves nothing.
