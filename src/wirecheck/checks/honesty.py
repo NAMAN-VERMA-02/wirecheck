@@ -44,6 +44,7 @@ _STDLIB_NOOP_OVERRIDES = {
     ("cmd.Cmd", "emptyline"),
 }
 _NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
+_NOOP_CLASS_WORDS = {"null", "noop", "dummy", "fake", "stub"}
 _TAG_LABELS = {"TODO", "XXX/HACK"}
 
 
@@ -181,6 +182,8 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
+    if sym.says_empty and not _markers_in(m, sym):
+        return True  # the author says it is empty on purpose, and no TODO says otherwise
     if (
         m.sets_down_revision
         and sym.kind == "function"
@@ -188,6 +191,14 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         and sym.stub in {"pass", "ellipsis", "docstring"}
     ):
         return True  # Alembic permits empty migration hooks, including merge revisions.
+    # e.g. `NullLogger`, but not `Nullable`: only whole words of the class name count
+    class_words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", _owner_class(m, sym))
+    if (
+        any(w.lower() in _NOOP_CLASS_WORDS for w in class_words)
+        and sym.stub not in _SEVERE_STUBS
+        and not _markers_in(m, sym)
+    ):
+        return True
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
@@ -496,6 +507,26 @@ def _unconditional_skip_mark(sym: Symbol, mark: str) -> bool:
     )
 
 
+def _class_switch_off(mark: str) -> bool:
+    """`__test__ = False`, or a skip in the setup of the class."""
+    return mark == pyfacts.SWITCHED_OFF or mark.split(": ")[0] in pyfacts.SKIPPING_SETUPS
+
+
+def _already_skipped(old: Symbol) -> bool:
+    """The test had a skip before that did not depend on an `if`."""
+    return any(
+        _class_switch_off(s) or (not s.startswith(pyfacts.SKIP_IN_IF) and s.rsplit(".", 1)[-1] in ("skip", "skipTest"))
+        for s in old.test_skips
+    )
+
+
+def _runs_in_a_subclass(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """A base class that holds the tests and is switched off itself, while its subclasses run them."""
+    owner = sym.qualname.split(".")[0]
+    here = {base.split("[")[0] for info in m.classes.values() for base in info.bases}
+    return owner in here or bool(ctx.index.descendants(f"{m.name}.{owner}"))
+
+
 def _patched_call_hint(ctx: CheckContext, targets: list[str]) -> str:
     if len(targets) == 1:
         target = targets[0]
@@ -567,11 +598,15 @@ _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
 # A command that ends by reporting success whatever happened before it.
 _MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
 _CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_ALLOW_FAILURE_TRUE = re.compile(r"^\s*allow_failure:\s*true\s*(?:#.*)?$", re.IGNORECASE)
 _IF_FALSE = re.compile(
     r"^\s*(?:-\s*)?if:\s*(?:false|(['\"]?)\$\{\{\s*false\s*\}\}\1)\s*(?:#.*)?$",
     re.IGNORECASE,
 )
 _RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
+_GITLAB_SCRIPT_PREFIX = re.compile(r"^\s*(?:script:\s*|-\s+)")
+_GITLAB_SCRIPT_KEY = re.compile(r"^\s*(?:before_)?script:\s*(.*)$")
+_GITLAB_LIST_ITEM = re.compile(r"^\s*-\s+")
 
 
 def _workflow_lines(ctx: CheckContext, path: str) -> list[str] | None:
@@ -615,6 +650,50 @@ def _step_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
+def _job_script_lines(lines: list[str], index: int) -> Iterator[str]:
+    """Commands under `script:` or `before_script:` in the same GitLab CI job."""
+    in_script = False
+    script_indent = 0
+    for i in _job_block(lines, index):
+        line = lines[i]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if match := _GITLAB_SCRIPT_KEY.match(line):
+            in_script = True
+            script_indent = indent
+            if match[1]:
+                yield match[1]
+        elif in_script:
+            if indent < script_indent or (indent == script_indent and not stripped.startswith("- ")):
+                in_script = False
+            else:
+                yield _GITLAB_LIST_ITEM.sub("", line)
+
+
+def _job_block(lines: list[str], index: int) -> range:
+    """Lines in the same GitLab CI job as `lines[index]`."""
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    if indent == 0:
+        return range(index, index + 1)
+    start = index
+    while start > 0:
+        prev = lines[start - 1]
+        stripped = prev.lstrip()
+        if stripped and not stripped.startswith("#") and len(prev) - len(stripped) < indent:
+            break
+        start -= 1
+    end = index + 1
+    while end < len(lines):
+        nxt = lines[end]
+        stripped = nxt.lstrip()
+        if stripped and not stripped.startswith("#") and len(nxt) - len(stripped) < indent:
+            break
+        end += 1
+    return range(start, end)
+
+
 def _strip_recipe_comment(command: str) -> str:
     """Remove an unquoted shell comment while preserving quoted hashes."""
     quote = None
@@ -636,22 +715,96 @@ def _strip_recipe_comment(command: str) -> str:
     return command
 
 
+_TOX_SECTION = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+_TOX_OPTION = re.compile(r"^([^\s=:#;][^=:]*?)\s*[=:]\s*(.*)$")
+_TOX_COMMANDS_KEYS = frozenset({"commands", "commands_pre", "commands_post"})
+_TOX_IGNORE_OUTCOME_TRUE = re.compile(r"^\s*ignore_outcome\s*[=:]\s*true\s*(?:[#;].*)?$", re.IGNORECASE)
+
+
+def _is_tox_testenv(section: str) -> bool:
+    name = section.strip().lower()
+    return name == "testenv" or name.startswith("testenv:")
+
+
+def _strip_tox_command(raw: str) -> tuple[bool, str]:
+    """Return (has_leading_dash, command) for a tox command line."""
+    command = _strip_recipe_comment(raw).strip()
+    if command.startswith("-"):
+        return True, command[1:].lstrip()
+    return False, command
+
+
+def _parse_tox_testenvs(lines: list[str]) -> tuple[dict[int, str], dict[int, str], dict[str, list[str]]]:
+    """Parse tox.ini into (command_lines, section_of, section_commands) for testenv sections."""
+    command_lines: dict[int, str] = {}
+    section_of: dict[int, str] = {}
+    section_commands: dict[str, list[str]] = {}
+    section: str | None = None
+    in_commands = False
+
+    for no, line in enumerate(lines, 1):
+        sec_match = _TOX_SECTION.match(line)
+        if sec_match:
+            sec_name = sec_match.group(1).strip().lower()
+            section = sec_name if _is_tox_testenv(sec_name) else None
+            in_commands = False
+            continue
+        if section is None:
+            continue
+        section_of[no] = section
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if line[:1].isspace():
+            if in_commands:
+                command_lines[no] = stripped
+                _, cmd = _strip_tox_command(stripped)
+                if cmd:
+                    section_commands.setdefault(section, []).append(cmd)
+            continue
+        in_commands = False
+        opt_match = _TOX_OPTION.match(line)
+        if opt_match and opt_match.group(1).strip().lower() in _TOX_COMMANDS_KEYS:
+            in_commands = True
+            section_commands.setdefault(section, [])
+            value = opt_match.group(2).strip()
+            if value:
+                command_lines[no] = value
+                _, cmd = _strip_tox_command(value)
+                if cmd:
+                    section_commands[section].append(cmd)
+
+    return command_lines, section_of, section_commands
+
+
+def _tox_section_runs_tests(section: str, section_commands: dict[str, list[str]]) -> bool:
+    cmds = section_commands.get(section)
+    if cmds is None and section != "testenv":
+        cmds = section_commands.get("testenv")
+    return bool(cmds) and any(_runs_tests(cmd) for cmd in cmds)
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: a CI step that runs the tests and can no longer fail.
+    """WC403: a CI step, recipe, or tox env that runs the tests and can no longer fail.
 
     A step that runs the tests, then hides a failure with `|| true`, `|| :`, `|| exit 0`
     or `; true`, or a new `continue-on-error: true` on that step, turns a red suite green
-    for the job. The workflow file is read as text: wirecheck has no YAML parser.
+    for the job. In `tox.ini`, a leading `-` on a test command or `ignore_outcome = true`
+    in a test environment has the same effect. The files are read as text: wirecheck has
+    no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
-        if recipe and ctx.config.is_excluded(path):
+        tox = PurePosixPath(path).name.lower() == "tox.ini"
+        gitlab = gitdiff.is_gitlab_ci(path)
+        if (recipe or tox) and ctx.config.is_excluded(path):
             continue
-        if not recipe and not _WORKFLOW_PATH.match(path):
+        if not recipe and not tox and not gitlab and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        tox_commands, tox_sections, tox_section_commands = _parse_tox_testenvs(lines) if tox else ({}, {}, {})
         old_recipe_lines = (
             {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
             if recipe
@@ -663,6 +816,35 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             line = lines[no - 1]
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
+            if tox:
+                if (raw := tox_commands.get(no)) is not None:
+                    has_dash, command = _strip_tox_command(raw)
+                    if has_dash and _runs_tests(command):
+                        yield finding(
+                            "WC403",
+                            Severity.WARNING,
+                            path,
+                            no,
+                            "this tox command runs the tests with `-`, hiding test failures",
+                            "Remove the leading `-` so failing tests fail the tox environment.",
+                        )
+                elif (
+                    (sec := tox_sections.get(no)) is not None
+                    and _TOX_IGNORE_OUTCOME_TRUE.match(line)
+                    and _tox_section_runs_tests(sec, tox_section_commands)
+                ):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        (
+                            "this tox environment runs the tests but `ignore_outcome = true`"
+                            " keeps failures from failing it"
+                        ),
+                        "Remove `ignore_outcome = true` so failing tests fail the tox environment.",
+                    )
                 continue
             if recipe:
                 if not line[:1].isspace():
@@ -686,6 +868,29 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                         no,
                         "this recipe runs the tests but hides test failures",
                         "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
+            if gitlab:
+                if _MASKING.search(line) and _runs_tests(_GITLAB_SCRIPT_PREFIX.sub("", line)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this job runs the tests but ends with a command that reports success either way",
+                        "Drop the `|| true` so a failing test fails the job.",
+                    )
+                elif _ALLOW_FAILURE_TRUE.match(line) and any(
+                    _runs_tests(cmd) for cmd in _job_script_lines(lines, no - 1)
+                ):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this job runs the tests but `allow_failure: true` keeps a failure from failing the pipeline",
+                        "Remove `allow_failure: true` so failing tests fail the pipeline.",
                     )
                 continue
 
@@ -1681,6 +1886,44 @@ def _test_assertion_counts(
     return counts, used, set(helpers)
 
 
+def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
+    """Possible fixture arguments from the test and its ancestor conftest files."""
+    names = set()
+    paths = [m.path, *(str(parent / "conftest.py") for parent in PurePosixPath(m.path).parents)]
+    for path in paths:
+        source = _read_text(ctx, path, base=False)
+        if source is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError):
+            return {"*"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                names.update(alias.asname or alias.name for alias in node.names)
+            if isinstance(node, ast.Name) and node.id == "pytest_plugins" and isinstance(node.ctx, ast.Store):
+                return {"*"}  # external fixture providers are not resolved
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for deco in node.decorator_list:
+                func = deco.func if isinstance(deco, ast.Call) else deco
+                if pyfacts.dotted(func).rsplit(".", 1)[-1] != "fixture":
+                    continue
+                name = node.name
+                if isinstance(deco, ast.Call):
+                    if any(kw.arg is None for kw in deco.keywords):
+                        return {"*"}
+                    alias = next((kw.value for kw in deco.keywords if kw.arg == "name"), None)
+                    if alias is not None:
+                        if not isinstance(alias, ast.Constant) or not isinstance(alias.value, (str, type(None))):
+                            return {"*"}
+                        name = alias.value or name
+                names.add(name)
+                # a test may also pass a value to a fixture that it uses
+                names.update(arg.arg for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
+    return names
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -1749,6 +1992,26 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             continue
         base = ctx.base_modules.get(m.path)
         before, after = _test_symbols(base), _test_symbols(m)
+        if own_names or _still_collected(ctx, m):
+            for qual, new in after.items():
+                if not _may_be_collected(m, new):
+                    continue
+                old = before.get(qual)
+                missing = sorted(set(new.parametrize_missing) - set(old.parametrize_missing if old else []))
+                if missing:
+                    fixtures = _parametrize_fixture_names(ctx, m)
+                    missing = [] if "*" in fixtures else [name for name in missing if name not in fixtures]
+                if missing:
+                    names = ", ".join(f"`{name}`" for name in missing)
+                    yield finding(
+                        "WC403",
+                        Severity.ERROR,
+                        m,
+                        new.line,
+                        f"test `{qual}` has parametrize names missing from its arguments: {names}",
+                        "Match the parametrized names to the test function arguments.",
+                        qual,
+                    )
         hiding = set()
         if own_names or _still_collected(ctx, m):
             for qual, new in after.items():
@@ -1826,6 +2089,10 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             ]
             # A direct module skip and a pre-existing unconditional mark do not newly skip a test.
             # Leave the comparisons of existing non-module markers, skipif and xfail unchanged.
+            if any(map(_class_switch_off, added_skips)) and (
+                _already_skipped(old) or not _may_be_collected(m, new) or _runs_in_a_subclass(ctx, m, new)
+            ):
+                added_skips = [s for s in added_skips if not _class_switch_off(s)]
             module_skip = pyfacts.PYTEST_MODULE_SKIP
             if module_skip in old.test_skips:
                 added_skips = [s for s in added_skips if not _unconditional_skip_mark(new, s)]

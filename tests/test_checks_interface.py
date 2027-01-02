@@ -1,6 +1,6 @@
 """Interface rules WC201–WC203."""
 
-from textwrap import dedent
+from textwrap import dedent, indent
 
 import pytest
 
@@ -544,6 +544,46 @@ def test_wc201_method_call_on_typed_receiver(repo):
     assert "(key, default=...)" in f.hint  # self is not shown to the caller
 
 
+@pytest.mark.parametrize(
+    ("call", "problem"),
+    [
+        ("create_user(*[1, 2, 3])", "takes at most 2 positional"),
+        ("create_user(*(1, 2, 3))", "takes at most 2 positional"),
+        ('create_user("a", "b", *["c"])', "takes at most 2 positional"),
+        ("create_user(*[])", "missing required argument `email`"),
+        ('create_user(**{"email": "a", "bad": 2})', "has no parameter `bad`"),
+        ('create_user("a", **{"email": "b"})', "got multiple values for `email`"),
+        ('create_user(*["a"], nmae="x")', "has no parameter `nmae`"),
+        ('Point(**{"x": 1, "z": 2})', "has no field `z`"),
+    ],
+)
+def test_wc201_literal_unpacking_that_cannot_bind(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'create_user(*["a", "b"])',
+        'create_user(**{"email": "a", "active": False})',
+        'create_user(**{"email": "a", "email": "b"})',
+        'create_user(*["a"], **{})',
+        "create_user(*[1, 2, 3, *args])",
+        "create_user(*[*args], *[1, 2, 3])",
+        'create_user(**{"bad": 2, **opts})',
+        'create_user(**{"bad": 2, args: 1})',
+        'create_user(**{"bad": 2, 3: 1})',
+        'create_user(**{"bad": 2}, **opts)',
+        "create_user(*{1, 2, 3})",
+    ],
+)
+def test_wc201_silent_for_literal_unpacking_that_may_bind(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_keyword_typo_gets_suggestion(repo):
     repo.write(_append("app/api.py", "def again():\n    return create_user('a', nmae='x')\n"))
     (f,) = findings_for(repo.check(), "WC201")
@@ -623,6 +663,28 @@ def test_wc201_super_init(repo, bases, call, problem):
     (f,) = findings_for(repo.check(), "WC201")
     assert problem in f.message, f
     assert "Signature:" in f.hint and "app/child.py" in f.hint
+
+
+@pytest.mark.parametrize("allocator", ["", "    def __new__(cls, token):\n        return object.__new__(cls)\n\n"])
+@pytest.mark.parametrize("argument", ["", '"a"'])
+def test_wc201_super_init_with_custom_allocator(repo, allocator, argument):
+    code = (
+        f"class Base:\n{allocator}"
+        "    def __init__(self, name):\n"
+        "        self.name = name\n\n\n"
+        "class Child(Base):\n"
+        "    def __init__(self):\n"
+        f"        super().__init__({argument})\n\n\n"
+        "Child()\n"
+    )
+    repo.write({"app/child.py": code})
+    findings = findings_for(repo.check(), "WC201")
+    if argument:
+        assert findings == []
+    else:
+        (finding,) = findings
+        assert code.splitlines()[finding.line - 1].strip() == "super().__init__()"
+        assert "missing required argument `name`" in finding.message
 
 
 @pytest.mark.parametrize(
@@ -1101,6 +1163,49 @@ def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
         }
     )
     assert findings_for(repo.check(), "WC201") == []
+
+
+@pytest.mark.parametrize(
+    ("stmt", "expected"),
+    [
+        ('raise "the cart is empty"', "'the cart is empty'"),
+        ('raise f"bad {x}"', "f'bad {x}'"),
+        ("raise 42", "42"),
+        ('raise b"err"', "b'err'"),
+        ("raise None", "None"),
+        ("raise True", "True"),
+    ],
+)
+def test_wc201_raise_literal(repo, stmt, expected):
+    repo.write({"app/m.py": f"def f(x):\n    {stmt}\n"})
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("app/m.py", 2, "raise")
+    assert f"`raise` uses literal `{expected}`" in hit.message
+    assert "BaseException" in hit.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "try:\n        x()\n    except ValueError:\n        raise",
+        'raise ValueError("msg")',
+        'raise ValueError("msg") from None',
+        "raise err",
+        "raise make_err()",
+        "class CustomError(Exception):\n        pass\n    raise CustomError",
+    ],
+    ids=["bare-reraise", "value-error", "from-none", "variable", "call", "subclass"],
+)
+def test_wc201_raise_literal_near_misses_stay_silent(repo, body):
+    repo.write({"app/m.py": f"def f(x, err, make_err):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_raise_literal_alone(repo):
+    existing = 'def f():\n    raise "old"\n'
+    repo.write({"app/m.py": existing}).commit()
+    repo.write({"app/m.py": existing + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
 
 
 # WC202 ------------------------------------------------------------------------------
@@ -2188,6 +2293,94 @@ def test_wc201_correct_replace_calls_are_silent(repo, body):
     assert not findings_for(repo.check(), "WC201")
 
 
+_CLI = (
+    "def main():\n    return 1\n\n\ndef admin():\n    return 2\n\n\nclass App:\n    def run(self):\n        return 3\n"
+)
+
+
+def _installed(tmp_path, entries: str, cli: str = _CLI) -> Repo:
+    manifest = f'[project]\nname = "shop"\nversion = "1"\n\n{entries}'
+    return Repo(tmp_path).write({"app/__init__.py": "", "app/cli.py": cli, "pyproject.toml": manifest}).commit()
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "project.scripts",
+        "project.gui-scripts",
+        'project.entry-points."shop.plugins"',
+        "project.entry-points.pytest11",
+        "tool.poetry.scripts",
+    ],
+)
+@pytest.mark.parametrize("target", ["app.cli:main", "app.cli:main [fast]", "app.cli : main"])
+def test_wc203_entry_point_of_a_deleted_function(tmp_path, table, target):
+    repo = _installed(tmp_path, f'[{table}]\nadmin = "app.cli:admin"\nshop = "{target}"\n')
+    repo.write({"app/cli.py": _CLI.replace("def main():\n    return 1\n\n\n", "")})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.symbol) == ("pyproject.toml", 7, "app.cli.main") and f.severity == "error"
+    assert "`shop`" in f.message and "removes" in f.message
+
+
+def test_wc203_entry_point_of_a_renamed_function_names_the_new_one(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:main"\n')
+    repo.write({"app/cli.py": _CLI.replace("def main", "def start")})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert "renamed to `start`" in f.message and "`app.cli:start`" in f.hint
+
+
+def test_wc203_entry_point_of_a_deleted_class(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:App.run"\n')
+    repo.write({"app/cli.py": _CLI.split("class App")[0]})
+    assert [f.symbol for f in findings_for(repo.check(), "WC203")] == ["app.cli.App"]
+
+
+def test_wc203_two_entry_points_of_one_deleted_function_have_their_own_lines(tmp_path):
+    entries = '[project.scripts]\na = "app.cli:main"\n\n[project.entry-points.shop]\nb = "app.cli:main"\n'
+    repo = _installed(tmp_path, entries)
+    repo.write({"app/cli.py": _CLI.replace("def main", "def _gone").replace("return 1", "return 9")})
+    assert [f.line for f in findings_for(repo.check(), "WC203")] == [6, 9]
+
+
+def test_wc203_entry_point_staged(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:main"\n')
+    repo.write({"app/cli.py": "X = 1\n"}).git("add", "-A")
+    assert [f.symbol for f in findings_for(repo.check(staged=True), "WC203")] == ["app.cli.main"]
+
+
+@pytest.mark.parametrize(
+    "entry, cli",
+    [
+        ('shop = "app.cli:main"', _CLI + "\n\ndef extra():\n    return 4\n"),  # still there
+        ('shop = "app.cli:main"', "from app.start import main\n"),  # moved, and still importable from here
+        ('shop = "app.cli:main"', "def __getattr__(name):\n    return print\n"),
+        ('shop = "click.cli:main"', "X = 1\n"),  # not in this project
+        ('# shop = "app.cli:main"', "X = 1\n"),
+        ('shop = "app.cli:main"  # wirecheck: ignore[WC203]', "X = 1\n"),
+    ],
+)
+def test_wc203_silent_for_an_entry_point_that_works_or_is_not_ours(tmp_path, entry, cli):
+    repo = _installed(tmp_path, f"[project.scripts]\n{entry}\n")
+    repo.write({"app/start.py": "def main():\n    return 1\n", "app/cli.py": cli})
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_silent_for_an_entry_point_renamed_in_both_places(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:main"\n')
+    manifest = (repo.root / "pyproject.toml").read_text(encoding="utf-8")
+    repo.write({"app/cli.py": _CLI.replace("def main", "def start")})
+    repo.write({"pyproject.toml": manifest.replace("cli:main", "cli:start")})
+    assert not {"WC101", "WC203"} & set(repo.rules())
+
+
+def test_wc203_leaves_a_new_target_to_wc101(tmp_path):
+    repo = _installed(tmp_path, '[project.scripts]\nshop = "app.cli:admin"\n')
+    manifest = (repo.root / "pyproject.toml").read_text(encoding="utf-8")
+    repo.write({"app/cli.py": _CLI.replace("def main():\n    return 1\n\n\n", "")})
+    repo.write({"pyproject.toml": manifest.replace("cli:admin", "cli:main")})
+    assert [f.rule for f in repo.check().findings if f.rule in ("WC101", "WC203")] == ["WC101"]
+
+
 def _started_project(repo, config: str, text: str) -> None:
     files = {"app/worker.py": "def main():\n    pass\n", "scripts/release.py": "print(1)\n", config: text}
     repo.write(files).commit("programs")
@@ -3202,3 +3395,209 @@ def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, 
 )
 def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
     assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)
+
+
+def _for_loop_findings(tmp_path, caller: str, defs: str | None = None) -> list:
+    if defs is None:
+        defs = (
+            "async def rows():\n    yield 1\n\n\n"
+            "def load():\n    return [1]\n\n\n"
+            "def pair():\n    return (1, 2)\n\n\n"
+            "def mapping():\n    return {'a': 1}\n\n\n"
+            "def text():\n    return 'abc'\n"
+        )
+    r = Repo(tmp_path / "for-loops")
+    r.write({"app/__init__.py": "", "app/data.py": defs, "app/use.py": ""})
+    r.commit("base")
+    r.write({"app/use.py": caller})
+    return findings_for(r.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("caller", "expected"),
+    [
+        ("from app.data import rows\nasync def f():\n    for r in rows():\n        print(r)\n", "async for"),
+        ("from app.data import rows\nasync def f():\n    return [r for r in rows()]\n", "async for"),
+        ("from app.data import load\nasync def f():\n    async for x in load():\n        print(x)\n", "use `for`"),
+        ("from app.data import pair\nasync def f():\n    return [x async for x in pair()]\n", "use `for`"),
+        (
+            "from app.data import mapping\nasync def f():\n    async for k in mapping():\n        print(k)\n",
+            "use `for`",
+        ),
+        ("from app.data import text\nasync def f():\n    async for ch in text():\n        print(ch)\n", "use `for`"),
+    ],
+)
+def test_wc201_for_and_async_for_mismatch(tmp_path, caller, expected):
+    (f,) = _for_loop_findings(tmp_path, caller)
+    assert f.path == "app/use.py"
+    assert expected in f.message
+    assert "app/data.py:" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("defs", "caller"),
+    [
+        (None, "from app.data import rows\nasync def f():\n    async for r in rows():\n        print(r)\n"),
+        (None, "from app.data import load\nasync def f():\n    for x in load():\n        print(x)\n"),
+        (None, "from app.data import rows\nasync def f():\n    return [r async for r in rows()]\n"),
+        (
+            "def wrap(fn):\n    return fn\n\n\n@wrap\nasync def rows():\n    yield 1\n",
+            "from app.data import rows\nfor r in rows():\n    print(r)\n",
+        ),
+        (
+            "def wrap(fn):\n    return fn\n\n\n@wrap\ndef load():\n    return [1]\n",
+            "from app.data import load\nasync def f():\n    async for x in load():\n        print(x)\n",
+        ),
+        (
+            "def load(src):\n    return src\n",
+            "from app.data import load\nasync def f(src):\n    async for x in load(src):\n        print(x)\n",
+        ),
+        (
+            "async def rows():\n    yield 1\n",
+            "from app.data import rows\ndef f(rows):\n    for r in rows():\n        print(r)\n",
+        ),
+        (
+            "async def rows():\n    yield 1\n",
+            "from app.data import rows\ntry:\n    for r in rows():\n        pass\nexcept TypeError:\n    pass\n",
+        ),
+    ],
+    ids=[
+        "correct-async-for",
+        "correct-for",
+        "correct-async-comp",
+        "decorated-async-gen",
+        "decorated-sync-fn",
+        "unknown-return",
+        "shadowed-param",
+        "caught-type-error",
+    ],
+)
+def test_wc201_for_and_async_for_near_misses_stay_silent(tmp_path, defs, caller):
+    assert not _for_loop_findings(tmp_path, caller, defs)
+
+
+_CART = """
+class Cart:
+    def total(self):
+        return 1
+
+    def other(self):
+        return 2
+
+    @staticmethod
+    def count():
+        return 0
+
+    @classmethod
+    def size(cls):
+        return 0
+
+    @property
+    def price(self):
+        return 3
+"""
+
+
+def _uncalled_findings(tmp_path, body, cart=_CART, extra=None):
+    repo = Repo(tmp_path).write({"cart.py": cart, **(extra or {})}).commit()
+    repo.write({"use.py": "from cart import Cart\n\n\ndef use(cart: Cart):\n" + indent(body, "    ")})
+    return findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("body", "effect"),
+    [
+        ("if cart.total:\n    pass", "always true"),
+        ("if cart:\n    pass\nelif cart.count:\n    pass", "always true"),
+        ("while cart.size:\n    pass", "always true"),
+        ("return cart.total > 3", "raises TypeError"),
+        ("return -1.5 <= cart.total", "raises TypeError"),
+        ("return 0 < cart.total < 10", "raises TypeError"),
+        ('return cart.total == "ten"', "always False"),
+    ],
+)
+def test_wc201_method_used_without_calling_it(tmp_path, body, effect):
+    (f,) = _uncalled_findings(tmp_path, body)
+    assert "is a method that is not called" in f.message and effect in f.message
+    assert "Call it" in f.hint and "cart.py:" in f.hint
+
+
+def test_wc201_method_of_self_used_without_calling_it(tmp_path):
+    cart = _CART + "\n    def check(self):\n        if self.total:\n            pass\n"
+    repo = Repo(tmp_path).commit()
+    repo.write({"cart.py": cart})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f.symbol == "cart.Cart.total"
+
+
+def test_wc201_method_passed_stored_or_called_is_silent(tmp_path):
+    body = """
+    if cart.total() > 3 or cart.price > 3:
+        pass
+    if cart.price:
+        pass
+    if cart.total is not None:
+        pass
+    if not callable(cart.total):
+        pass
+    sorted([cart], key=cart.total)
+    saved = cart.total
+    same = cart.total == cart.other
+    different = cart.total != 3
+    missing = cart.total == None
+    return cart.total
+    """
+    assert not _uncalled_findings(tmp_path, dedent(body).lstrip())
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "class Sub(Cart):\n    total = 5",
+        "class Sub(Cart):\n    @property\n    def total(self):\n        return 5",
+        "class Sub(Cart):\n    def __init__(self):\n        self.total = 5",
+        "def fill(cart):\n    cart.total = 5",
+    ],
+    ids=["subclass-attribute", "subclass-property", "subclass-instance-attribute", "assigned-from-outside"],
+)
+def test_wc201_method_that_may_be_something_else_is_silent(tmp_path, addition):
+    assert not _uncalled_findings(tmp_path, "if cart.total:\n    pass", cart=f"{_CART}\n\n{addition}\n")
+
+
+@pytest.mark.parametrize(
+    "cart",
+    [
+        "class Cart:\n    @cached\n    def total(self):\n        return 1",
+        "class Cart:\n    def __getattr__(self, name):\n        return 1\n\n    def total(self):\n        return 1",
+        "from vendor import Base\n\nclass Cart(Base):\n    def total(self):\n        return 1",
+        "class Base:\n    def __init__(self):\n        self.total = 5\n\n"
+        "class Cart(Base):\n    def total(self):\n        return 1",
+        "from typing import Protocol\n\nclass Cart(Protocol):\n    def total(self): ...",
+    ],
+    ids=["decorator", "dynamic-class", "unknown-base", "attribute-of-a-base", "protocol"],
+)
+def test_wc201_method_of_an_uncertain_class_is_silent(tmp_path, cart):
+    assert not _uncalled_findings(tmp_path, "if cart.total:\n    pass", cart=cart + "\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'if hasattr(cart, "total") and cart.total:\n    pass\nif cart.total:\n    pass',
+        "with pytest.raises(TypeError):\n    cart.total > 3",
+    ],
+    ids=["probed", "expected-error"],
+)
+def test_wc201_uncalled_method_on_purpose_is_silent(tmp_path, body):
+    assert not _uncalled_findings(tmp_path, body)
+
+
+@pytest.mark.parametrize("target", ['"cart.Cart.total"', 'Cart, "total"'])
+def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
+    test = (
+        "from cart import Cart\n\n\ndef test_total(monkeypatch):\n"
+        f"    monkeypatch.setattr({target}, 5)\n    cart = Cart()\n    assert cart.total == 5\n"
+    )
+    repo = Repo(tmp_path).write({"cart.py": _CART}).commit()
+    repo.write({"tests/test_cart.py": test})
+    assert not findings_for(repo.check(), "WC201")

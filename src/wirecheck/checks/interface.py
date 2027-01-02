@@ -8,6 +8,7 @@ import builtins
 import io
 import re
 import tokenize
+import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -30,11 +31,13 @@ from ..pyfacts import (
     _walk_own,
     annotation_type,
     dotted,
+    excerpt,
     local_types,
     normalise_data_path,
 )
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
+from .existence import _script_entry_line, defined_in_any_copy
 from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
@@ -100,8 +103,8 @@ def _module_lambda_target(idx: ProjectIndex, m: Module, name: str, call: CallSit
     return Target(name, spec, False, "call", sym, f"{m.name}.{name}")
 
 
-def _class_target(idx: ProjectIndex, ref: Ref) -> Target | None:
-    got = idx.constructor_spec(ref.fq)
+def _class_target(idx: ProjectIndex, ref: Ref, *, direct_init: bool = False) -> Target | None:
+    got = idx.constructor_spec(ref.fq, direct_init=direct_init)
     if got is None:
         return None
     spec, mode = got
@@ -172,7 +175,7 @@ def _super_method_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Tar
 
 
 def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
-    """What `super().__init__(...)` runs, when the one base class and its constructor are known."""
+    """What `super().__init__(...)` runs, when the one base class and its initializer are known."""
     name = acc.type_expr.removeprefix("@super:")
     init = m.symbols.get(f"{name}.__init__")
     if init is None or not init.line <= acc.line <= init.end_line:
@@ -181,7 +184,7 @@ def _super_init_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Targe
     if base is None or not _super_search_known(idx, base, "__init__"):
         return None
     mod, info = idx.class_info(base)  # type: ignore[misc]
-    target = _class_target(idx, Ref("class", base, mod.name, info.name))
+    target = _class_target(idx, Ref("class", base, mod.name, info.name), direct_init=True)
     return replace(target, label=f"{target.label}.__init__") if target is not None else None
 
 
@@ -397,11 +400,124 @@ def _awaits_plain_value(idx: ProjectIndex, m: Module, call: CallSite, target: Ta
     )
 
 
+def _loop_callee(expr: ast.expr) -> str | None:
+    """Dotted name of a simple direct call `f(...)` / `mod.f(...)`, or None."""
+    if not isinstance(expr, ast.Call):
+        return None
+    name = _dotted(expr.func)
+    return name or None
+
+
+def _visit_for_loops(
+    ctx: CheckContext,
+    m: Module,
+    node: ast.AST,
+    local_bound: frozenset[str],
+    tried: bool,
+) -> Iterator[Finding]:
+    idx = ctx.index
+    if isinstance(node, (ast.Try, ast.TryStar)) and any(
+        isinstance(h.type, ast.Name) and h.type.id in {"TypeError", "Exception", "BaseException"} for h in node.handlers
+    ):
+        for stmt in node.body:
+            yield from _visit_for_loops(ctx, m, stmt, local_bound, True)
+        for other in (*node.handlers, *node.orelse, *node.finalbody):
+            yield from _visit_for_loops(ctx, m, other, local_bound, tried)
+        return
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        params = {a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if node.args.vararg:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.add(node.args.kwarg.arg)
+        body_bound = set(params)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in _walk_own(node.body):
+                if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
+                    body_bound.add(sub.id)
+                elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    body_bound.add(sub.name)
+        next_bound = local_bound | body_bound
+        for child in ast.iter_child_nodes(node):
+            if child in getattr(node, "decorator_list", ()) or child in getattr(node.args, "defaults", ()):
+                yield from _visit_for_loops(ctx, m, child, local_bound, tried)
+            else:
+                yield from _visit_for_loops(ctx, m, child, next_bound, tried)
+        return
+
+    loop_info: tuple[bool, ast.expr, int] | None = None
+    if isinstance(node, ast.For):
+        loop_info = (False, node.iter, node.lineno)
+    elif isinstance(node, ast.AsyncFor):
+        loop_info = (True, node.iter, node.lineno)
+    elif isinstance(node, ast.comprehension):
+        loop_info = (bool(node.is_async), node.iter, node.iter.lineno)
+
+    if loop_info is not None and not tried:
+        is_async_loop, iter_expr, line = loop_info
+        if ctx.is_new_line(m, line):
+            callee = _loop_callee(iter_expr)
+            if callee is not None and callee.split(".", 1)[0] not in local_bound:
+                target = resolve_name_call(idx, m, callee)
+                sym = target.sym if target is not None else None
+                if (
+                    target is not None
+                    and sym is not None
+                    and sym.kind == "function"
+                    and not sym.decorators
+                    and sym.name not in idx.foreign_attr_stores
+                ):
+                    where = f"{sym.path}:{sym.line}"
+                    if not is_async_loop and sym.is_generator and sym.call_result == "async generator":
+                        yield finding(
+                            "WC201",
+                            Severity.ERROR,
+                            m,
+                            line,
+                            f"`{target.label}(...)` is an async generator; use `async for` instead of `for`",
+                            f"Defined at {where}. Change this loop to `async for` (inside an `async def`).",
+                            target.fq,
+                        )
+                    elif is_async_loop and not sym.is_generator and sym.returns_plain_value:
+                        yield finding(
+                            "WC201",
+                            Severity.ERROR,
+                            m,
+                            line,
+                            f"`{target.label}(...)` returns a plain value, not an async iterable; "
+                            "use `for` instead of `async for`",
+                            f"Defined at {where}. Change this loop to `for`.",
+                            target.fq,
+                        )
+
+    for child in ast.iter_child_nodes(node):
+        yield from _visit_for_loops(ctx, m, child, local_bound, tried)
+
+
+def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `for` over an async generator, or `async for` over a plain sync function (and comprehensions)."""
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.parse_error or m.is_test or m.has_star_import or _uses_module_registry(m):
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if source is None:
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        yield from _visit_for_loops(ctx, m, tree, frozenset(), False)
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: calls to modules, calls with incompatible arguments, or `await` on a plain function."""
+    """WC201: calls to modules, calls with incompatible arguments, `await` on a plain function,
+    `for`/`async for` on the wrong kind of function, or a method that is tested without calling it."""
     yield from _none_result_misuses(ctx)
     yield from _unawaited_calls(ctx)
+    yield from _uncalled_methods(ctx)
     yield from methods_without_self(ctx)
+    yield from _bad_for_loops(ctx)
     for m in ctx.changed_modules():
         yield from _calls_to_modules(ctx, m)
         for call, target in _call_targets(ctx, m):
@@ -1172,6 +1288,8 @@ def _property_calls(ctx: CheckContext) -> Iterator[Finding]:
 
 
 _METHOD_KINDS = ("instance", "static", "class")
+# `MemberAccess.value_use` kinds that test a value, which a method object never answers.
+_TEST_USES = ("if", "while", "<", "<=", ">", ">=", "==")
 
 
 def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
@@ -1262,7 +1380,7 @@ def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
                     key = (previous.receiver, previous.attr, previous.value_use[0])
                     old_types.setdefault(key, set()).add(previous.type_expr)
         for acc in m.member_accesses:
-            if acc.attr not in names or not acc.value_use:
+            if acc.attr not in names or not acc.value_use or acc.value_use[0] in _TEST_USES:
                 continue
             kind, start, end = acc.value_use
             if ctx.changes.touches(m.path, start, end):
@@ -1328,6 +1446,56 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
         f"{fix} New signature: {signature_hint(target.label, _display_spec(target), new_sym)}",
         target.fq,
     )
+
+
+def _uncalled_methods(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a new condition or comparison that uses a method without calling it."""
+    idx = ctx.index
+    patched: set[str] | None = None
+    for m in ctx.changed_modules():
+        for acc in m.member_accesses:
+            if not acc.value_use or acc.value_use[0] not in _TEST_USES or not ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            # "" is nobody's member, so only a fully known class and ancestry answers False.
+            if cls is None or acc.via_property or idx.class_has_member(cls, "") is not False:
+                continue
+            owner = _known_dispatch_owner(idx, cls, acc.attr, _METHOD_KINDS)
+            if owner is None or acc.attr in idx.foreign_attr_stores:
+                continue
+            infos = [idx.class_info(fq)[1] for fq in (cls, *_ancestors(idx, cls))]  # type: ignore[index]
+            # `self.x = ...` in a base hides the method, and a Protocol's implementation may use a plain attribute.
+            if any(
+                acc.attr in info.instance_attrs or any(b.split("[")[0].endswith("Protocol") for b in info.bases)
+                for info in infos
+            ):
+                continue
+            if patched is None:
+                patched = {p.target.rsplit(".", 1)[-1] for mod in idx.every_module() for p in mod.patch_targets}
+            o_mod, info = idx.class_info(owner)  # type: ignore[misc]
+            sym = o_mod.symbols.get(f"{info.name}.{acc.attr}")
+            # A test may patch it by a dotted string, which `patch_targets` does not keep for `monkeypatch`.
+            if acc.attr in patched or (m.is_test and acc.attr in m.string_refs):
+                continue
+            if sym is None or sym.decorators not in ([], ["classmethod"], ["staticmethod"]):
+                continue
+            op = acc.value_use[0]
+            if op in ("if", "while"):
+                effect = f"the `{op}` condition is always true"
+            elif op == "==":
+                effect = "`==` is always False"
+            else:
+                effect = f"`{op}` raises TypeError"
+            spec = bound_spec(sym.params, "staticmethod" not in sym.decorators)
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}.{acc.attr}` is a method that is not called, so {effect}",
+                f"Call it. Signature: {signature_hint(sym.qualname, spec, sym)}",
+                f"{owner}.{acc.attr}",
+            )
 
 
 def _unawaited_calls(ctx: CheckContext) -> Iterator[Finding]:
@@ -1942,6 +2110,7 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
         }
         if removed:
             gone[m.name] = removed
+    yield from _dangling_entry_points(ctx, gone)
     moved = _moved_modules(ctx)
     if not gone and not moved:
         return
@@ -2186,6 +2355,65 @@ def _still_started(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+def _entry_points(text: str) -> dict[tuple[str, str], str]:
+    """{(table, command): target} for everything `pyproject.toml` installs as a command, a GUI command or a plugin."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+    project = data.get("project")
+    poetry = data.get("tool", {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+    tables = {}
+    if isinstance(project, dict):
+        tables = {f"project.{key}": project.get(key) for key in ("scripts", "gui-scripts")}
+        groups = project.get("entry-points")
+        if isinstance(groups, dict):
+            tables.update({f"project.entry-points.{group}": values for group, values in groups.items()})
+    if isinstance(poetry, dict):
+        tables["tool.poetry.scripts"] = poetry.get("scripts")
+    return {
+        (table, name): target
+        for table, values in tables.items()
+        if isinstance(values, dict)
+        for name, target in values.items()
+        if isinstance(target, str)
+    }
+
+
+def _dangling_entry_points(ctx: CheckContext, gone: dict[str, dict[str, str]]) -> Iterator[Finding]:
+    """An entry point in `pyproject.toml` whose function the change removes, while its module stays."""
+    if not gone:
+        return
+    for rel in ctx.index.text_files:
+        if PurePosixPath(rel).name != "pyproject.toml" or ctx.is_test_data(rel):
+            continue
+        lines = _config_lines(ctx.index, rel)
+        before = _entry_points(ctx.changes.base_sources.get(rel) or "")
+        for entry, value in _entry_points("\n".join(lines)).items():
+            if before.get(entry, value) != value:
+                continue  # a target that this change wrote: WC101
+            # `app.cli:main`, `app.cli:App.run` (the class is what the module has to define), `app.cli:main [extra]`
+            module, _, attr = value.partition("[")[0].partition(":")
+            module, name = module.strip(), attr.strip().split(".")[0]
+            if name not in gone.get(module, {}) or defined_in_any_copy(ctx, module, name):
+                continue
+            line = _script_entry_line(lines, entry, value, _entry_points)
+            ignore = _SUPPRESS_RE.search(lines[line - 1])
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            new = gone[module][name]
+            yield finding(
+                "WC203",
+                Severity.ERROR,
+                rel,
+                line,
+                f"`{entry[1]}` still starts `{module}:{name}`, which this change "
+                + (f"renamed to `{new}`" if new else "removes"),
+                f"Change it to `{module}:{new}` here." if new else f"Remove this entry, or keep `{name}`.",
+                f"{module}.{name}",
+            )
+
+
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:
     if new_name:
         msg = f"uses `{module}.{name}`, which this change renamed to `{new_name}`"
@@ -2197,7 +2425,7 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
 
 
 def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    """WC201: `raise` with a literal, or `raise`/`except` with a project class that does not inherit from `BaseException`."""
     known: dict[str, bool] = {}  # class -> it is certainly no exception
     for m in ctx.changed_modules():
         source = _read_text(ctx, m.path, encoding="utf-8-sig")
@@ -2211,6 +2439,18 @@ def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Raise) and node.exc is not None:
                 if not ctx.is_new_line(m, node.lineno):
+                    continue
+                if isinstance(node.exc, (ast.Constant, ast.JoinedStr)):
+                    shown = excerpt(ast.unparse(node.exc))
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        node.lineno,
+                        f"`raise` uses literal `{shown}`, which is not an exception",
+                        "Raise an exception instance (a subclass of `BaseException`), such as `raise ValueError(...)`.",
+                        "raise",
+                    )
                     continue
                 target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
                 yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)

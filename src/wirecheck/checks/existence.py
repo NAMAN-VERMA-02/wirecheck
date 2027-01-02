@@ -403,6 +403,11 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
+def _generated_submodule(ctx: CheckContext, target: Module, name: str) -> bool:
+    """`name` is a file in the package `target` that git ignores, such as `thing_pb2`, so it is made by a tool."""
+    return target.is_package and ctx.index.is_ignored(_candidate_paths(ctx, f"{target.name}.{name}"))
+
+
 def _top_level_import_graph(
     ctx: CheckContext,
 ) -> dict[str, list[tuple[str, str | None, int]]]:
@@ -576,6 +581,8 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     continue  # another package of the same name defines it (monorepos)
                 if target.is_package and ctx.deps.is_external(imp.module.split(".")[0]):
                     continue  # a namespace shared with an installed library, e.g. `opentelemetry`
+                if _generated_submodule(ctx, target, imp.name):
+                    continue
                 hint = did_you_mean(imp.name, _public_names(target))
                 yield finding(
                     "WC101",
@@ -633,7 +640,7 @@ def _script_entries(text: str) -> dict[tuple[str, str], str]:
     return entries
 
 
-def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> int:
+def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str, read=_script_entries) -> int:
     """Locate a simple entry in its table, not another entry with the same value."""
     header = ""
     for number, raw in enumerate(lines, 1):
@@ -643,7 +650,7 @@ def _script_entry_line(lines: list[str], entry: tuple[str, str], value: str) -> 
         if "=" not in raw or stripped.startswith("#") or (value not in raw and "\\" not in raw):
             continue
         try:
-            if _script_entries(f"{header}\n{raw}").get(entry) == value:
+            if read(f"{header}\n{raw}").get(entry) == value:
                 return number
         except tomllib.TOMLDecodeError:
             continue
@@ -1200,7 +1207,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
         optional_names = {(imp.module, imp.name) for imp in m.imports if imp.in_try and not imp.level}
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
-            if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
+            if imp.level or not imp.module or imp.in_try or imp.env_checked or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
             if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
@@ -1355,6 +1362,8 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # in a file next to this one, in another package, or in one we cannot read (`app/fast.pyx`)
             if ctx.deps.is_external(target.name.split(".")[0]):
                 continue  # the name may refer to a third-party library rather than this module
+            if _generated_submodule(ctx, target, ref.attr):
+                continue
             reported.add((ref.base, ref.attr))
             yield finding(
                 "WC103",
@@ -1395,6 +1404,12 @@ def _has_snakemake_file(ctx: CheckContext) -> bool:
     return any(PurePosixPath(p).name == "Snakefile" or p.endswith(".smk") for p in paths)
 
 
+def _is_jupyter_or_ipython_config(m: Module) -> bool:
+    """Whether the file is a Jupyter or IPython config file."""
+    name = PurePosixPath(m.path).name
+    return name == "ipython_config.py" or fnmatch(name, "jupyter_*_config.py")
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
@@ -1420,6 +1435,8 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                     has_snakemake_file = _has_snakemake_file(ctx)
                 if has_snakemake_file:
                     continue
+            if use.name == "get_config" and _is_jupyter_or_ipython_config(m):
+                continue
             reported.add(use.name)
             if isinstance(use, HiddenUse):
                 yield finding(
@@ -1651,6 +1668,20 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
             cls = idx.super_class(m, acc.type_expr[7:]) if after_super else idx.resolve_type(m, acc.type_expr)
             if cls is None or (cls, acc.attr) in reported or acc.attr in foreign:
                 continue
+            if acc.via_property:
+                owner_name, prop_name = acc.via_property.split(".", 1)
+                owner_fq = f"{m.name}.{owner_name}"
+                if any(
+                    prop_name in d_info.methods
+                    or prop_name in d_info.class_attrs
+                    or prop_name in d_info.instance_attrs
+                    or prop_name in d_info.attr_types
+                    or prop_name in d_info.property_types
+                    or prop_name in d_info.fields
+                    for d in idx.descendants(owner_fq)
+                    if (found := idx.class_info(d)) is not None and (d_info := found[1]) is not None
+                ):
+                    continue  # a subclass may override the property with another type
             if idx.class_has_member(cls, acc.attr) is not False:
                 continue
             # `super()` never looks in a subclass, so there the name of an override proves nothing.
@@ -1660,6 +1691,32 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        for acc in m.subscript_uses:
+            cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
+            if cls is None or (cls, acc.attr) in reported:
+                continue
+            if acc.attr in idx.foreign_attr_stores or idx.is_mixin(cls):
+                continue
+            if idx.class_has_member(cls, acc.attr) is not False:
+                continue  # defined, inherited, or unknowable: a decorator, `__new__`, an external base
+            if any(idx.class_has_member(d, acc.attr) is not False for d in idx.descendants(cls)):
+                continue  # a subclass may supply it
+            owner, info = idx.class_info(cls)  # type: ignore[misc]
+            if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+                continue  # a protocol stands for the real class, which may have the method
+            if acc.attr in owner.string_refs | m.string_refs:
+                continue  # `setattr(Box, "__getitem__", ...)`
+            reported.add((cls, acc.attr))
+            name = cls.rsplit(".", 1)[-1]
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}[...]` fails: `{name}` defines no `{acc.attr}`",
+                f"Add `{acc.attr}` to `{name}`, or do not index it.",
+                f"{cls}.{acc.attr}",
+            )
         for acc in m.member_stores:
             if not ctx.is_new_line(m, acc.line):
                 continue

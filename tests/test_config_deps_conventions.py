@@ -10,7 +10,7 @@ from helpers_repo import Repo, findings_for
 from wirecheck import cli
 from wirecheck.config import ALL_RULES, DEFAULT_OFF, DEFAULT_SEVERITY, RULE_DOCS, Config, load_config
 from wirecheck.conventions import CAMEL, PASCAL, SNAKE, UPPER, find_hubs, mine, naming_style
-from wirecheck.deps import DependencyOracle, declared_distributions, normalise
+from wirecheck.deps import DependencyOracle, declared_at, declared_distributions, normalise
 from wirecheck.index import build_index
 from wirecheck.model import Severity
 
@@ -1147,6 +1147,112 @@ def test_conda_dependencies_key_with_comment_is_declared(tmp_path):
     assert "conda-forge" not in names
 
 
+@pytest.mark.parametrize(
+    ("path", "text", "expected"),
+    [
+        ("Dockerfile", "RUN pip install orjson\n", {"orjson"}),
+        ("Dockerfile.dev", 'RUN uv pip install "Some_Pkg[cli]>=1,<2" other.pkg==2\n', {"some-pkg", "other-pkg"}),
+        (".github/workflows/ci.yml", "steps:\n  - run: pip install some_pkg\n", {"some-pkg"}),
+        (
+            ".github/workflows/test.yml",
+            "- run: |\n    uv pip install first\n    pip install second\n",
+            {"first", "second"},
+        ),
+        ("Makefile", "setup:\n\t@uv pip install some-pkg\n", {"some-pkg"}),
+        ("Dockerfile", "RUN pip install first \\\n second && echo ignored\n", {"first", "second"}),
+        ("Dockerfile", "RUN pip install first --unknown maybe\n", {"first"}),
+        (".github/workflows/folded.yml", "- run: >\n    uv pip install\n    third\n", {"third"}),
+    ],
+)
+def test_install_commands_declare_packages(tmp_path, path, text, expected):
+    write(tmp_path, {path: text})
+    assert declared_distributions(tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "--no-cache-dir --upgrade --index-url https://example.invalid --trusted-host mirror --target dest",
+        "-r deps.in --requirement=other.in -c pins -e local --find-links links",
+        "--report report.json --cert ca.pem --log build.log --extra-index-url=https://example.invalid",
+        "local.tar pkg.tgz local.tar.bz2 pkg.tar.xz -rdeps.in -Uq --system --no-deps",
+        ". ../pkg /tmp/pkg sub/local local.whl https://example.invalid/pkg git+https://example.invalid/repo",
+        "$PKG ${{ matrix.package }} $(PACKAGES) prefix-$VERSION",
+    ],
+)
+def test_install_commands_skip_non_packages(tmp_path, args):
+    write(tmp_path, {"Dockerfile": f"RUN pip install {args} literal_pkg # not_this\n", "deps.in": "indirect\n"})
+    assert declared_distributions(tmp_path) == {"literal-pkg"}
+
+
+def test_install_commands_ignore_near_misses(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "Dockerfile": (
+                    "# RUN pip install comment\nRUN echo pip install echo_arg\nRUN pip uninstall removed\n"
+                    "RUN python -m pip install indirect\nRUN pip install 'unfinished\n"
+                    "RUN pip install local_name @ file:///srv/path\n"
+                ),
+                "Makefile": "EXAMPLE = pip install variable\ncheck:\n\techo 'pip install quoted'\n",
+                ".github/workflows/test.yml": "name: pip install title\n- run: echo pip install echoed\n",
+                ".github/workflows/test.yaml": "run: pip install wrong_extension\n",
+                ".github/workflows/folded.yml": "run: >\n  echo\n  pip install text\n",
+                ".github/workflows/sub/test.yml": "run: pip install nested\n",
+                "docs/Dockerfile": "RUN pip install example\n",
+                "Makefile.dev": "setup:\n\tpip install other\n",
+            },
+        )
+        .commit()
+    )
+    assert not declared_distributions(tmp_path)
+    assert not declared_at(repo.root, "HEAD")
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_install_commands_wc102_and_revision(tmp_path, staged):
+    installs = {
+        "Dockerfile.ci": "RUN pip install docker_fake_pkg\n",
+        ".github/workflows/setup.yml": "run: uv pip install workflow_fake_pkg\n",
+        "Makefile": "setup:\n\tpip install make_fake_pkg\n",
+    }
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/a.py": "", **installs}).commit()
+    repo.write(
+        {
+            "app/a.py": "import docker_fake_pkg\nimport workflow_fake_pkg\nimport make_fake_pkg\nimport missing_fake_pkg\n"
+        }
+    )
+    repo.git("add", "-A")
+    if staged:
+        repo.delete(*installs)
+    (finding,) = findings_for(repo.check(staged=staged), "WC102")
+    assert finding.symbol == "missing_fake_pkg"
+    assert declared_at(tmp_path, "HEAD") == {"docker-fake-pkg", "workflow-fake-pkg", "make-fake-pkg"}
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_install_commands_do_not_hide_unrelated_imports(tmp_path, staged):
+    files = {
+        "Dockerfile.requirements.txt": (
+            "RUN pip install actual_pkg 2> error_log\n"
+            "RUN pip install actual_pkg |& tee build_log\n"
+            "RUN pip install planned_pkg --dry-run\n"
+        ),
+        "Makefile": "install:\n\tpip install actual_pkg $(call extra, $(MODE) variable_pkg )\n",
+        ".github/workflows/ci.yml": "run: |\n  cat <<EOF\n  pip install example_pkg\n  EOF\n",
+    }
+    repo = Repo(tmp_path).write({"app/__init__.py": "", **files}).commit()
+    assert declared_distributions(tmp_path) == {"actual-pkg"}
+    missing = {"error_log", "build_log", "planned_pkg", "variable_pkg", "example_pkg"}
+    repo.write({"app/main.py": "import actual_pkg\n" + "".join(f"import {name}\n" for name in sorted(missing))})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete(*files)
+    assert {f.symbol for f in findings_for(repo.check(staged=staged), "WC102")} == missing
+    assert declared_at(tmp_path, "HEAD") == {"actual-pkg"}
+
+
 def test_tox_ini_dependencies_factors_and_includes_are_declared(tmp_path):
     write(
         tmp_path,
@@ -1787,3 +1893,49 @@ def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
 def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
     write(tmp_path, {"requirements.txt": requirement + "\n"})
     assert "paylib" in declared_distributions(tmp_path)
+
+
+@pytest.mark.parametrize(("filename", "prefix"), [("tox.toml", ""), ("pyproject.toml", "tool.tox.")])
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc102_tox_toml_deps(tmp_path, filename, prefix, staged):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app.py": "",
+                filename: f"""
+            [{prefix}env_run_base]
+            deps = ["respx", {{ replace = "ref", key = "not_a_dependency" }}]
+            [{prefix}env.docs]
+            deps = ["mkdocs-gen", "-r deps/extra"]
+            [{prefix}env.test]
+            deps = ["another_fake_pkg>=1"]
+        """,
+                "deps/extra": "extra_fake_pkg\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app.py": "import respx\nimport mkdocs_gen\nimport extra_fake_pkg\nimport another_fake_pkg\n"})
+    repo.git("add", "-A")
+    if staged:
+        repo.delete(filename, "deps/extra")
+    assert not findings_for(repo.check(staged=staged), "WC102")
+
+
+def test_tox_toml_ignores_replacements_and_unrelated_tables(tmp_path):
+    write(
+        tmp_path,
+        {
+            "tox.toml": """
+        [env_run_base]
+        deps = [{ replace = "ref", key = "unrelated" }]
+        [env.docs]
+        deps = "wrong_shape"
+        [other]
+        deps = ["unrelated"]
+    """
+        },
+    )
+    assert "unrelated" not in declared_distributions(tmp_path)
+    assert "wrong-shape" not in declared_distributions(tmp_path)
