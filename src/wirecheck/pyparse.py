@@ -1491,6 +1491,20 @@ class _Collector(ast.NodeVisitor):
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "len"
+            and len(node.args) == 1
+            and not node.keywords
+            and "len" not in self.mod.bound_names
+            and not any("len" in env for env in self.envs)
+            and (typ := self._receiver_type(node.args[0]))
+            and not self.attr_error_depth
+            and not self.call_error_depth
+            and not self.try_depth
+            and not self._guarded(node.args[0], "__len__")
+        ):
+            self.mod.len_uses.append(MemberAccess(_receiver_text(node.args[0]) or "?", typ, "__len__", node.lineno))
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
         site.sequence_use = self.sequence_uses.get(id(node), "")
