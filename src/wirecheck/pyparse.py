@@ -690,6 +690,19 @@ class _Collector(ast.NodeVisitor):
                 body_hash=digest,
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
+                celery_task=any(
+                    _dotted(d.func if isinstance(d, ast.Call) else d) in {"shared_task", "app.task", "celery.task"}
+                    for d in node.decorator_list
+                ),
+                celery_bind=any(
+                    _dotted(d.func if isinstance(d, ast.Call) else d) in {"shared_task", "app.task", "celery.task"}
+                    and isinstance(d, ast.Call)
+                    and any(
+                        k.arg == "bind" and isinstance(k.value, ast.Constant) and k.value.value is True
+                        for k in d.keywords
+                    )
+                    for d in node.decorator_list
+                ),
                 stub=pyfacts.stub_kind(node),
                 type_checking=self.type_checking_depth > 0,
                 constant_return=constant,

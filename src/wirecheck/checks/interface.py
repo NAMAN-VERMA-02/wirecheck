@@ -84,7 +84,22 @@ _BUILTIN_SPECS = {
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
-    if sym is None or sym.params is None or not _signature_trusted(sym, mod):
+    if (
+        sym is None
+        or sym.params is None
+        or not (
+            _signature_trusted(sym, mod)
+            or (
+                sym.celery_task
+                and all(
+                    d in SIGNATURE_PRESERVING_DECORATORS
+                    or d.endswith((".setter", ".getter", ".deleter"))
+                    or d in {"shared_task", "app.task", "celery.task"}
+                    for d in sym.decorators
+                )
+            )
+        )
+    ):
         return None
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
 
@@ -243,6 +258,10 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
             target = _module_lambda_target(idx, m, nc.callee, nc.call)
         else:
             target = resolve_name_call(idx, m, nc.callee)
+            if target is None and nc.callee.endswith(".delay"):
+                task = resolve_name_call(idx, m, nc.callee.removesuffix(".delay"))
+                if task is not None and task.sym is not None and task.sym.celery_task:
+                    target = replace(task, label=f"{task.label}.delay", skip_first=task.sym.celery_bind)
 
         if (
             target is None
