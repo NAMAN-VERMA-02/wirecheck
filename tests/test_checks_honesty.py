@@ -3774,3 +3774,28 @@ def test_wc403_coverage_migrating_coveragerc_to_pyproject_stays_silent(repo):
     repo.write({".coveragerc": old_rc}).commit()
     repo.delete(".coveragerc").write({"pyproject.toml": new_toml})
     assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("key", "entry", "reported"),
+    [
+        ("omit", "*/__init__.py", False),
+        ("omit", "docs/*", False),
+        ("omit", "*/test_*", False),
+        ("omit", "*_pb2.py", False),
+        ("omit", "/usr/*", False),
+        ("omit", "app/latest/*", True),
+        ("omit", "*", True),
+        ("exclude_lines", r"@(abc\.)?abstractmethod", False),
+        ("exclude_lines", r"^\s*\.\.\.$", False),
+        ("exclude_lines", "if self.debug:", False),
+        ("exclude_lines", r"class .*\bProtocol\):", False),
+        ("exclude_lines", ".*", True),
+        ("exclude_lines", "def pay", True),
+    ],
+)
+def test_wc403_coverage_entries_that_projects_normally_have(repo, key, entry, reported):
+    section = "run" if key == "omit" else "report"
+    repo.write({".coveragerc": f"[{section}]\n"}).commit()
+    repo.write({".coveragerc": f"[{section}]\n{key} =\n    {entry}\n"})
+    assert bool(findings_for(repo.check(), "WC403")) is reported

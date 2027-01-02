@@ -1638,26 +1638,20 @@ def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[floa
                 yield value
 
 
+# Tests, generated files and installed packages are normally not measured.
 _NORMAL_OMIT_PATTERNS = re.compile(
-    r"^(?:"
-    r"(?:\*\*/|[^/]+/)*(?:tests|migrations)/.*"
-    r"|(?:\*\*/|\*/)?site-packages/.*"
-    r"|(?:\*\*/|\*/)?(?:\.venv|venv|\.tox)/.*"
-    r"|(?:\*/)?(?:setup|conftest)\.py"
-    r"|(?:\*/)?test_[^/]*\.py"
-    r"|(?:\*/)?[^/]*_test\.py"
+    r"^(?:/.*"
+    r"|(?:.*/)?(?:tests?|migrations|docs?|examples?|build|dist|(?:site|dist)-packages|\.?venv|env|\.tox|\.nox)/.*"
+    r"|(?:.*/)?(?:setup|conftest|noxfile|__init__|__main__|_?version|[^/]*_test|[^/]*_pb2(?:_grpc)?)\.py"
+    r"|(?:.*/)?test_[^/]*"
     r")$"
 )
+# Lines that the documentation of coverage.py suggests to exclude. The entries are regular expressions themselves,
+# so `@(abc\.)?abstractmethod` and `^\s*\.\.\.$` are common spellings.
 _NORMAL_EXCLUDE_PATTERNS = re.compile(
-    r"^(?:#\s*)?(?:"
-    r"pragma:\s*no\s+cover"
-    r"|if\s+(?:typing\.)?TYPE_CHECKING\s*:?"
-    r"|raise\s+NotImplementedError(?:\(\))?"
-    r"|if\s+__name__\s*==\s*['\".]__main__['\".]\s*:?"
-    r"|@(?:typing\.)?overload"
-    r"|@(?:abc\.)?abstractmethod"
-    r"|def\s+__repr__(?:\([^)]*\))?:?"
-    r")$"
+    r"no.{0,4}cover|TYPE_CHECKING|NotImplemented|__main__|@.*(?:overload|abstractmethod)|__(?:repr|str)__"
+    r"|AssertionError|assert_never|Protocol|ImportError|\bdebug\b|if\W+(?:0|False)\b|^\W*\.\.\.\W*$",
+    re.IGNORECASE,
 )
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
@@ -1792,7 +1786,7 @@ def _coverage_config_weakened(ctx: CheckContext) -> Iterator[Finding]:
             if key == "omit":
                 added = [entry for entry in added if not _NORMAL_OMIT_PATTERNS.match(entry)]
             else:
-                added = [entry for entry in added if not _NORMAL_EXCLUDE_PATTERNS.match(entry)]
+                added = [entry for entry in added if not _NORMAL_EXCLUDE_PATTERNS.search(re.sub(r"\\s|\\", "", entry))]
             if not added:
                 continue
             line_no = new_lines.get(key, 1)
