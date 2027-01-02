@@ -404,10 +404,24 @@ def _application_imports(idx: ProjectIndex, importers: set[str]) -> bool:
     return any((mod := idx.resolve(name)) is not None and not mod.is_test for name in importers)
 
 
+def _is_alembic_env(idx: ProjectIndex, m: Module) -> bool:
+    path = PurePosixPath(m.path)
+    if path.name != "env.py":
+        return False
+    if any(imp.level == 0 and imp.module.partition(".")[0] == "alembic" for imp in m.imports):
+        return True
+    if idx.has_file(str(path.with_name("script.py.mako"))):
+        return True
+    versions = path.with_name("versions")
+    if idx.staged_tree is not None:
+        return str(versions) in idx.staged_tree.directories
+    return (idx.root / versions).is_dir()
+
+
 def _unwired_kind(ctx: CheckContext, m: Module) -> str:
     """'none' (nothing imports it), 'tests' (only tests do) or '' (wired or unknowable)."""
     idx = ctx.index
-    if idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
+    if _is_alembic_env(idx, m) or idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
         return ""
     importers = idx.importers_of(m.name)
     if _application_imports(idx, importers):

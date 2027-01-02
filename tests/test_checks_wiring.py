@@ -217,6 +217,34 @@ def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
     assert "`unused`" in finding.message
 
 
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"alembic/env.py": "VALUE = 1", "alembic/script.py.mako": ""},
+        {"migrations/env.py": "VALUE = 1", "migrations/versions/.gitkeep": ""},
+        {"db/env.py": "import alembic"},
+        {"db/env.py": "from alembic.config import Config"},
+    ],
+)
+def test_wc302_skips_alembic_env(repo, files):
+    repo.write(files)
+    assert not findings_for(repo.check(), "WC302")
+
+
+def test_wc302_still_reports_unused_modules_near_alembic(repo):
+    repo.write(
+        {
+            "config/env.py": "VALUE = 1",
+            "db/env.py": "import alembic_helpers",
+            "db/versions": "",
+            "alembic/script.py.mako": "",
+            "alembic/helper.py": "import alembic",
+        }
+    )
+    reported = {f.path for f in findings_for(repo.check(), "WC302")}
+    assert reported == {"config/env.py", "db/env.py", "alembic/helper.py"}
+
+
 def test_wc302_silent_for_a_pyw_script(repo):
     # A .pyw file is a Windows GUI script, not an importable module: it must be
     # checked like Python code but never flagged as an unwired module.
