@@ -596,7 +596,7 @@ def _unchecked_new_tests(ctx: CheckContext) -> Iterator[Finding]:
 
 _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)  # gitdiff.is_workflow
 # A command that ends by reporting success whatever happened before it.
-_MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
+_MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0|echo\b[^;&|>]*$)|;\s*(?:true|exit\s+0))(?=\s|$)", re.IGNORECASE)
 _CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
 _ALLOW_FAILURE_TRUE = re.compile(r"^\s*allow_failure:\s*true\s*(?:#.*)?$", re.IGNORECASE)
 _IF_FALSE = re.compile(

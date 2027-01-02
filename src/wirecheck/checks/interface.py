@@ -37,7 +37,7 @@ from ..pyfacts import (
 )
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
-from .existence import _script_entry_line, defined_in_any_copy
+from .existence import _BINDS_BY_STRING, _script_entry_line, defined_in_any_copy
 from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
@@ -222,6 +222,16 @@ def bind_problem(target: Target, call: CallSite, spec: ParamSpec | None = None) 
     return spec.bind_error(call.nargs, call.kwnames, skip_first=target.skip_first)
 
 
+def _member_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
+    if acc.type_expr.startswith("@super:"):
+        find = _super_init_target if acc.attr == "__init__" else _super_method_target
+        return find(idx, m, acc)
+    cls = idx.resolve_type(m, acc.type_expr)
+    if cls is None:
+        return None
+    return _method_target(idx, cls, acc.attr, via_instance=True)
+
+
 def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Target]]:
     idx = ctx.index
     for nc in m.name_calls:
@@ -255,16 +265,7 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
-        if acc.type_expr.startswith("@super:"):
-            find = _super_init_target if acc.attr == "__init__" else _super_method_target
-            target = find(idx, m, acc)
-            if target is not None:
-                yield acc.call, target
-            continue
-        cls = idx.resolve_type(m, acc.type_expr)
-        if cls is None:
-            continue
-        target = _method_target(idx, cls, acc.attr, via_instance=True)
+        target = _member_target(idx, m, acc)
         if target is not None:
             yield acc.call, target
 
@@ -1726,6 +1727,75 @@ def _generator_callers(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+def _lost_return_values(ctx: CheckContext) -> dict[str, Symbol]:
+    """fq -> new symbol of every function that always returned a value before and never does now."""
+    out: dict[str, Symbol] = {}
+    for m in ctx.changed_modules():
+        base = ctx.base_modules.get(m.path)
+        if base is None or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        for qual, sym in m.symbols.items():
+            old = base.symbols.get(qual)
+            if old is None or old.kind not in ("function", "method"):
+                continue
+            if old.return_kind != "value" or sym.return_kind != "none":
+                continue
+            # Any other decorator may give the caller something else than what the body returns.
+            if {*old.decorators, *sym.decorators} <= {"staticmethod", "classmethod"}:
+                out[f"{m.name}.{qual}"] = sym
+    return out
+
+
+_NONE_USES = {
+    "len()": "passes it to `len()`",
+    "[...]": "subscripts it",
+    "subscript": "subscripts it",
+    "attribute": "reads an attribute of it",
+    "iteration": "iterates over it",
+}
+
+
+def _lost_return_callers(ctx: CheckContext) -> Iterator[Finding]:
+    """Old calls that use the result of a function which no longer returns one."""
+    changed = _lost_return_values(ctx)
+    if not changed:
+        return
+    idx = ctx.index
+    wanted = {sym.name for sym in changed.values()}
+    for m in idx.every_module():
+        if m.parse_error or m.is_test:  # a test may patch the function, and fails by itself if not
+            continue
+        for call, target, cls in _calls_of(ctx, m, wanted):
+            sym = changed.get(target.fq)
+            if sym is None or call.expects_error or ctx.is_new_line(m, call.line):
+                continue
+            if sym.name in idx.foreign_attr_stores:
+                continue  # it may be replaced from outside
+            if target.is_method:
+                owner = target.fq.rpartition(".")[0]
+                if _known_dispatch_owner(idx, cls or owner, sym.name, _METHOD_KINDS) != owner:
+                    continue
+            uses = [(call.sequence_use, call.line)] if call.sequence_use else []
+            # A newly written use of a plain `None` function is already a WC201 finding.
+            uses += [
+                (kind, line)
+                for kind, line in call.none_result_uses
+                if not (sym.returns_only_none and ctx.is_new_line(m, line))
+            ]
+            if not uses:
+                continue
+            kind, line = uses[0]
+            yield finding(
+                "WC202",
+                Severity.ERROR,
+                m,
+                line,
+                f"`{target.label}` no longer returns a value ({sym.path}:{sym.line}), but this code {_NONE_USES[kind]}",
+                f"Return the value from `{target.label}` again, or change this caller.",
+                target.fq,
+            )
+
+
 def _abstract_methods(m: Module, cls: str) -> dict[str, Symbol]:
     return {
         sym.name: sym
@@ -2228,14 +2298,15 @@ def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def broken_callers(ctx: CheckContext) -> Iterator[Finding]:
-    """WC202: callers broken by a new signature, a property/method change, a lost context manager, a
-    function/value swap, or a function that became or stopped being async or became a generator."""
+    """WC202: callers broken by a new signature, a property/method change, a lost context manager or return value,
+    a function/value swap, or a function that became or stopped being async or became a generator."""
     yield from _property_calls(ctx)
     yield from _former_property_reads(ctx)
     yield from _async_callers(ctx)
     yield from _lost_context_manager_uses(ctx)
     yield from _generator_callers(ctx)
     yield from _function_value_swaps(ctx)
+    yield from _lost_return_callers(ctx)
     yield from _broken_abstract_constructors(ctx)
     changed = _changed_signatures(ctx)
     if not changed:
@@ -2290,15 +2361,9 @@ def _call_targets_filtered(
                 yield nc.call, target
     for acc in m.member_accesses:
         if acc.call is not None and wanted(acc.call) and acc.attr in names:
-            cls = idx.resolve_type(m, acc.type_expr)
-            if cls is not None:
-                target = _method_target(idx, cls, acc.attr, via_instance=True)
-                if target is not None:
-                    yield acc.call, target
-
-
-# Code that uses these can define a name without spelling it out: `globals()[name] = ...`, `sys.modules[__name__]`.
-_BINDS_BY_STRING = {"globals", "locals", "vars", "exec", "eval", "modules"}
+            target = _member_target(idx, m, acc)
+            if target is not None:
+                yield acc.call, target
 
 
 def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
@@ -2334,8 +2399,16 @@ _READS_FILE = re.compile(r"\bopen\b|\b(?:exists|isfile|is_file|access|read_text|
 _WRITES_FILE = re.compile(r"""['"][rbt+]*[wax][bt+]*['"]|\bwrite_(?:text|bytes)\(""")
 
 
-def _made_at_run_time(ctx: CheckContext, paths: set[str]) -> set[str]:
-    """Deleted paths that the program makes itself: git ignores them now, or its code writes or passes them on."""
+def _code_texts(ctx: CheckContext) -> dict[str, str]:
+    """Source text of every non-test module, read from the staged tree when there is one."""
+    code = {m.path for m in ctx.index.every_module() if not m.is_test}
+    if (tree := ctx.index.staged_tree) is not None:
+        return tree.read(code, ctx.config.max_file_bytes)
+    return {path: _read_text(ctx, path) or "" for path in code}
+
+
+def _made_at_run_time(ctx: CheckContext, paths: set[str], passes_on: bool = True) -> set[str]:
+    """Deleted paths that the program makes itself: git ignores them now, or its code writes (or, if `passes_on`, passes them on)."""
     made: set[str] = set()
     asked = "\0".join(sorted(paths)).encode()
     try:
@@ -2343,15 +2416,11 @@ def _made_at_run_time(ctx: CheckContext, paths: set[str]) -> set[str]:
         made.update(p.decode("utf-8", "replace") for p in ignored.split(b"\0") if p)
     except gitdiff.GitError:
         pass
-    code = {m.path for m in ctx.index.every_module() if not m.is_test}
-    if (tree := ctx.index.staged_tree) is not None:
-        texts = list(tree.read(code, ctx.config.max_file_bytes).values())
-    else:
-        texts = [_read_text(ctx, path) or "" for path in code]
+    texts = list(_code_texts(ctx).values())
     quoted = re.compile(r"""(['"])(?:\./)?(""" + "|".join(map(re.escape, sorted(paths))) + r")\1")
     for text in texts:
         for line in text.splitlines() if quoted.search(text) else ():
-            if not _READS_FILE.search(line) or _WRITES_FILE.search(line):
+            if _WRITES_FILE.search(line) or (passes_on and not _READS_FILE.search(line)):
                 made.update(match[2] for match in quoted.finditer(line))
     return made
 
@@ -2391,6 +2460,74 @@ def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
                 msg = f"references `{norm}`, which this change deletes"
                 hint = f"Remove or update this reference, or restore `{norm}`."
             yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
+
+
+# Calls whose string argument names a template: Flask, Jinja, Django and Starlette.
+_TEMPLATE_CALLS = {"render_template", "get_template", "render", "TemplateResponse"}
+
+
+def _template_names(text: str, names: set[str]) -> Iterator[tuple[int, str]]:
+    """Line and name of each string in `names` that a template call takes; comments and log messages never match."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return
+    # `try: render_template(...) except TemplateNotFound:` expects that the file may be missing.
+    tried = {id(n) for t in ast.walk(tree) if isinstance(t, ast.Try) for stmt in t.body for n in ast.walk(stmt)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or id(node) in tried:
+            continue
+        callee = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        # A bare `render(request, name)` takes the name second; other libraries' `render(name)` is not a template call.
+        args = node.args[1:2] if callee == "render" else node.args if callee in _TEMPLATE_CALLS else []
+        for arg in [*args, *(kw.value for kw in node.keywords if kw.arg == "template_name")]:
+            if isinstance(arg, ast.Constant) and arg.value in names:
+                yield arg.lineno, arg.value
+
+
+def _dangling_templates(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203 (warning): a deleted template that code still renders by its name below the `templates` folder."""
+    gone: dict[str, str] = {}  # name below `templates/` -> deleted path
+    for old in ctx.changes.deleted_other:
+        parts = PurePosixPath(old).parts
+        if "templates" not in parts[:-1] or not (ctx.changes.staged or not (ctx.index.root / old).exists()):
+            continue
+        i = max(k for k in range(len(parts) - 1) if parts[k] == "templates")
+        gone["/".join(parts[i + 1 :])] = old
+    if not gone:
+        return
+    # Another templates folder that still has the same name serves it, so stay silent. A loader can also read a
+    # folder with any other name (`FileSystemLoader("app/emails")`), so such a file counts too.
+    deleted = set(ctx.changes.deleted_other)
+    try:
+        listing = gitdiff._git(ctx.index.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    except gitdiff.GitError:
+        return
+    present = [p for p in listing.decode("utf-8", "replace").split("\0") if p and p not in deleted]
+    wanted = {
+        name: old
+        for name, old in gone.items()
+        if not any(
+            f"/{p}".endswith(f"/templates/{name}")
+            or (f"/{p}".endswith(f"/{name}") and "templates" not in PurePosixPath(p).parts)
+            for p in present
+        )
+    }
+    if not wanted:
+        return
+    # A name passed to a template call is not made by the program, so only git ignore rules and writes count.
+    made = _made_at_run_time(ctx, set(wanted), passes_on=False)
+    for path, text in _code_texts(ctx).items():
+        m = ctx.index.module_at(path)
+        if m is None or not any(name in text for name in wanted):
+            continue
+        for line, name in _template_names(text, set(wanted)):
+            if name in made:
+                continue
+            old = wanted[name]
+            msg = f"renders `{name}`, but this change deletes `{old}`"
+            hint = f"Restore `{old}`, or render a template that still exists."
+            yield finding("WC203", Severity.WARNING, m, line, msg, hint, name)
 
 
 def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
@@ -2450,6 +2587,7 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
     yield from _dangling_data_files(ctx)
+    yield from _dangling_templates(ctx)
     yield from _still_started(ctx)
     yield from _dangling_methods(ctx)
     idx = ctx.index

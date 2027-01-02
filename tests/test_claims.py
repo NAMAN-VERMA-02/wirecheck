@@ -751,6 +751,66 @@ def test_deleted_file_must_be_removed_not_just_edited():
     assert bad("Updated `app/old.py`", ev(edited)) == []
 
 
+def test_created_file_must_be_added_not_modified_or_removed():
+    added = C.FileDiff("foo.py", status="added")
+    modified = C.FileDiff("foo.py", status="modified")
+    removed = C.FileDiff("foo.py", status="removed")
+    renamed = C.FileDiff("foo.py", status="renamed", old_path="bar.py")
+    overwritten = C.FileDiff("foo.py", status="modified", overwritten=True)
+
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(added))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+    # git calls a new file a rename when it looks like one that was deleted
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(renamed))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+    for diff in (modified, removed):
+        verdicts, findings = C.check_report("Created file `foo.py`.", ev(diff))
+        assert [v.status for v in verdicts] == ["unbacked"]
+        assert [f.rule for f in findings] == ["WC601"]
+
+    # Absent file
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev())
+    assert [v.status for v in verdicts] == ["unbacked"]
+    assert [f.rule for f in findings] == ["WC601"]
+
+    # Incomplete (truncated) evidence
+    verdicts, findings = C.check_report("Created file `foo.py`.", C.Evidence(files=[modified], truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+    # Overwritten file where prior existence is unknown
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(overwritten))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+    # Multiple matching entries: one added is sufficient
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(modified, added))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+    # Near-miss: modification claims remain backed for modified files
+    assert bad("Updated `foo.py`.", ev(modified)) == []
+    assert bad("Modified `foo.py`.", ev(modified)) == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Added `foo.py` to the allowlist.",
+        "Added `foo.py` validation.",
+        "Created `foo.py` helpers.",
+        "Created `new.py` and updated `foo.py`.",
+        "Added `new.py`, `foo.py` now uses it.",
+    ],
+)
+def test_adding_something_to_a_file_does_not_say_the_file_is_new(message):
+    assert bad(message, ev(C.FileDiff("foo.py", status="modified"), C.FileDiff("new.py", status="added"))) == []
+
+
 def test_removing_a_symbol_from_a_changed_file_stays_backed():
     edited = C.FileDiff("app/old.py", removed=["def legacy_lookup(x):"])
     assert bad("Removed `legacy_lookup` from `app/old.py`", ev(edited)) == []
@@ -2869,3 +2929,51 @@ def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, outpu
     *_, coverage = C.read_task(t)
     (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
     assert v.status == "unknown"
+
+
+# ------------------------------------------------------------- async claims (issue #657)
+@pytest.mark.parametrize(
+    "message",
+    ["`run` is now async.", "Made `run` async.", "Converted `run` to async.", "`Cart.run` is now async."],
+)
+def test_async_claim_is_extracted(message):
+    assert [c.target for c in C.extract_claims(message) if c.kind == "async_symbol"] == ["run"], message
+
+
+def test_async_claim_backed_by_async_def():
+    diff = C.FileDiff("app/cart.py", added=["    async def run(self):", "        ..."])
+    (v,) = C.check_report("`Cart.run` is now async.", ev(diff))[0]
+    assert v.status == "backed"
+
+
+def test_async_claim_unbacked_without_async_def():
+    diff = C.FileDiff("app/cart.py", added=["    def run(self):", "        ..."])
+    (v,) = C.check_report("Made `run` async.", ev(diff))[0]
+    assert v.status == "unbacked"
+
+
+def test_async_safe_is_not_an_async_claim():
+    assert [c for c in C.extract_claims("`run` is now async-safe.") if c.kind == "async_symbol"] == []
+
+
+@pytest.mark.parametrize(
+    "message,path,added",
+    [
+        ("Made `run` async.", "app/run.js", ["async function run() {"]),  # other languages
+        ("Made `run` async.", "app/run.js", ["const run = async () => {"]),
+        ("Made `run` async.", "app/cart.js", ["    async run() {"]),
+        ("Made `run` async.", "src/cart.rs", ["async fn run() {"]),
+        ("Converted `PaymentClient` to async.", "app/client.py", ["    async def fetch(self):"]),  # not a function
+        ("Converted `app.cart` to async.", "app/cart.py", ["async def fetch():"]),
+        ("Made `cart.py` async.", "app/cart.py", ["async def fetch():"]),
+    ],
+)
+def test_async_claim_unknown_when_not_plain_python_def(message, path, added):
+    (v,) = C.check_report(message, ev(C.FileDiff(path, added=added)))[0]
+    assert v.status == "unknown"
+
+
+def test_conditional_async_is_not_a_claim():
+    assert [
+        c for c in C.extract_claims("If `run` is now async, callers must await it.") if c.kind == "async_symbol"
+    ] == []

@@ -3,6 +3,7 @@
 ## Unreleased
 
 **New**
+- SARIF output sets `helpUri` for every rule that has a page in `docs/rules/` (WC100–WC507) (#659).
 - WC201 reports a method that is used without calling it, as an `if` or `while` condition or compared with a number or
   text, such as `if cart.total:` (#257).
 - WC401 stays silent when the docstring or a comment says a body is empty on purpose, unless it also has a TODO
@@ -14,14 +15,20 @@
   (#233).
 - WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
 - WC105 reports `cart["total"]` when a project class defines no `__getitem__` (#317).
+- WC105 reports `for item in cart` when a project class defines neither `__iter__` nor `__getitem__` (#317).
+- WC105 reports `len(cart)` when a project class defines no `__len__` (#317).
 - `check --output` can be given several times, each with its own format such as `--output sarif=out.sarif
   --output markdown=summary.md`, and `FORMAT=-` writes that report to standard output. One check now feeds every
   consumer, so the GitHub Action runs the check once instead of up to four times (#666). A plain `--output FILE`
   still writes the `--format` report to that file.
 - WC202 reports old calls that do not await a function that became async, and calls that still await one that no longer
   is (#236).
+- WC105 and the other receiver checks know the type of the loop variable in `for cart in carts` when `carts` is
+  annotated as `list[Cart]`, `set[Cart]`, `tuple[Cart, ...]`, `Iterable[Cart]` or `Sequence[Cart]` (#240).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
+- WC202 reports an old caller that uses the result of a function which no longer returns a value, such as
+  `len(load())` or `load().name` (#431).
 - WC202 reports an old `len(load())` or `load()[0]` on a function or method that became a generator (#326).
 - WC201 and WC202 count the arguments written as `*[...]`, `*(...)` or `**{...}`, so `save(**{"bad": 2})` is checked
   like `save(bad=2)` (#253).
@@ -30,6 +37,7 @@
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
 - WC403 reports the tests of a class that `__test__ = False`, or a skip that `setUp`, `setup_method` or `setup_class`
   always reaches, switches off (#88).
+- `wirecheck explain` takes several rules at once and prints the address of each rule's page (#660).
 
 **Fewer false alarms**
 - WC401 leaves an empty method alone when its class name says it is empty on purpose, such as `NullLogger` or
@@ -46,6 +54,8 @@
   cases (#407).
 
 **Catches more**
+- WC403 reports a masked test step written `pytest; exit 0` or
+  `pytest || echo "some tests failed"` (#648).
 - WC303 warns about a FastAPI or Starlette route that is never reached, because one above it takes its requests, such as
   `/users/me` below `/users/{id}` (#619).
 - WC304 also reads `.env.dist`, `env.example` and `.env.local.example` as env templates (#623).
@@ -75,6 +85,8 @@
   unless the project does this often (#410).
 - WC401 warns when the real body of an existing function became a single `return` of a constant, such as
   `return True` (#106).
+- WC303 reports the same method and path declared in two files on one app or router that both import from the same
+  project module (#620).
 
 ## 0.6.0 (2026-12-28)
 
