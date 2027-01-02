@@ -676,7 +676,10 @@ class _Collector(ast.NodeVisitor):
                 celery_bind=any(
                     _dotted(d.func if isinstance(d, ast.Call) else d) in {"shared_task", "app.task", "celery.task"}
                     and isinstance(d, ast.Call)
-                    and any(k.arg == "bind" and isinstance(k.value, ast.Constant) and k.value.value is True for k in d.keywords)
+                    and any(
+                        k.arg == "bind" and isinstance(k.value, ast.Constant) and k.value.value is True
+                        for k in d.keywords
+                    )
                     for d in node.decorator_list
                 ),
                 stub=pyfacts.stub_kind(node),

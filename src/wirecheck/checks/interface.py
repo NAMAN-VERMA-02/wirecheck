@@ -83,14 +83,21 @@ _BUILTIN_SPECS = {
 def _function_target(idx: ProjectIndex, ref: Ref) -> Target | None:
     mod = idx.resolve(ref.module)
     sym = mod.symbols.get(ref.qual) if mod else None
-    if sym is None or sym.params is None or not (
-        _signature_trusted(sym, mod)
-        or (sym.celery_task and all(
-            d in SIGNATURE_PRESERVING_DECORATORS
-            or d.endswith((".setter", ".getter", ".deleter"))
-            or d in {"shared_task", "app.task", "celery.task"}
-            for d in sym.decorators
-        ))
+    if (
+        sym is None
+        or sym.params is None
+        or not (
+            _signature_trusted(sym, mod)
+            or (
+                sym.celery_task
+                and all(
+                    d in SIGNATURE_PRESERVING_DECORATORS
+                    or d.endswith((".setter", ".getter", ".deleter"))
+                    or d in {"shared_task", "app.task", "celery.task"}
+                    for d in sym.decorators
+                )
+            )
+        )
     ):
         return None
     return Target(ref.qual, sym.params, False, "call", sym, ref.fq)
