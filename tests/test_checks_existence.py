@@ -3481,3 +3481,43 @@ def test_wc105_builtin_generic_parameter(repo, annotation):
 def test_wc105_builtin_generic_parameter_valid_method(repo, annotation, method):
     repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.{method}(1)\n")})
     assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_tuple_assignment_missing_member(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def run():
+                    cart, count = Cart(), 2
+                    return cart.totl()
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "totl" in f.message and "total" in f.hint
+
+
+def test_wc105_tuple_assignment_valid_and_ambiguous_stay_silent(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def get_objects():
+                    return Cart(), 2
+
+                def run(xs):
+                    cart, count = Cart(), 2
+                    a, b = get_objects()
+                    c, *rest = Cart(), 2
+                    return cart.total(), a.totl(), c.totl()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")

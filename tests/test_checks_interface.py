@@ -1857,6 +1857,274 @@ def test_wc203_renamed_function_still_imported(repo):
     assert any("renamed to `make_user`" in f.message for f in found)
 
 
+# WC201: indirect constructor calls
+
+
+def test_wc201_cls_constructor_bad_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_cls_constructor_valid_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_subclass_override(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+        """,
+            "app/special.py": """
+            from app.cart import Cart
+
+            class SpecialCart(Cart):
+                def __init__(self, a, b, c):
+                    self.values = (a, b, c)
+        """,
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_inherited(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+
+            class SpecialCart(Cart):
+                pass
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_cls_constructor_reassigned(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    cls = lambda a, b, c: (a, b, c)
+                    return cls(1, 2, 3)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_custom_receiver(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(klass):
+                    return klass(1, 2, 3)
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_cls_constructor_staticmethod(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @staticmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_bad_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self):
+                    return type(self)(1, 2, 3)
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_type_self_constructor_valid_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self):
+                    return type(self)(1)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_shadowed(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self, type):
+                    return type(self)(1, 2, 3)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_subclass_override(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self):
+                    return type(self)(1, 2, 3)
+        """,
+            "app/special.py": """
+            from app.cart import Cart
+
+            class SpecialCart(Cart):
+                def __init__(self, a, b, c):
+                    self.values = (a, b, c)
+        """,
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_late_shadowing(repo):
+    repo.write(
+        {
+            "app/api.py": """
+class Cart:
+    def __init__(self, n):
+        self.n = n
+
+    def copy(self):
+        return type(self)(1, 2, 3)
+
+
+def type(obj):
+    return lambda *args: args
+"""
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_shadowed_decorator(repo):
+    repo.write(
+        {
+            "app/api.py": """
+def classmethod(func):
+    return lambda: func(lambda *args: args)
+
+
+class Cart:
+    def __init__(self, n):
+        self.n = n
+
+    @classmethod
+    def create(cls):
+        return cls(1, 2, 3)
+"""
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "call", ["@classmethod\n    def make(cls):\n        return cls(1)", "def copy(self):\n        return type(self)(1)"]
+)
+def test_wc201_indirect_constructor_in_a_mixin_is_silent(repo, call):
+    repo.write({"app/mixin.py": f"class Copies:\n    {call}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc203_deleted_module_still_imported(repo):
     repo.write({"app/extra.py": "VALUE = 1\n", "app/use.py": "from app.extra import VALUE\n"}).commit("extra")
     repo.delete("app/extra.py")
@@ -2761,6 +3029,93 @@ def test_wc203_renamed_method_still_called_names_new_method_in_hint(tmp_path):
 def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, old, new, caller):
     repo = Repo(tmp_path).write({"app/__init__.py": "", "app/db.py": old, "app/api.py": caller}).commit()
     repo.write({"app/db.py": new})
+    assert not findings_for(repo.check(), "WC203")
+
+
+# WC203: Sphinx autodoc references in .rst files -------------------------------------
+def test_wc203_sphinx_rst_autofunction_full_name(tmp_path):
+    store = "def load():\n    return 1\n\n\ndef keep():\n    return 2\n"
+    docs = "API\n===\n\n.. autofunction:: app.store.load\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 4, "warning", "app.store.load")
+    assert f.message == "references `app.store.load`, which this change removes"
+    assert f.hint
+
+
+def test_wc203_sphinx_rst_currentmodule_short_name(tmp_path):
+    store = "def load():\n    return 1\n\n\ndef keep():\n    return 2\n"
+    docs = "API\n===\n\n.. currentmodule:: app.store\n\n.. autofunction:: load\n.. autofunction:: keep\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 6, "warning", "app.store.load")
+    assert "removes" in f.message
+
+
+def test_wc203_sphinx_rst_autoclass_and_automethod(tmp_path):
+    store = (
+        "class Store:\n"
+        "    def load(self):\n"
+        "        return 1\n\n"
+        "    def save(self):\n"
+        "        return 2\n\n\n"
+        "class Legacy:\n"
+        "    pass\n"
+    )
+    docs = (
+        ".. currentmodule:: app.store\n\n"
+        ".. autoclass:: Legacy\n"
+        ".. automethod:: Store.load\n"
+        ".. automethod:: app.store.Store.save\n"
+    )
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "class Store:\n    def save(self):\n        return 2\n"})
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value, f.symbol) for f in found] == [
+        ("docs/api.rst", 3, "warning", "app.store.Legacy"),
+        ("docs/api.rst", 4, "warning", "app.store.Store.load"),
+    ]
+
+
+def test_wc203_sphinx_rst_automodule_deleted(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": "def load():\n    return 1\n",
+                "docs/api.rst": ".. automodule:: app.store\n   :members:\n",
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/store.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 1, "warning", "app.store")
+    assert "deletes" in f.message
+
+
+def test_wc203_sphinx_rst_near_misses_stay_silent(tmp_path):
+    files = {
+        "app/__init__.py": "",
+        "app/store.py": "def load():\n    return 1\n\n\ndef keep():\n    return 2\n",
+        "app/other.py": "def load():\n    return 3\n",
+        "docs/api.rst": (
+            ".. currentmodule:: app.other\n\n"
+            ".. autofunction:: load\n"
+            ".. currentmodule:: app.store\n"
+            ".. autofunction:: keep\n"
+            ".. currentmodule:: None\n"
+            ".. autofunction:: load\n"
+            ".. currentmodule:: app.store\n"
+            ".. module:: app.other\n"
+            ".. autofunction:: load\n"
+        ),
+    }
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
     assert not findings_for(repo.check(), "WC203")
 
 
@@ -3881,261 +4236,89 @@ def test_wc203_deleted_template_that_is_not_needed_is_silent(tmp_path, files, vi
     assert not findings_for(repo.check(), "WC203")
 
 
-# WC201: indirect constructor calls
+# WC203: mock.patch / monkeypatch.setattr targets --------------------------------------
+PATCH_STORE = "def load():\n    return 1\n\n\ndef save(value):\n    return value\n"
+PATCH_STORE_WITHOUT_SAVE = "def load():\n    return 1\n"
 
 
-def test_wc201_cls_constructor_bad_call(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @classmethod
-                def empty(cls):
-                    return cls(1, 2, 3)
-        """
-        }
+@pytest.mark.parametrize(
+    "test_source",
+    [
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n",
+        "import unittest.mock\n\n\ndef test_a():\n    with unittest.mock.patch('app.store.save'):\n        pass\n",
+        "from unittest.mock import patch\n\n\n@patch('app.store.save')\ndef test_a(mock_save):\n    pass\n",
+        "def test_a(monkeypatch):\n    monkeypatch.setattr('app.store.save', lambda v: v)\n",
+    ],
+    ids=["mock-patch", "unittest-mock-patch", "direct-patch", "monkeypatch-setattr"],
+)
+def test_wc203_patch_of_deleted_function(tmp_path, test_source):
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
     )
+    repo.write({"app/store.py": PATCH_STORE_WITHOUT_SAVE})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store.save"
+    assert f.message == "uses `app.store.save`, which this change removes"
+    assert f.severity.value == "error"
 
-    (hit,) = findings_for(repo.check(), "WC201")
-    assert "takes at most 1" in hit.message
 
-
-def test_wc201_cls_constructor_valid_call(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @classmethod
-                def empty(cls):
-                    return cls(1)
-        """
-        }
+def test_wc203_patch_of_renamed_function(tmp_path):
+    test_source = "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
     )
+    repo.write({"app/store.py": PATCH_STORE.replace("def save(", "def persist(")})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store.save"
+    assert "renamed to `persist`" in f.message and "`persist`" in f.hint
 
-    assert not findings_for(repo.check(), "WC201")
 
-
-def test_wc201_cls_constructor_subclass_override(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @classmethod
-                def empty(cls):
-                    return cls(1, 2, 3)
-        """,
-            "app/special.py": """
-            from app.cart import Cart
-
-            class SpecialCart(Cart):
-                def __init__(self, a, b, c):
-                    self.values = (a, b, c)
-        """,
-        }
+def test_wc203_patch_of_deleted_module(tmp_path):
+    test_source = "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
     )
+    repo.delete("app/store.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store"
+    assert "deletes" in f.message
 
-    assert not findings_for(repo.check(), "WC201")
 
-
-def test_wc201_cls_constructor_inherited(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @classmethod
-                def empty(cls):
-                    return cls(1, 2, 3)
-
-            class SpecialCart(Cart):
-                pass
-        """
-        }
+def test_wc203_patch_of_renamed_module(tmp_path):
+    test_source = "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
     )
+    repo.git("mv", "app/store.py", "app/storage.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store"
+    assert "renames to `app.storage`" in f.message and "`app.storage`" in f.hint
 
-    (hit,) = findings_for(repo.check(), "WC201")
-    assert "takes at most 1" in hit.message
 
-
-def test_wc201_cls_constructor_reassigned(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @classmethod
-                def empty(cls):
-                    cls = lambda a, b, c: (a, b, c)
-                    return cls(1, 2, 3)
-        """
-        }
+@pytest.mark.parametrize(
+    "test_source",
+    [
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save', create=True):\n        pass\n",
+        "def test_a(monkeypatch):\n    monkeypatch.setattr('app.store.save', lambda v: v, raising=False)\n",
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('json.loads'):\n        pass\n",
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('requests.get'):\n        pass\n",
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.load'):\n        pass\n",
+    ],
+    ids=["create-true", "raising-false", "stdlib", "third-party", "not-deleted"],
+)
+def test_wc203_patch_near_misses_stay_silent(tmp_path, test_source):
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
     )
-
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_cls_constructor_custom_receiver(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @classmethod
-                def empty(klass):
-                    return klass(1, 2, 3)
-        """
-        }
-    )
-
-    (hit,) = findings_for(repo.check(), "WC201")
-    assert "takes at most 1" in hit.message
-
-
-def test_wc201_cls_constructor_staticmethod(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                @staticmethod
-                def empty(cls):
-                    return cls(1, 2, 3)
-        """
-        }
-    )
-
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_type_self_constructor_bad_call(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                def copy(self):
-                    return type(self)(1, 2, 3)
-        """
-        }
-    )
-
-    (hit,) = findings_for(repo.check(), "WC201")
-    assert "takes at most 1" in hit.message
-
-
-def test_wc201_type_self_constructor_valid_call(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                def copy(self):
-                    return type(self)(1)
-        """
-        }
-    )
-
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_type_self_constructor_shadowed(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                def copy(self, type):
-                    return type(self)(1, 2, 3)
-        """
-        }
-    )
-
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_type_self_constructor_subclass_override(repo):
-    repo.write(
-        {
-            "app/cart.py": """
-            class Cart:
-                def __init__(self, n):
-                    self.n = n
-
-                def copy(self):
-                    return type(self)(1, 2, 3)
-        """,
-            "app/special.py": """
-            from app.cart import Cart
-
-            class SpecialCart(Cart):
-                def __init__(self, a, b, c):
-                    self.values = (a, b, c)
-        """,
-        }
-    )
-
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_type_self_constructor_late_shadowing(repo):
-    repo.write(
-        {
-            "app/api.py": """
-class Cart:
-    def __init__(self, n):
-        self.n = n
-
-    def copy(self):
-        return type(self)(1, 2, 3)
-
-
-def type(obj):
-    return lambda *args: args
-"""
-        }
-    )
-    assert not findings_for(repo.check(), "WC201")
-
-
-def test_wc201_cls_constructor_shadowed_decorator(repo):
-    repo.write(
-        {
-            "app/api.py": """
-def classmethod(func):
-    return lambda: func(lambda *args: args)
-
-
-class Cart:
-    def __init__(self, n):
-        self.n = n
-
-    @classmethod
-    def create(cls):
-        return cls(1, 2, 3)
-"""
-        }
-    )
-    assert not findings_for(repo.check(), "WC201")
+    repo.write({"app/store.py": PATCH_STORE_WITHOUT_SAVE})
+    assert not findings_for(repo.check(), "WC203")
