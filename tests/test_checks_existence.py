@@ -733,7 +733,7 @@ def test_wc101_monkeypatch_setattr_string_target_that_does_not_exist(repo, body)
         'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.save", fake)\n',
         'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.svae", fake, raising=False)\n',
         'def test_a(monkeypatch):\n    monkeypatch.setattr("app.store.svae", fake, raising=flag)\n',
-        'def test_a(monkeypatch):\n    monkeypatch.setattr(name, fake)\n',
+        "def test_a(monkeypatch):\n    monkeypatch.setattr(name, fake)\n",
         'def test_a(monkeypatch):\n    monkeypatch.setattr(f"app.store.{name}", fake)\n',
         'def test_a(monkeypatch):\n    monkeypatch.setattr("svae", fake)\n',
     ],
@@ -937,6 +937,44 @@ def test_wc102_reports_find_spec_near_misses(repo, code):
     repo.write({"app/api.py": code})
     (f,) = findings_for(repo.check(), "WC102")
     assert f.symbol == "fake_opt_pkg"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import sys\nif sys.version_info >= (3, 14):\n    import annotationlib_fake\nelse:\n    annotationlib_fake = None\n",
+        'import sys\nif sys.platform == "win32":\n    import win_only_fake\n',
+        'import os\nif os.name == "nt":\n    import nt_only_fake\n',
+        "import sys\nif sys.version_info < (3, 14):\n    raise ImportError\nimport py314_only_fake\n",
+    ],
+)
+def test_wc102_silent_for_version_and_platform_guards(repo, code):
+    repo.write({"app/api.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (
+            "import sys\nif sys.version_info >= (3, 14):\n    import annotationlib_fake\n"
+            "else:\n    annotationlib_fake = None\nimport always_missing_fake\n",
+            "always_missing_fake",
+        ),
+        (
+            "import sys\nif sys.version_info >= (3, 14):\n    import no_fallback_fake\n",
+            "no_fallback_fake",
+        ),
+        (
+            'class Obj:\n    name = "nt"\nobj = Obj()\nif obj.name == "nt":\n    import not_platform_fake\n',
+            "not_platform_fake",
+        ),
+    ],
+)
+def test_wc102_reports_import_outside_version_guard_or_unrelated_name(repo, code, expected):
+    repo.write({"app/api.py": code})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == expected
 
 
 @pytest.mark.parametrize(
