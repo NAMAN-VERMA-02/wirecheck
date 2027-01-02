@@ -244,6 +244,62 @@ def test_markdown_comment(tmp_path):
     assert "No findings" in report.render(make(tmp_path, []), "markdown")
 
 
+@pytest.mark.parametrize(
+    ("total", "max_rows", "shown", "omitted"),
+    [
+        (5, 3, 3, 2),
+        (4, 3, 3, 1),
+        (3, 3, 3, 0),
+        (2, 3, 2, 0),
+        (0, 3, 0, 0),
+    ],
+)
+def test_markdown_claim_verdicts_truncation(tmp_path, total, max_rows, shown, omitted):
+    from types import SimpleNamespace
+
+    verdicts = [
+        SimpleNamespace(
+            claim=SimpleNamespace(line=i, text=f"Claim {i}"),
+            status="backed",
+            evidence=f"evidence {i}",
+        )
+        for i in range(1, total + 1)
+    ]
+    res = make(tmp_path, [])
+    res.claim_verdicts = verdicts
+    out = report.render_markdown(res, max_rows=max_rows)
+    if total == 0:
+        assert "Report claims: no checkable statements found" in out
+    else:
+        assert f"Report claims: {total} backed" in out
+    rows = [line for line in out.splitlines() if line.startswith("| ") and " | backed | " in line]
+    assert len(rows) == shown
+    if omitted:
+        assert f"... and {omitted} more (see the full report)." in out
+    else:
+        assert "more (see the full report)." not in out
+
+
+def test_markdown_claim_verdicts_default_max_rows(tmp_path):
+    from types import SimpleNamespace
+
+    verdicts = [
+        SimpleNamespace(
+            claim=SimpleNamespace(line=i, text=f"Claim {i}"),
+            status="backed",
+            evidence=f"evidence {i}",
+        )
+        for i in range(1, 52)
+    ]
+    res = make(tmp_path, [])
+    res.claim_verdicts = verdicts
+    out = report.render_markdown(res)
+    assert "Report claims: 51 backed" in out
+    rows = [line for line in out.splitlines() if line.startswith("| ") and " | backed | " in line]
+    assert len(rows) == 50
+    assert "... and 1 more (see the full report)." in out
+
+
 def test_unknown_format(tmp_path):
     with pytest.raises(ValueError):
         report.render(make(tmp_path), "xml")
