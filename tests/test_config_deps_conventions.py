@@ -1787,3 +1787,39 @@ def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
 def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
     write(tmp_path, {"requirements.txt": requirement + "\n"})
     assert "paylib" in declared_distributions(tmp_path)
+
+
+def test_django_import_aliases_are_declared(tmp_path, capsys):
+    write(
+        tmp_path,
+        {
+            "requirements.txt": """
+                djangorestframework-simplejwt
+                django-oauth-toolkit
+                django-rest-swagger
+            """,
+            "example.py": """
+                import oauth2_provider
+                import rest_framework_simplejwt
+                import rest_framework_swagger
+                import wirecheck_fake_pkg
+            """,
+        },
+    )
+    cli.main(["check", "--root", str(tmp_path), "--files", "example.py", "--format", "json"])
+    output = json.loads(capsys.readouterr().out)
+    findings = [f for f in output["findings"] if f["rule"] == "WC102"]
+    assert len(findings) == 1 and "wirecheck_fake_pkg" in findings[0]["message"]
+
+
+def test_django_import_alias_with_other_spelling_stays_silent(tmp_path, capsys):
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "Django_OAuth_Toolkit>=2.0\n",
+            "example.py": "from oauth2_provider.models import Application\n",
+        },
+    )
+    cli.main(["check", "--root", str(tmp_path), "--files", "example.py", "--format", "json"])
+    output = json.loads(capsys.readouterr().out)
+    assert not [f for f in output["findings"] if f["rule"] == "WC102"]
