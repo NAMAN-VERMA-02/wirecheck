@@ -546,6 +546,53 @@ def test_wc101_import_module_exposed_directly_is_checked(repo):
     assert "`app.missing` is not a module in this project" in f.message
 
 
+def test_wc101_wrong_module_in_celery_include(repo):
+    repo.write(
+        {
+            "app/worker.py": """
+                from celery import Celery
+
+                app = Celery("app", include=["app.users", "app.userz"])
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "`app.userz` is not a module in this project" in f.message
+    assert "users" in f.hint
+
+
+def test_wc101_wrong_package_in_autodiscover_tasks(repo):
+    repo.write(
+        {
+            "app/worker.py": """
+                import celery
+
+                app = celery.Celery("app")
+                app.autodiscover_tasks(["app", "app.userz"])
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC101")
+    assert "`app.userz` is not a module in this project" in f.message
+    assert f.line == 4
+
+
+def test_wc101_silent_for_celery_include_of_real_or_outside_modules(repo):
+    repo.write(
+        {
+            "app/worker.py": """
+                from celery import Celery
+
+                tasks = ["app.userz"]
+                app = Celery("app", include=["app.users", "celery.contrib.testing.tasks"])
+                other = Celery("app", include=tasks)
+                app.autodiscover_tasks(lambda: ["app.userz"])
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_silent_for_importlib_dynamic_relative_try_and_external_names(repo):
     repo.write(
         {

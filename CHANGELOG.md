@@ -11,6 +11,8 @@
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
   rules do not read notebooks yet. New Claude Code hooks also run after `NotebookEdit`; for a hook you already have, add
   it to the `matcher`.
+- WC101 reports a module in `Celery(include=[...])` or `app.autodiscover_tasks([...])` that is not in the project
+  (#567).
 - WC101 reports a `mock.patch("app.store.svae")` target that does not exist in the project, also for `mocker.patch`
   (#233).
 - WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
