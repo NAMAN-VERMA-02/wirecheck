@@ -70,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 77
+_CACHE_SCHEMA = 78
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -1047,7 +1047,7 @@ def _module_from_dict(d: dict) -> Module:
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["module_lambdas"] = {name: _spec(spec) for name, spec in d["module_lambdas"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(*a))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
     d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
@@ -1098,7 +1098,7 @@ def _plain(value):
     thousands of small dicts with the same keys, where a row is one list.
     """
     if isinstance(value, AttrRef):
-        return [value.base, value.attr, value.line]
+        return [value.base, value.attr, value.line, value.guarded]
     if isinstance(value, NameUse):
         return [value.name, value.line]
     if isinstance(value, CallSite):

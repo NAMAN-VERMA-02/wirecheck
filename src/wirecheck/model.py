@@ -239,6 +239,7 @@ class AttrRef:
     base: str  # what the attribute is read from: a local name, or `app.store` when `app` is imported
     attr: str
     line: int
+    guarded: bool = False
 
 
 @dataclass

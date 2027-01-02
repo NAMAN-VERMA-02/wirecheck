@@ -967,6 +967,49 @@ def test_wc102_module_removed_from_the_standard_library(repo, module, version, h
     assert f.message == f"`{module}` was removed from the standard library in Python {version}"
 
 
+@pytest.mark.parametrize(
+    "source,symbol,version,replacement",
+    [
+        ("from collections import Mapping", "collections.Mapping", "3.10", "collections.abc.Mapping"),
+        (
+            "import collections as c\nx = c.MutableSequence",
+            "collections.MutableSequence",
+            "3.10",
+            "collections.abc.MutableSequence",
+        ),
+        ("import inspect\ninspect.getargspec(run)", "inspect.getargspec", "3.11", "inspect.getfullargspec"),
+        ("from asyncio import coroutine as coro", "asyncio.coroutine", "3.11", "async def"),
+    ],
+)
+def test_wc102_removed_name(repo, source, symbol, version, replacement):
+    repo.write({"app/api.py": source + "\n"})
+    (problem,) = findings_for(repo.check(), "WC102")
+    assert symbol in problem.message and version in problem.message
+    assert replacement in problem.hint
+    assert problem.line == len(source.splitlines())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from collections.abc import Mapping",
+        "from collections import Counter",
+        "import inspect\ninspect.getfullargspec(run)",
+        "import asyncio\nasyncio.coroutines",
+        "import inspect as i\ndef f():\n    from unittest.mock import sentinel as i\n    return i.getargspec",
+        "import collections\ncollections.abc.Mapping",
+        "try:\n    import inspect\n    inspect.getargspec(run)\nexcept ImportError:\n    pass",
+        "try:\n    from collections import Mapping\nexcept ImportError:\n    from collections.abc import Mapping",
+        "import inspect\ntry:\n    inspect.getargspec(run)\nexcept ImportError:\n    pass",
+        "import inspect\ndef f(inspect):\n    return inspect.getargspec(run)",
+        "import sys, inspect\nif sys.version_info < (3, 11):\n    inspect.getargspec(run)",
+    ],
+)
+def test_wc102_removed_name_near_miss(repo, source):
+    repo.write({"app/api.py": source + "\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_table_of_removed_modules_fits_this_python():
     for module, (version, _) in _REMOVED_STDLIB.items():
         gone = sys.version_info[:2] >= tuple(int(n) for n in version.split("."))
