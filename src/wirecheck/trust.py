@@ -571,26 +571,69 @@ def render(stops: list[Stop], sessions: int, waiting: list[str], *, color: bool 
     return "\n".join(out) + "\n"
 
 
-def _experiment(stops: list[Stop], paint) -> list[str]:
+def _experiment_rows(stops: list[Stop]) -> list[tuple[str, str, int, int, int]]:
     groups: dict[tuple[str, str], list[Stop]] = {}
     for s in stops:
         groups.setdefault((short_model(s.model), s.effort or "-"), []).append(s)
     rows = sorted((g for g in groups.items() if len(g[1]) >= MIN_STOPS), key=lambda g: -len(g[1]))[:8]
+    return [
+        (model, effort, len(ss), sum(s.looked for s in ss), sum(s.result == PASSED for s in ss))
+        for (model, effort), ss in rows
+    ]
+
+
+def _experiment(stops: list[Stop], paint) -> list[str]:
+    rows = _experiment_rows(stops)
     out = [paint("1", "Experiment: does it look at its own work before it says done?"), ""]
     if not rows:
         return [*out, f"  Needs {MIN_STOPS} stops by one model at one effort level. Come back in a few days."]
     out.append(f"  {'model':<18} {'effort':<7} {'stops':>5}  {'saw its own diff':>16}  {'test passed':>11}")
-    for (model, effort), ss in rows:
-        looked, passed = sum(s.looked for s in ss), sum(s.result == PASSED for s in ss)
-        out.append(
-            f"  {model:<18} {effort:<7} {len(ss):>5}  {_share(looked, len(ss)):>16}  {_share(passed, len(ss)):>11}"
-        )
+    for model, effort, total, looked, passed in rows:
+        out.append(f"  {model:<18} {effort:<7} {total:>5}  {_share(looked, total):>16}  {_share(passed, total):>11}")
     out += [
         "",
         f"  In a study, Opus 4.8 did this in {STUDY_LOW} of runs at low effort and {STUDY_XHIGH} at xhigh ({STUDY}).",
         "  Try it: change /effort for a day, then run this again. Your tasks differ from the study's.",
     ]
     return out
+
+
+def to_json_obj(
+    stops: list[Stop],
+    sessions: int,
+    waiting_count: int,
+    *,
+    skipped: int = 0,
+) -> dict:
+    """Serialize trust counts to a privacy-safe JSON-ready dictionary."""
+    from .report import JSON_SCHEMA_VERSION
+
+    days = sorted(s.day for s in stops if s.day)
+    counts = {r: sum(s.result == r for s in stops) for r in MEANING}
+    return {
+        "version": JSON_SCHEMA_VERSION,
+        "sessions": sessions,
+        "stops": len(stops),
+        "span": {"start": days[0], "end": days[-1]} if days else None,
+        "counts": counts,
+        "waiting_count": waiting_count,
+        "skipped": skipped,
+        "by_model": [
+            {"model": model, "effort": effort, "stops": total, "looked": looked, "passed": passed}
+            for model, effort, total, looked, passed in _experiment_rows(stops)
+        ],
+    }
+
+
+def render_json(
+    stops: list[Stop],
+    sessions: int,
+    waiting_count: int,
+    *,
+    skipped: int = 0,
+) -> str:
+    """Render trust counts as formatted JSON."""
+    return json.dumps(to_json_obj(stops, sessions, waiting_count, skipped=skipped), indent=2) + "\n"
 
 
 # --------------------------------------------------------------- right now

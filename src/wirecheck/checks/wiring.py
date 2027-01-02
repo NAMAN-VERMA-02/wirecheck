@@ -694,7 +694,14 @@ def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
-_ENV_TEMPLATE_NAMES = (".env.example", ".env.sample", ".env.template")
+_ENV_TEMPLATE_NAMES = (
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    "env.example",
+    ".env.local.example",
+)
 _ENV_DECL_RE = re.compile(r"^\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _SYSTEM_ENV_VARS = frozenset(
     {

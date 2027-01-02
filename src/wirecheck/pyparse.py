@@ -124,6 +124,7 @@ _LOGGING_MODULES = {"logging", "structlog", "loguru"}
 
 # What an `if` reads when it asks about the Python version, or whether a module is there at all.
 _VERSION_READS = {"version_info", "hexversion", "python_version", "python_version_tuple", "find_spec"}
+_PLATFORM_READS = frozenset({"sys.platform", "os.name"})
 _VERSION_FLAG = re.compile(r"(?i)(^|_)py(thon)?_?((ge|gte|lt)_?)?3")  # `PY311`, `IS_PY3_11`, from a compat module
 
 
@@ -158,6 +159,15 @@ def _dotted(node: ast.AST) -> str:
 
 def _receiver_text(node: ast.AST) -> str:
     return "super()" if pyfacts.is_super_call(node) else _dotted(node)
+
+
+_COMPARE_OPS: dict[type[ast.cmpop], str] = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "=="}
+
+
+def _is_number_or_text(node: ast.expr) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and isinstance(node.value, (int, float, complex, str))
 
 
 def _is_log_print(node: ast.Call) -> bool:
@@ -478,6 +488,7 @@ class _Collector(ast.NodeVisitor):
         self.type_checking_depth = 0
         self.debug_depth = 0
         self.version_depth = 0
+        self.env_depth = 0  # version / sys.platform / os.name guards (excludes find_spec)
         self.main_depth = 0
         self.version_flags: set[str] = set()  # names assigned from a look at the version
         self.envs: list[dict[str, str]] = []
@@ -714,9 +725,11 @@ class _Collector(ast.NodeVisitor):
             self.own_name = node.name
         self.func_depth += 1
         outer_version_depth = self.version_depth  # an early `return` covers only the rest of this function
+        outer_env_depth = self.env_depth
         for stmt in node.body:
             self.visit(stmt)
         self.version_depth = outer_version_depth
+        self.env_depth = outer_env_depth
         self.func_depth -= 1
         if self._at_top:
             self.own_name = ""
@@ -914,6 +927,18 @@ class _Collector(ast.NodeVisitor):
     def visit_Subscript(self, node: ast.Subscript) -> None:
         self._record_custom_test_env(node)
         self._mark_read(node.value, "operation", node)
+        if (
+            isinstance(node.ctx, ast.Load)
+            and (typ := self._receiver_type(node.value))
+            and not typ.startswith("@class:")  # `Box[int]` asks for `__class_getitem__`, not `__getitem__`
+            and not self.attr_error_depth
+            and not self.call_error_depth
+            and not self.try_depth
+            and not self._guarded(node.value, "__getitem__")
+        ):
+            self.mod.subscript_uses.append(
+                MemberAccess(_receiver_text(node.value) or "?", typ, "__getitem__", node.lineno)
+            )
         self.generic_visit(node)
 
     def visit_Return(self, node: ast.Return) -> None:
@@ -988,6 +1013,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    env_checked=self.env_depth > 0,
                     in_main=self.main_depth > 0,
                 )
             )
@@ -1013,6 +1039,7 @@ class _Collector(ast.NodeVisitor):
                         in_function=self.func_depth > 0,
                         type_checking=self.type_checking_depth > 0,
                         version_checked=self.version_depth > 0,
+                        env_checked=self.env_depth > 0,
                         in_main=self.main_depth > 0,
                     )
                 )
@@ -1030,6 +1057,7 @@ class _Collector(ast.NodeVisitor):
                     in_function=self.func_depth > 0,
                     type_checking=self.type_checking_depth > 0,
                     version_checked=self.version_depth > 0,
+                    env_checked=self.env_depth > 0,
                     in_main=self.main_depth > 0,
                 )
             )
@@ -1104,6 +1132,7 @@ class _Collector(ast.NodeVisitor):
         # The body runs again, so a read at the top of it may follow the binding of a previous pass.
         self.order_loop_depth += 1
         if isinstance(node, ast.While):
+            self._mark_read(node.test, "while", node.test)
             self.visit(node.test)
         else:
             self.visit(node.target)
@@ -1178,6 +1207,20 @@ class _Collector(ast.NodeVisitor):
                 return True
         return False
 
+    def _reads_platform(self, node: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Attribute) and pyfacts.dotted(sub) in _PLATFORM_READS for sub in ast.walk(node))
+
+    def _reads_env_version(self, node: ast.AST) -> bool:
+        for sub in ast.walk(node):
+            name = sub.id if isinstance(sub, ast.Name) else sub.attr if isinstance(sub, ast.Attribute) else ""
+            if (
+                (name in _VERSION_READS and name != "find_spec")
+                or name in self.version_flags
+                or _VERSION_FLAG.search(name)
+            ):
+                return True
+        return False
+
     def visit_If(self, node: ast.If) -> None:
         test = node.test
         is_tc = (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
@@ -1193,12 +1236,20 @@ class _Collector(ast.NodeVisitor):
             self.mod.is_entry = True
         is_debug = pyfacts.is_debug_guard(test)
         versioned = self._reads_version(test)
+        leaves = isinstance(node.body[-1], (ast.Raise, ast.Return)) or (
+            isinstance(node.body[-1], ast.Expr)
+            and isinstance(node.body[-1].value, ast.Call)
+            and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
+        )
+        env_guarded = self._reads_platform(test) or (self._reads_env_version(test) and (bool(node.orelse) or leaves))
         spec_pkgs = _find_spec_packages(test)
         pos_guards, neg_guards = pyfacts.file_existence_guards(
             test, imports=self.mod.imports, shadowed=self._shadowed_imports()
         )
+        self._mark_read(test, "if", test)
         self.visit(test)
         self.version_depth += versioned
+        self.env_depth += env_guarded
         if is_tc:
             self.type_checking_depth += 1
         if is_debug:
@@ -1234,12 +1285,8 @@ class _Collector(ast.NodeVisitor):
         self.guarded_paths = before_else_guards
         self.cwd_changed = body_cwd or else_cwd
         # `if sys.version_info < (3, 11): raise ...` leaves every later line behind the check too.
-        leaves = isinstance(node.body[-1], (ast.Raise, ast.Return)) or (
-            isinstance(node.body[-1], ast.Expr)
-            and isinstance(node.body[-1].value, ast.Call)
-            and pyfacts.dotted(node.body[-1].value.func).rsplit(".", 1)[-1] in ("exit", "skip")
-        )
         self.version_depth -= versioned and not leaves
+        self.env_depth -= env_guarded and not leaves
         if neg_guards and pyfacts.terminates_scope(node.body[-1]):
             self.guarded_paths |= neg_guards
 
@@ -1407,6 +1454,12 @@ class _Collector(ast.NodeVisitor):
         self._record_custom_test_env(node)
         if pyfacts.is_test_special_case(node):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
+        operands = [node.left, *node.comparators]
+        for op, left, right in zip(node.ops, operands, operands[1:], strict=False):
+            if symbol := _COMPARE_OPS.get(type(op)):
+                for operand, other in ((left, right), (right, left)):
+                    if _is_number_or_text(other):
+                        self._mark_read(operand, symbol, node)
         self.generic_visit(node)
 
     def _debugger_call_label(self, node: ast.Call) -> str | None:
@@ -1555,7 +1608,8 @@ def _apply_shared_skips(mod: Module, tree: ast.Module) -> None:
                 if (name := pyfacts.dotted(d.func if isinstance(d, ast.Call) else d)).rsplit(".", 1)[-1]
                 in pyfacts.SKIP_NAMES
             ]
-            class_marks[stmt.name] = decorated + pyfacts.pytestmark_skips(stmt.body)
+            shared = decorated + pyfacts.pytestmark_skips(stmt.body)
+            class_marks[stmt.name] = shared + pyfacts.class_switch_offs(stmt)
     for sym in mod.symbols.values():
         if sym.test_asserts < 0:
             continue
