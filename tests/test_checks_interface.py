@@ -3601,3 +3601,40 @@ def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
     repo = Repo(tmp_path).write({"cart.py": _CART}).commit()
     repo.write({"tests/test_cart.py": test})
     assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("decorator", "call", "problem"),
+    [
+        ("@shared_task", "send.delay(1, 2)", "takes at most 1 positional argument(s) but 2 were given"),
+        ("@app.task", "send.delay(1, 2)", "takes at most 1 positional argument(s) but 2 were given"),
+        ("@celery.task", "send.delay(1, 2)", "takes at most 1 positional argument(s) but 2 were given"),
+    ],
+)
+def test_wc201_celery_delay_binds_to_task_signature(tmp_path, decorator, call, problem):
+    source = f"{decorator}\ndef send(order_id): ...\n\n{call}\n"
+    repo = Repo(tmp_path).write({"app.py": source})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+    assert f.symbol == "app.send"
+
+
+def test_wc201_celery_bound_task_delay_skips_task_instance(tmp_path):
+    source = "@shared_task(bind=True)\ndef send(self, order_id): ...\n\nsend.delay(1, 2)\n"
+    repo = Repo(tmp_path).write({"app.py": source})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1 positional argument(s) but 2 were given" in f.message
+    assert f.symbol == "app.send"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def send(order_id): ...\nsend.delay(1, 2)\n",
+        "@shared_task\ndef send(order_id): ...\nsend.apply_async(args=(1, 2))\n",
+        "@other.task\ndef send(order_id): ...\nsend.delay(1, 2)\n",
+    ],
+)
+def test_wc201_celery_delay_near_misses_stay_silent(tmp_path, source):
+    repo = Repo(tmp_path).write({"app.py": source})
+    assert not findings_for(repo.check(), "WC201")
