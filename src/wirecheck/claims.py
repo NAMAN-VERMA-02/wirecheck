@@ -2490,7 +2490,7 @@ def _says_file_is_new(claim: Claim) -> bool:
         re.search(
             r"\b(?:created?\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:file\s+)?"
             r"|add(?:ed)?\s+(?:an?\s+|the\s+)?(?:new\s+)?file\s+)"
-            rf"[`'\"]?{re.escape(claim.target)}[`'\"]?(?!\s+(?!(?:and|as|with|from|for|by|in|to|that|which|so)\b)\w)",
+            rf"[`'\"]?{re.escape(claim.target)}(?![`'\"]?\s+(?!(?:and|as|with|from|for|by|in|to|that|which|so)\b)\w)",
             claim.text,
             re.IGNORECASE,
         )

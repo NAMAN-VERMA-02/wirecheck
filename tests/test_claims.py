@@ -2922,7 +2922,7 @@ def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, outpu
     [
         "Added `foo.py` to the allowlist.",
         "Added `foo.py` validation.",
-        "Created `foo.py` tests.",
+        "Created `foo.py` helpers.",
         "Created `new.py` and updated `foo.py`.",
         "Added `new.py`, `foo.py` now uses it.",
     ],
