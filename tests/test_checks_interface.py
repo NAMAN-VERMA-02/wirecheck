@@ -544,6 +544,46 @@ def test_wc201_method_call_on_typed_receiver(repo):
     assert "(key, default=...)" in f.hint  # self is not shown to the caller
 
 
+@pytest.mark.parametrize(
+    ("call", "problem"),
+    [
+        ("create_user(*[1, 2, 3])", "takes at most 2 positional"),
+        ("create_user(*(1, 2, 3))", "takes at most 2 positional"),
+        ('create_user("a", "b", *["c"])', "takes at most 2 positional"),
+        ("create_user(*[])", "missing required argument `email`"),
+        ('create_user(**{"email": "a", "bad": 2})', "has no parameter `bad`"),
+        ('create_user("a", **{"email": "b"})', "got multiple values for `email`"),
+        ('create_user(*["a"], nmae="x")', "has no parameter `nmae`"),
+        ('Point(**{"x": 1, "z": 2})', "has no field `z`"),
+    ],
+)
+def test_wc201_literal_unpacking_that_cannot_bind(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'create_user(*["a", "b"])',
+        'create_user(**{"email": "a", "active": False})',
+        'create_user(**{"email": "a", "email": "b"})',
+        'create_user(*["a"], **{})',
+        "create_user(*[1, 2, 3, *args])",
+        "create_user(*[*args], *[1, 2, 3])",
+        'create_user(**{"bad": 2, **opts})',
+        'create_user(**{"bad": 2, args: 1})',
+        'create_user(**{"bad": 2, 3: 1})',
+        'create_user(**{"bad": 2}, **opts)',
+        "create_user(*{1, 2, 3})",
+    ],
+)
+def test_wc201_silent_for_literal_unpacking_that_may_bind(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_keyword_typo_gets_suggestion(repo):
     repo.write(_append("app/api.py", "def again():\n    return create_user('a', nmae='x')\n"))
     (f,) = findings_for(repo.check(), "WC201")
@@ -1123,6 +1163,49 @@ def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
         }
     )
     assert findings_for(repo.check(), "WC201") == []
+
+
+@pytest.mark.parametrize(
+    ("stmt", "expected"),
+    [
+        ('raise "the cart is empty"', "'the cart is empty'"),
+        ('raise f"bad {x}"', "f'bad {x}'"),
+        ("raise 42", "42"),
+        ('raise b"err"', "b'err'"),
+        ("raise None", "None"),
+        ("raise True", "True"),
+    ],
+)
+def test_wc201_raise_literal(repo, stmt, expected):
+    repo.write({"app/m.py": f"def f(x):\n    {stmt}\n"})
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("app/m.py", 2, "raise")
+    assert f"`raise` uses literal `{expected}`" in hit.message
+    assert "BaseException" in hit.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "try:\n        x()\n    except ValueError:\n        raise",
+        'raise ValueError("msg")',
+        'raise ValueError("msg") from None',
+        "raise err",
+        "raise make_err()",
+        "class CustomError(Exception):\n        pass\n    raise CustomError",
+    ],
+    ids=["bare-reraise", "value-error", "from-none", "variable", "call", "subclass"],
+)
+def test_wc201_raise_literal_near_misses_stay_silent(repo, body):
+    repo.write({"app/m.py": f"def f(x, err, make_err):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_raise_literal_alone(repo):
+    existing = 'def f():\n    raise "old"\n'
+    repo.write({"app/m.py": existing}).commit()
+    repo.write({"app/m.py": existing + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
 
 
 # WC202 ------------------------------------------------------------------------------

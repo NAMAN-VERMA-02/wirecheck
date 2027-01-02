@@ -520,6 +520,24 @@ def test_staged_cli_ignores_unstaged_relaxations(project, capsys):
     assert "WC100" in capsys.readouterr().out
 
 
+def test_check_quiet_prints_nothing_without_findings(project, fake_engine, capsys):
+    args = ["check", "--root", str(project)]
+    for option in ("--quiet", "-q"):
+        assert cli.main([*args, option]) == 0
+        assert capsys.readouterr().out == ""
+
+
+def test_check_quiet_still_prints_findings(project, fake_engine, capsys):
+    fake_engine.findings = [ERR]
+    assert cli.main(["check", "--root", str(project), "--quiet"]) == 1
+    assert "WC201" in capsys.readouterr().out
+
+
+def test_check_quiet_keeps_json_complete(project, fake_engine, capsys):
+    assert cli.main(["check", "--root", str(project), "--quiet", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+
+
 def test_check_paths_resolve_from_current_directory_first(project, fake_engine, monkeypatch):
     current_dir = project / "app"
     (current_dir / "pay.py").write_text("VALUE = 1\n")

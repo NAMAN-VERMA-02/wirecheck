@@ -44,6 +44,7 @@ _STDLIB_NOOP_OVERRIDES = {
     ("cmd.Cmd", "emptyline"),
 }
 _NOOP_WORDS = ("noop", "no_op", "do_nothing", "nothing", "dummy", "null", "pass_through", "passthrough")
+_NOOP_CLASS_WORDS = {"null", "noop", "dummy", "fake", "stub"}
 _TAG_LABELS = {"TODO", "XXX/HACK"}
 
 
@@ -190,6 +191,14 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         and sym.stub in {"pass", "ellipsis", "docstring"}
     ):
         return True  # Alembic permits empty migration hooks, including merge revisions.
+    # e.g. `NullLogger`, but not `Nullable`: only whole words of the class name count
+    class_words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", _owner_class(m, sym))
+    if (
+        any(w.lower() in _NOOP_CLASS_WORDS for w in class_words)
+        and sym.stub not in _SEVERE_STUBS
+        and not _markers_in(m, sym)
+    ):
+        return True
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
@@ -498,6 +507,26 @@ def _unconditional_skip_mark(sym: Symbol, mark: str) -> bool:
     )
 
 
+def _class_switch_off(mark: str) -> bool:
+    """`__test__ = False`, or a skip in the setup of the class."""
+    return mark == pyfacts.SWITCHED_OFF or mark.split(": ")[0] in pyfacts.SKIPPING_SETUPS
+
+
+def _already_skipped(old: Symbol) -> bool:
+    """The test had a skip before that did not depend on an `if`."""
+    return any(
+        _class_switch_off(s) or (not s.startswith(pyfacts.SKIP_IN_IF) and s.rsplit(".", 1)[-1] in ("skip", "skipTest"))
+        for s in old.test_skips
+    )
+
+
+def _runs_in_a_subclass(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
+    """A base class that holds the tests and is switched off itself, while its subclasses run them."""
+    owner = sym.qualname.split(".")[0]
+    here = {base.split("[")[0] for info in m.classes.values() for base in info.bases}
+    return owner in here or bool(ctx.index.descendants(f"{m.name}.{owner}"))
+
+
 def _patched_call_hint(ctx: CheckContext, targets: list[str]) -> str:
     if len(targets) == 1:
         target = targets[0]
@@ -638,22 +667,95 @@ def _strip_recipe_comment(command: str) -> str:
     return command
 
 
+_TOX_SECTION = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+_TOX_OPTION = re.compile(r"^([^\s=:#;][^=:]*?)\s*[=:]\s*(.*)$")
+_TOX_COMMANDS_KEYS = frozenset({"commands", "commands_pre", "commands_post"})
+_TOX_IGNORE_OUTCOME_TRUE = re.compile(r"^\s*ignore_outcome\s*[=:]\s*true\s*(?:[#;].*)?$", re.IGNORECASE)
+
+
+def _is_tox_testenv(section: str) -> bool:
+    name = section.strip().lower()
+    return name == "testenv" or name.startswith("testenv:")
+
+
+def _strip_tox_command(raw: str) -> tuple[bool, str]:
+    """Return (has_leading_dash, command) for a tox command line."""
+    command = _strip_recipe_comment(raw).strip()
+    if command.startswith("-"):
+        return True, command[1:].lstrip()
+    return False, command
+
+
+def _parse_tox_testenvs(lines: list[str]) -> tuple[dict[int, str], dict[int, str], dict[str, list[str]]]:
+    """Parse tox.ini into (command_lines, section_of, section_commands) for testenv sections."""
+    command_lines: dict[int, str] = {}
+    section_of: dict[int, str] = {}
+    section_commands: dict[str, list[str]] = {}
+    section: str | None = None
+    in_commands = False
+
+    for no, line in enumerate(lines, 1):
+        sec_match = _TOX_SECTION.match(line)
+        if sec_match:
+            sec_name = sec_match.group(1).strip().lower()
+            section = sec_name if _is_tox_testenv(sec_name) else None
+            in_commands = False
+            continue
+        if section is None:
+            continue
+        section_of[no] = section
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if line[:1].isspace():
+            if in_commands:
+                command_lines[no] = stripped
+                _, cmd = _strip_tox_command(stripped)
+                if cmd:
+                    section_commands.setdefault(section, []).append(cmd)
+            continue
+        in_commands = False
+        opt_match = _TOX_OPTION.match(line)
+        if opt_match and opt_match.group(1).strip().lower() in _TOX_COMMANDS_KEYS:
+            in_commands = True
+            section_commands.setdefault(section, [])
+            value = opt_match.group(2).strip()
+            if value:
+                command_lines[no] = value
+                _, cmd = _strip_tox_command(value)
+                if cmd:
+                    section_commands[section].append(cmd)
+
+    return command_lines, section_of, section_commands
+
+
+def _tox_section_runs_tests(section: str, section_commands: dict[str, list[str]]) -> bool:
+    cmds = section_commands.get(section)
+    if cmds is None and section != "testenv":
+        cmds = section_commands.get("testenv")
+    return bool(cmds) and any(_runs_tests(cmd) for cmd in cmds)
+
+
 def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
-    """WC403: a CI step that runs the tests and can no longer fail.
+    """WC403: a CI step, recipe, or tox env that runs the tests and can no longer fail.
 
     A step that runs the tests, then hides a failure with `|| true`, `|| :`, `|| exit 0`
     or `; true`, or a new `continue-on-error: true` on that step, turns a red suite green
-    for the job. The workflow file is read as text: wirecheck has no YAML parser.
+    for the job. In `tox.ini`, a leading `-` on a test command or `ignore_outcome = true`
+    in a test environment has the same effect. The files are read as text: wirecheck has
+    no YAML parser.
     """
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
-        if recipe and ctx.config.is_excluded(path):
+        tox = PurePosixPath(path).name.lower() == "tox.ini"
+        if (recipe or tox) and ctx.config.is_excluded(path):
             continue
-        if not recipe and not _WORKFLOW_PATH.match(path):
+        if not recipe and not tox and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
             continue
+        tox_commands, tox_sections, tox_section_commands = _parse_tox_testenvs(lines) if tox else ({}, {}, {})
         old_recipe_lines = (
             {line.strip() for line in (ctx.changes.base_sources.get(path) or "").splitlines() if line[:1].isspace()}
             if recipe
@@ -665,6 +767,35 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             line = lines[no - 1]
             ignore = _SUPPRESS_RE.search(line)
             if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
+            if tox:
+                if (raw := tox_commands.get(no)) is not None:
+                    has_dash, command = _strip_tox_command(raw)
+                    if has_dash and _runs_tests(command):
+                        yield finding(
+                            "WC403",
+                            Severity.WARNING,
+                            path,
+                            no,
+                            "this tox command runs the tests with `-`, hiding test failures",
+                            "Remove the leading `-` so failing tests fail the tox environment.",
+                        )
+                elif (
+                    (sec := tox_sections.get(no)) is not None
+                    and _TOX_IGNORE_OUTCOME_TRUE.match(line)
+                    and _tox_section_runs_tests(sec, tox_section_commands)
+                ):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        (
+                            "this tox environment runs the tests but `ignore_outcome = true`"
+                            " keeps failures from failing it"
+                        ),
+                        "Remove `ignore_outcome = true` so failing tests fail the tox environment.",
+                    )
                 continue
             if recipe:
                 if not line[:1].isspace():
@@ -1886,6 +2017,10 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
             ]
             # A direct module skip and a pre-existing unconditional mark do not newly skip a test.
             # Leave the comparisons of existing non-module markers, skipif and xfail unchanged.
+            if any(map(_class_switch_off, added_skips)) and (
+                _already_skipped(old) or not _may_be_collected(m, new) or _runs_in_a_subclass(ctx, m, new)
+            ):
+                added_skips = [s for s in added_skips if not _class_switch_off(s)]
             module_skip = pyfacts.PYTEST_MODULE_SKIP
             if module_skip in old.test_skips:
                 added_skips = [s for s in added_skips if not _unconditional_skip_mark(new, s)]
