@@ -2576,6 +2576,22 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                 return Verdict(claim, "backed", gone[0].old_path or gone[0].path)
             if hit:
                 return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but not removed")
+        elif claim.verb == "add":
+            added = [f for f in hit if f.status == "added"]
+            if added:
+                return Verdict(claim, "backed", added[0].path)
+            if ev.truncated:
+                return Verdict(claim, "unknown", "some patches are missing")
+            if hit:
+                if any(f.overwritten for f in hit):
+                    return Verdict(
+                        claim, "unknown", f"`{hit[0].path}` was overwritten; whether it existed before is unknown"
+                    )
+                if hit[0].status == "removed":
+                    return Verdict(claim, "unbacked", f"`{hit[0].path}` is removed, not added")
+                if hit[0].status == "renamed":
+                    return Verdict(claim, "unbacked", f"`{hit[0].path}` is renamed, not added")
+                return Verdict(claim, "unbacked", f"`{hit[0].path}` is modified, not added")
         elif hit:
             return Verdict(claim, "backed", hit[0].path)
         if ev.truncated:

@@ -751,6 +751,47 @@ def test_deleted_file_must_be_removed_not_just_edited():
     assert bad("Updated `app/old.py`", ev(edited)) == []
 
 
+def test_created_file_must_be_added_not_modified_or_removed():
+    added = C.FileDiff("foo.py", status="added")
+    modified = C.FileDiff("foo.py", status="modified")
+    removed = C.FileDiff("foo.py", status="removed")
+    renamed = C.FileDiff("foo.py", status="renamed", old_path="bar.py")
+    overwritten = C.FileDiff("foo.py", status="modified", overwritten=True)
+
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(added))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+    for diff in (modified, removed, renamed):
+        verdicts, findings = C.check_report("Created file `foo.py`.", ev(diff))
+        assert [v.status for v in verdicts] == ["unbacked"]
+        assert [f.rule for f in findings] == ["WC601"]
+
+    # Absent file
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev())
+    assert [v.status for v in verdicts] == ["unbacked"]
+    assert [f.rule for f in findings] == ["WC601"]
+
+    # Incomplete (truncated) evidence
+    verdicts, findings = C.check_report("Created file `foo.py`.", C.Evidence(files=[modified], truncated=True))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+    # Overwritten file where prior existence is unknown
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(overwritten))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+    # Multiple matching entries: one added is sufficient
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(modified, added))
+    assert [v.status for v in verdicts] == ["backed"]
+    assert findings == []
+
+    # Near-miss: modification claims remain backed for modified files
+    assert bad("Updated `foo.py`.", ev(modified)) == []
+    assert bad("Modified `foo.py`.", ev(modified)) == []
+
+
 def test_removing_a_symbol_from_a_changed_file_stays_backed():
     edited = C.FileDiff("app/old.py", removed=["def legacy_lookup(x):"])
     assert bad("Removed `legacy_lookup` from `app/old.py`", ev(edited)) == []
