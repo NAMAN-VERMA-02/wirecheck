@@ -252,6 +252,61 @@ def test_check_formats_and_output(project, fake_engine, capsys, tmp_path):
     assert "\033[31m" in capsys.readouterr().out
 
 
+def test_check_several_outputs_from_one_run(project, fake_engine, capsys, tmp_path):
+    fake_engine.findings = [ERR]
+    sarif = tmp_path / "out" / "r.sarif"
+    summary = tmp_path / "summary.md"
+    code = cli.main(
+        [
+            "check",
+            "--root",
+            str(project),
+            "--output",
+            f"sarif={sarif}",
+            "--output",
+            "github=-",
+            "--output",
+            "text=-",
+            "--output",
+            f"markdown={summary}",
+        ]
+    )
+    assert code == 1
+    assert len(fake_engine.calls) == 1  # one check feeds every output
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    annotations, _, log = captured.out.partition("\napp/a.py\n")
+    assert annotations.startswith("::error file=app/a.py,line=2,")
+    assert "WC201" in log
+    assert json.loads(sarif.read_text())["version"] == "2.1.0"
+    assert "WC201" in summary.read_text()
+
+
+def test_check_plain_output_keeps_format_and_equals_in_path(project, fake_engine, capsys, tmp_path):
+    fake_engine.findings = [ERR]
+    plain = tmp_path / "report=final.json"
+    typed = tmp_path / "r.md"
+    code = cli.main(
+        ["check", "--root", str(project), "--format", "json", "--output", str(plain), "-o", f"markdown={typed}"]
+    )
+    assert code == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "1 error" in captured.err
+    assert json.loads(plain.read_text())["counts"]["error"] == 1
+    assert "WC201" in typed.read_text()
+
+
+def test_check_output_rejects_duplicates_and_missing_file(project, fake_engine, capsys, tmp_path):
+    out_file = tmp_path / "r.sarif"
+    for outputs in ([f"sarif={out_file}", f"json={out_file}"], ["sarif="], [""]):
+        args = ["check", "--root", str(project)]
+        for output in outputs:
+            args += ["--output", output]
+        assert cli.main(args) == 2
+        assert capsys.readouterr().err.startswith("wirecheck: --output:")
+    assert fake_engine.calls == []  # rejected before the check runs
+
+
 @pytest.mark.parametrize("output", ["app", "app/a.py/report.json"])
 @pytest.mark.parametrize("debug", [False, True])
 def test_check_output_path_errors(project, fake_engine, capsys, monkeypatch, output, debug):
@@ -433,7 +488,11 @@ def test_action_yml_is_well_formed():
     assert any(u.startswith("actions/setup-python@v") for u in uses)
     assert any(u.startswith("github/codeql-action/upload-sarif@v") for u in uses)
     script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "check")
-    assert "--format sarif --output" in script and "--format github" in script
+    assert script.count("wirecheck check") == 1  # one run feeds SARIF, annotations, log and summary
+    assert '--output "sarif=$SARIF"' in script
+    assert '--output "github=-"' in script
+    assert '--output "$WC_FORMAT=-"' in script
+    assert '--output "markdown=$SUMMARY"' in script
 
 
 def test_budget_must_be_positive(project, capsys):
@@ -488,6 +547,24 @@ def test_staged_cli_ignores_unstaged_relaxations(project, capsys):
     (project / ".wirecheck.toml").write_text('disable = ["WC100"]\n')
     assert cli.main(["check", "--staged", "--root", str(project)]) == 1
     assert "WC100" in capsys.readouterr().out
+
+
+def test_check_quiet_prints_nothing_without_findings(project, fake_engine, capsys):
+    args = ["check", "--root", str(project)]
+    for option in ("--quiet", "-q"):
+        assert cli.main([*args, option]) == 0
+        assert capsys.readouterr().out == ""
+
+
+def test_check_quiet_still_prints_findings(project, fake_engine, capsys):
+    fake_engine.findings = [ERR]
+    assert cli.main(["check", "--root", str(project), "--quiet"]) == 1
+    assert "WC201" in capsys.readouterr().out
+
+
+def test_check_quiet_keeps_json_complete(project, fake_engine, capsys):
+    assert cli.main(["check", "--root", str(project), "--quiet", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
 
 
 def test_check_paths_resolve_from_current_directory_first(project, fake_engine, monkeypatch):

@@ -31,6 +31,7 @@ from ..pyfacts import (
     _walk_own,
     annotation_type,
     dotted,
+    excerpt,
     local_types,
     normalise_data_path,
 )
@@ -511,9 +512,10 @@ def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
 
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: calls to modules, calls with incompatible arguments, `await` on a plain function,
-    or `for`/`async for` on the wrong kind of function."""
+    `for`/`async for` on the wrong kind of function, or a method that is tested without calling it."""
     yield from _none_result_misuses(ctx)
     yield from _unawaited_calls(ctx)
+    yield from _uncalled_methods(ctx)
     yield from methods_without_self(ctx)
     yield from _bad_for_loops(ctx)
     for m in ctx.changed_modules():
@@ -1286,6 +1288,8 @@ def _property_calls(ctx: CheckContext) -> Iterator[Finding]:
 
 
 _METHOD_KINDS = ("instance", "static", "class")
+# `MemberAccess.value_use` kinds that test a value, which a method object never answers.
+_TEST_USES = ("if", "while", "<", "<=", ">", ">=", "==")
 
 
 def _former_properties(ctx: CheckContext) -> dict[str, tuple[Symbol, bool]]:
@@ -1376,7 +1380,7 @@ def _former_property_reads(ctx: CheckContext) -> Iterator[Finding]:
                     key = (previous.receiver, previous.attr, previous.value_use[0])
                     old_types.setdefault(key, set()).add(previous.type_expr)
         for acc in m.member_accesses:
-            if acc.attr not in names or not acc.value_use:
+            if acc.attr not in names or not acc.value_use or acc.value_use[0] in _TEST_USES:
                 continue
             kind, start, end = acc.value_use
             if ctx.changes.touches(m.path, start, end):
@@ -1442,6 +1446,56 @@ def _swap_finding(m: Module, call: CallSite, target: Target, moved: list[tuple[s
         f"{fix} New signature: {signature_hint(target.label, _display_spec(target), new_sym)}",
         target.fq,
     )
+
+
+def _uncalled_methods(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: a new condition or comparison that uses a method without calling it."""
+    idx = ctx.index
+    patched: set[str] | None = None
+    for m in ctx.changed_modules():
+        for acc in m.member_accesses:
+            if not acc.value_use or acc.value_use[0] not in _TEST_USES or not ctx.is_new_line(m, acc.line):
+                continue
+            cls = idx.resolve_type(m, acc.type_expr)
+            # "" is nobody's member, so only a fully known class and ancestry answers False.
+            if cls is None or acc.via_property or idx.class_has_member(cls, "") is not False:
+                continue
+            owner = _known_dispatch_owner(idx, cls, acc.attr, _METHOD_KINDS)
+            if owner is None or acc.attr in idx.foreign_attr_stores:
+                continue
+            infos = [idx.class_info(fq)[1] for fq in (cls, *_ancestors(idx, cls))]  # type: ignore[index]
+            # `self.x = ...` in a base hides the method, and a Protocol's implementation may use a plain attribute.
+            if any(
+                acc.attr in info.instance_attrs or any(b.split("[")[0].endswith("Protocol") for b in info.bases)
+                for info in infos
+            ):
+                continue
+            if patched is None:
+                patched = {p.target.rsplit(".", 1)[-1] for mod in idx.every_module() for p in mod.patch_targets}
+            o_mod, info = idx.class_info(owner)  # type: ignore[misc]
+            sym = o_mod.symbols.get(f"{info.name}.{acc.attr}")
+            # A test may patch it by a dotted string, which `patch_targets` does not keep for `monkeypatch`.
+            if acc.attr in patched or (m.is_test and acc.attr in m.string_refs):
+                continue
+            if sym is None or sym.decorators not in ([], ["classmethod"], ["staticmethod"]):
+                continue
+            op = acc.value_use[0]
+            if op in ("if", "while"):
+                effect = f"the `{op}` condition is always true"
+            elif op == "==":
+                effect = "`==` is always False"
+            else:
+                effect = f"`{op}` raises TypeError"
+            spec = bound_spec(sym.params, "staticmethod" not in sym.decorators)
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{acc.receiver}.{acc.attr}` is a method that is not called, so {effect}",
+                f"Call it. Signature: {signature_hint(sym.qualname, spec, sym)}",
+                f"{owner}.{acc.attr}",
+            )
 
 
 def _unawaited_calls(ctx: CheckContext) -> Iterator[Finding]:
@@ -2371,7 +2425,7 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
 
 
 def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
-    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    """WC201: `raise` with a literal, or `raise`/`except` with a project class that does not inherit from `BaseException`."""
     known: dict[str, bool] = {}  # class -> it is certainly no exception
     for m in ctx.changed_modules():
         source = _read_text(ctx, m.path, encoding="utf-8-sig")
@@ -2385,6 +2439,18 @@ def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Raise) and node.exc is not None:
                 if not ctx.is_new_line(m, node.lineno):
+                    continue
+                if isinstance(node.exc, (ast.Constant, ast.JoinedStr)):
+                    shown = excerpt(ast.unparse(node.exc))
+                    yield finding(
+                        "WC201",
+                        Severity.ERROR,
+                        m,
+                        node.lineno,
+                        f"`raise` uses literal `{shown}`, which is not an exception",
+                        "Raise an exception instance (a subclass of `BaseException`), such as `raise ValueError(...)`.",
+                        "raise",
+                    )
                     continue
                 target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
                 yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)

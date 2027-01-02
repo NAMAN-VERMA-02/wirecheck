@@ -1226,6 +1226,12 @@ _PATH = re.compile(rf"`?((?:(?<![\w./@*-])/)?(?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?
 _PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
+_CHANGE_IN_FILE = re.compile(
+    r"^(?:(?:I|We|This PR|This change)\s+)?"
+    r"(?:Added\s+(?:logging|type\s+hints|tests?|(?:a\s+)?(?:docstrings?|comments?)|validation|error\s+handling)\s+to"
+    r"|Removed\s+.+?\s+from|(?P<fixed>Fixed)\s+.+?\s+in)\s+$",
+    re.IGNORECASE,
+)
 _STOP_WORDS = re.compile(
     r"\b(to|in|into|for|from|of|on|at|with|within|inside|under|via|by|when|so|because|that|which|"
     r"where|across|around|after|before|using|through|against|between|per)\b",
@@ -1832,6 +1838,22 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             name = _symbol_name(nm.group(1))
             if name:
                 add(Claim("symbol", no, st, verb="add", target=name))
+        # "Added logging to x.py" says x.py changed, not that it was created.
+        clause = _first_clause(st)
+        for path, pos, end in _iter_paths(clause):
+            match = _CHANGE_IN_FILE.fullmatch(clause[:pos])
+            if not match:
+                continue
+            if match["fixed"] and re.search(r"\btests?\b", clause[:pos], re.I):
+                continue  # a failing test is usually fixed in the code it tests
+            # A crash in one file can be fixed by editing another.
+            if (
+                match["fixed"]
+                and (by := re.search(r"\bby\b", clause[end:], re.I))
+                and any(other != path for other, _, _ in _iter_paths(clause[end + by.end() :]))
+            ):
+                continue
+            add(Claim("file", no, st, verb="change", target=path))
         if not verb_m:
             continue
         word, rest = verb_m.group(1).lower(), verb_m.group(2)

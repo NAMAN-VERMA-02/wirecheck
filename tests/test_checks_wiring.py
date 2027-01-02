@@ -204,6 +204,19 @@ def test_wc302_new_module_never_imported(repo):
     assert not findings_for(repo.check(), "WC301")  # reported once, at module level
 
 
+def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
+    locustfile = "from locust import HttpUser\n\nclass WebsiteUser(HttpUser):\n    pass\n"
+    repo.write(
+        {
+            "locustfile.py": locustfile,
+            "load/locustfile.py": locustfile,
+            "unused.py": "def run(): pass\n",
+        }
+    )
+    (finding,) = findings_for(repo.check(), "WC302")
+    assert "`unused`" in finding.message
+
+
 def test_wc302_silent_for_a_pyw_script(repo):
     # A .pyw file is a Windows GUI script, not an importable module: it must be
     # checked like Python code but never flagged as an unwired module.
@@ -264,6 +277,21 @@ def test_wc302_silent_when_imported_or_entry_point(repo):
         }
     )
     assert not findings_for(repo.check(), "WC302")
+
+
+@pytest.mark.parametrize("path", ["wsgi.py", "asgi.py", "settings.py", "urls.py"])
+def test_wc302_silent_for_top_level_entry_files(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "Project\n"}).commit()
+    repo.write({path: "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC302")
+
+
+@pytest.mark.parametrize("path", ["my_wsgi.py", "helper.py"])
+def test_wc302_still_reports_unimported_top_level_module(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "Project\n"}).commit()
+    repo.write({path: "VALUE = 1\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.path == path
 
 
 @pytest.mark.parametrize("statement", ["import two", "from two import f"])
@@ -493,7 +521,10 @@ def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
     assert not findings_for(short.check(), "WC304")
 
 
-@pytest.mark.parametrize("template_name", [".env.example", ".env.sample", ".env.template"])
+@pytest.mark.parametrize(
+    "template_name",
+    [".env.example", ".env.sample", ".env.template", ".env.dist", "env.example", ".env.local.example"],
+)
 def test_wc304_new_env_var_missing_from_env_template(tmp_path, template_name):
     repo = (
         Repo(tmp_path)
@@ -637,6 +668,23 @@ def test_wc304_silent_when_env_read_moved_across_files(tmp_path):
             "app/new.py": "import os\n\nLEGACY = os.environ['MOVED_KEY']\n",
         }
     )
+    assert not findings_for(repo.check(), "WC304")
+
+
+@pytest.mark.parametrize("private_name", [".env", ".env.local", "env"])
+def test_wc304_private_env_files_are_not_templates(tmp_path, private_name):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                private_name: "DATABASE_URL=postgres://localhost/app\n",
+                "app/__init__.py": "",
+                "app/billing.py": "import os\n\ndef db_url():\n    return os.environ['DATABASE_URL']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/billing.py": "import os\n\ndef stripe_key():\n    return os.environ['STRIPE_KEY']\n"})
     assert not findings_for(repo.check(), "WC304")
 
 

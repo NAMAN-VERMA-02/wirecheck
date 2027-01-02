@@ -93,20 +93,36 @@ runs:
         BASE_ARGS=(--settings-from-base)
         if [ -n "$WC_BASE" ]; then BASE_ARGS+=(--base "$WC_BASE"); fi
         SARIF="${RUNNER_TEMP:-.}/wirecheck.sarif"
+        case "$WC_FORMAT" in
+          text|json|markdown|github) ;;
+          *)
+            echo "::error title=wirecheck::format must be text, json, markdown or github, got $WC_FORMAT"
+            exit 2
+            ;;
+        esac
 
-        wirecheck check "${BASE_ARGS[@]}" --format sarif --output "$SARIF" --fail-on never --no-color
-        sarif_status=$?
+        # One check, every consumer: SARIF to its file, annotations and the
+        # log report to standard output in that order, the markdown summary
+        # to a file that is appended below. The exit code is the fail-on
+        # verdict (or 2 on error), exactly as the separate log run gave.
+        OUTPUT_ARGS=(--output "sarif=$SARIF")
         if [ "$WC_ANNOTATIONS" = "true" ]; then
-          wirecheck check "${BASE_ARGS[@]}" --format github --fail-on never --no-color
+          OUTPUT_ARGS+=(--output "github=-")
         fi
-        wirecheck check "${BASE_ARGS[@]}" --format "$WC_FORMAT" --fail-on "$WC_FAIL_ON" --no-color
+        OUTPUT_ARGS+=(--output "$WC_FORMAT=-")
+        SUMMARY=""
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          SUMMARY="${RUNNER_TEMP:-.}/wirecheck-summary.md"
+          OUTPUT_ARGS+=(--output "markdown=$SUMMARY")
+        fi
+
+        wirecheck check "${BASE_ARGS[@]}" "${OUTPUT_ARGS[@]}" --fail-on "$WC_FAIL_ON" --no-color
         status=$?
-        if [ "$sarif_status" -ge 2 ]; then status=$sarif_status; fi
 
         echo "sarif-file=$SARIF" >> "$GITHUB_OUTPUT"
         echo "exit-code=$status" >> "$GITHUB_OUTPUT"
-        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          wirecheck check "${BASE_ARGS[@]}" --format markdown --fail-on never --no-color >> "$GITHUB_STEP_SUMMARY"
+        if [ -n "$SUMMARY" ] && [ -f "$SUMMARY" ]; then
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
         fi
         exit 0
 
