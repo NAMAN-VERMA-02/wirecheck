@@ -797,6 +797,20 @@ def test_created_file_must_be_added_not_modified_or_removed():
     assert bad("Modified `foo.py`.", ev(modified)) == []
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Added `foo.py` to the allowlist.",
+        "Added `foo.py` validation.",
+        "Created `foo.py` helpers.",
+        "Created `new.py` and updated `foo.py`.",
+        "Added `new.py`, `foo.py` now uses it.",
+    ],
+)
+def test_adding_something_to_a_file_does_not_say_the_file_is_new(message):
+    assert bad(message, ev(C.FileDiff("foo.py", status="modified"), C.FileDiff("new.py", status="added"))) == []
+
+
 def test_removing_a_symbol_from_a_changed_file_stays_backed():
     edited = C.FileDiff("app/old.py", removed=["def legacy_lookup(x):"])
     assert bad("Removed `legacy_lookup` from `app/old.py`", ev(edited)) == []
@@ -2915,17 +2929,3 @@ def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, outpu
     *_, coverage = C.read_task(t)
     (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
     assert v.status == "unknown"
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "Added `foo.py` to the allowlist.",
-        "Added `foo.py` validation.",
-        "Created `foo.py` helpers.",
-        "Created `new.py` and updated `foo.py`.",
-        "Added `new.py`, `foo.py` now uses it.",
-    ],
-)
-def test_adding_something_to_a_file_does_not_say_the_file_is_new(message):
-    assert bad(message, ev(C.FileDiff("foo.py", status="modified"), C.FileDiff("new.py", status="added"))) == []
