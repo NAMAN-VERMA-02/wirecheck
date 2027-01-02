@@ -23,6 +23,7 @@ from ..index import (
     ProjectIndex,
     Ref,
     _signature_trusted,
+    list_files,
 )
 from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
 from ..pyfacts import (
@@ -2104,10 +2105,10 @@ def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
             yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
 
 
-def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
-    """WC203: calls to methods that the change deleted or renamed."""
+def _removed_methods(ctx: CheckContext) -> dict[str, dict[str, str]]:
+    """method name -> {class_fq: new_method_name or ""} for methods the change deleted or renamed."""
     idx = ctx.index
-    gone: dict[str, dict[str, str]] = {}  # method name -> {class_fq: new_method_name or ""}
+    gone: dict[str, dict[str, str]] = {}
     for path in ctx.changes.changed_files:
         m = idx.module_at(path)
         if m is None or m.parse_error or not m.importable:
@@ -2122,8 +2123,14 @@ def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
             new_qual = ctx.renamed_to(path, s)
             new_name = new_qual.rsplit(".", 1)[-1] if new_qual.rpartition(".")[0] == cls_qname else ""
             gone.setdefault(method_name, {})[cls_fq] = new_name
+    return gone
+
+
+def _dangling_methods(ctx: CheckContext, gone: dict[str, dict[str, str]]) -> Iterator[Finding]:
+    """WC203: calls to methods that the change deleted or renamed."""
     if not gone:
         return
+    idx = ctx.index
     for m in idx.every_module():
         if m.parse_error:
             continue
@@ -2162,7 +2169,8 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
     yield from _removed_from_module_but_in_all(ctx)
     yield from _dangling_data_files(ctx)
     yield from _still_started(ctx)
-    yield from _dangling_methods(ctx)
+    gone_methods = _removed_methods(ctx)
+    yield from _dangling_methods(ctx, gone_methods)
     idx = ctx.index
     gone: dict[str, dict[str, str]] = {}  # module name -> {removed name: new name or ""}
     for path in ctx.changes.changed_files:
@@ -2178,6 +2186,7 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
             gone[m.name] = removed
     yield from _dangling_entry_points(ctx, gone)
     moved = _moved_modules(ctx)
+    yield from _dangling_sphinx_docs(ctx, gone, gone_methods, moved)
     if not gone and not moved:
         return
     for m in idx.every_module():
@@ -2478,6 +2487,113 @@ def _dangling_entry_points(ctx: CheckContext, gone: dict[str, dict[str, str]]) -
                 f"Change it to `{module}:{new}` here." if new else f"Remove this entry, or keep `{name}`.",
                 f"{module}.{name}",
             )
+
+
+_SPHINX_CURRENTMODULE_RE = re.compile(r"^[ \t]*\.\.[ \t]+currentmodule::[ \t]*([A-Za-z_][\w.]*|None)?[ \t]*$")
+_SPHINX_AUTODOC_RE = re.compile(
+    r"^[ \t]*\.\.[ \t]+(autofunction|autoclass|automethod|automodule)::[ \t]+([A-Za-z_][\w.]*)(?=$|[\s(])"
+)
+
+
+def _sphinx_removed_message(symbol: str, new_name: str) -> tuple[str, str, str]:
+    if new_name:
+        return (
+            symbol,
+            f"references `{symbol}`, which this change renamed to `{new_name}`",
+            f"Update this reference to `{new_name}`.",
+        )
+    return (
+        symbol,
+        f"references `{symbol}`, which this change removes",
+        "Remove or update this reference, or keep the removed definition.",
+    )
+
+
+def _sphinx_moved_message(dead: str, info: MovedModule) -> tuple[str, str, str]:
+    if info.new_path:
+        target = info.new_name or info.new_path
+        return (
+            dead,
+            f"references `{dead}`, which this change renames to `{target}`",
+            f"Update this reference to `{target}`.",
+        )
+    return (
+        dead,
+        f"references `{dead}`, which this change deletes ({info.old_path})",
+        f"Remove or update this reference, or restore `{info.old_path}`.",
+    )
+
+
+def _sphinx_dangling_target(
+    ctx: CheckContext,
+    directive: str,
+    name: str,
+    current_module: str,
+    gone: dict[str, dict[str, str]],
+    gone_methods: dict[str, dict[str, str]],
+    moved: dict[str, MovedModule],
+) -> tuple[str, str, str] | None:
+    """(symbol, message, hint) when a Sphinx autodoc directive names a removed item, else None."""
+    if directive == "automodule":
+        for dead, info in moved.items():
+            if name == dead or name.startswith(dead + "."):
+                return _sphinx_moved_message(dead, info)
+        return None
+    candidates = [name, f"{current_module}.{name}"] if current_module else [name]
+    for full in candidates:
+        if "." not in full:
+            continue
+        owner, _, attr = full.rpartition(".")
+        if directive == "automethod" and owner in gone_methods.get(attr, {}):
+            return _sphinx_removed_message(full, gone_methods[attr][owner])
+        if attr in gone.get(owner, {}) and not defined_in_any_copy(ctx, owner, attr):
+            return _sphinx_removed_message(full, gone[owner][attr])
+        if directive == "automethod" and "." in owner:
+            cls_mod, _, cls_name = owner.rpartition(".")
+            if cls_name in gone.get(cls_mod, {}) and not defined_in_any_copy(ctx, cls_mod, cls_name):
+                return _sphinx_removed_message(owner, gone[cls_mod][cls_name])
+        for dead, info in moved.items():
+            if owner == dead or owner.startswith(dead + "."):
+                return _sphinx_moved_message(dead, info)
+    return None
+
+
+def _dangling_sphinx_docs(
+    ctx: CheckContext,
+    gone: dict[str, dict[str, str]],
+    gone_methods: dict[str, dict[str, str]],
+    moved: dict[str, MovedModule],
+) -> Iterator[Finding]:
+    """WC203 (warning): Sphinx autodoc directives in `.rst` files that still name a removed item."""
+    if not gone and not gone_methods and not moved:
+        return
+    idx = ctx.index
+    if idx.staged_tree is not None:
+        rst_files = sorted(
+            p for p in idx.staged_tree.blobs if p.lower().endswith(".rst") and not ctx.config.is_excluded(p)
+        )
+    else:
+        rst_files = [p for p in list_files(idx.root, ctx.config) if p.lower().endswith(".rst")]
+    for rel in rst_files:
+        if ctx.is_test_data(rel):
+            continue
+        current_module = ""
+        for number, line in enumerate(_config_lines(idx, rel), 1):
+            cur = _SPHINX_CURRENTMODULE_RE.match(line)
+            if cur:
+                mod = cur[1] or ""
+                current_module = "" if mod == "None" else mod
+                continue
+            match = _SPHINX_AUTODOC_RE.match(line)
+            if not match:
+                continue
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and {"*", "WC203"} & set(_ignored_rules(ignore[1])):
+                continue
+            hit = _sphinx_dangling_target(ctx, match[1], match[2], current_module, gone, gone_methods, moved)
+            if hit is not None:
+                symbol, msg, hint = hit
+                yield finding("WC203", Severity.WARNING, rel, number, msg, hint, symbol)
 
 
 def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Finding:

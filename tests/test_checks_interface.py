@@ -2710,6 +2710,95 @@ def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, ol
     assert not findings_for(repo.check(), "WC203")
 
 
+# WC203: Sphinx autodoc references in .rst files -------------------------------------
+def test_wc203_sphinx_rst_autofunction_full_name(tmp_path):
+    store = "def load():\n    return 1\n\n\ndef keep():\n    return 2\n"
+    docs = "API\n===\n\n.. autofunction:: app.store.load\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 4, "warning", "app.store.load")
+    assert f.message == "references `app.store.load`, which this change removes"
+    assert f.hint
+
+
+def test_wc203_sphinx_rst_currentmodule_short_name(tmp_path):
+    store = "def load():\n    return 1\n\n\ndef keep():\n    return 2\n"
+    docs = (
+        "API\n===\n\n"
+        ".. currentmodule:: app.store\n\n"
+        ".. autofunction:: load\n"
+        ".. autofunction:: keep\n"
+    )
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 6, "warning", "app.store.load")
+    assert "removes" in f.message
+
+
+def test_wc203_sphinx_rst_autoclass_and_automethod(tmp_path):
+    store = (
+        "class Store:\n"
+        "    def load(self):\n"
+        "        return 1\n\n"
+        "    def save(self):\n"
+        "        return 2\n\n\n"
+        "class Legacy:\n"
+        "    pass\n"
+    )
+    docs = (
+        ".. currentmodule:: app.store\n\n"
+        ".. autoclass:: Legacy\n"
+        ".. automethod:: Store.load\n"
+        ".. automethod:: app.store.Store.save\n"
+    )
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "class Store:\n    def save(self):\n        return 2\n"})
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value, f.symbol) for f in found] == [
+        ("docs/api.rst", 3, "warning", "app.store.Legacy"),
+        ("docs/api.rst", 4, "warning", "app.store.Store.load"),
+    ]
+
+
+def test_wc203_sphinx_rst_automodule_deleted(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": "def load():\n    return 1\n",
+                "docs/api.rst": ".. automodule:: app.store\n   :members:\n",
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/store.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 1, "warning", "app.store")
+    assert "deletes" in f.message
+
+
+def test_wc203_sphinx_rst_near_misses_stay_silent(tmp_path):
+    files = {
+        "app/__init__.py": "",
+        "app/store.py": "def load():\n    return 1\n\n\ndef keep():\n    return 2\n",
+        "app/other.py": "def load():\n    return 3\n",
+        "docs/api.rst": (
+            ".. currentmodule:: app.other\n\n"
+            ".. autofunction:: load\n"
+            ".. currentmodule:: app.store\n"
+            ".. autofunction:: keep\n"
+            ".. currentmodule:: None\n"
+            ".. autofunction:: load\n"
+        ),
+    }
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    assert not findings_for(repo.check(), "WC203")
+
+
 @pytest.mark.parametrize(
     "call, problem",
     [
