@@ -510,28 +510,13 @@ def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
         yield from _visit_for_loops(ctx, m, tree, frozenset(), False)
 
 
-def _returns_a_function(tree: ast.Module, qual: str) -> bool:
-    """True if the named function returns a nested function / lambda / Callable."""
-    target = qual.split(".")[-1]
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        if node.name != target:
-            continue
-        if node.returns is not None and "Callable" in ast.unparse(node.returns):
-            return True
-        nested = {
-            n.name for n in ast.walk(node) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n is not node
-        }
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.FunctionDef | ast.AsyncFunctionDef) and sub is not node:
-                continue
-            if isinstance(sub, ast.Return) and sub.value is not None:
-                if isinstance(sub.value, ast.Lambda):
-                    return True
-                if isinstance(sub.value, ast.Name) and sub.value.id in nested:
-                    return True
-    return False
+def _is_fastapi_depends(ctx: CheckContext, m: Module, name: str) -> bool:
+    """`Depends` or `Security` of FastAPI, as `m` imports it."""
+    root, _, attr = name.partition(".")
+    imp = ctx.index._import_binding(m, root)
+    if imp is None or (imp.module or "").split(".")[0] != "fastapi":
+        return False
+    return (attr or imp.name) in ("Depends", "Security") and bool(attr) == (imp.name is None)
 
 
 def _depends_called_functions(ctx: CheckContext) -> Iterator[Finding]:
@@ -541,57 +526,39 @@ def _depends_called_functions(ctx: CheckContext) -> Iterator[Finding]:
         if m.language != "python" or m.path in ctx.notebooks:
             continue
         source = _read_text(ctx, m.path, encoding="utf-8-sig")
-        if not source or "Depends" not in source:
+        if not source or not ("Depends" in source or "Security" in source):
             continue
         try:
             tree = ast.parse(source)
         except SyntaxError:
             continue
+        local = {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
+        local |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or len(node.args) != 1:
+            if not isinstance(node, ast.Call) or not node.args or not isinstance(node.args[0], ast.Call):
                 continue
-            func = node.func
-            if isinstance(func, ast.Name):
-                imp = idx._import_binding(m, func.id)
-                if imp is None or not (imp.module or "").startswith("fastapi") or imp.name != "Depends":
-                    continue
-            elif isinstance(func, ast.Attribute) and func.attr == "Depends":
-                if not isinstance(func.value, ast.Name):
-                    continue
-                imp = idx._import_binding(m, func.value.id)
-                if imp is None or not (imp.module or "").startswith("fastapi"):
-                    continue
-            else:
+            outer, inner = dotted(node.func), dotted(node.args[0].func)
+            if not inner or not ctx.is_new_line(m, node.lineno) or not _is_fastapi_depends(ctx, m, outer):
                 continue
-            inner = node.args[0]
-            if not isinstance(inner, ast.Call):
+            if inner.split(".")[0] in local:
+                continue  # may be another object than the function of that name
+            # A call that gives something callable is right, such as `require_role("admin")`, a class with
+            # `__call__` or anything from a package. Only a plain value or a generator never is.
+            ref = idx.resolve_dotted(m, inner)
+            mod = idx.modules.get(ref.module) if ref is not None and ref.kind == "function" else None
+            sym = mod.symbols.get(ref.qual) if mod is not None and ref is not None else None
+            if sym is None or sym.decorators or sym.name in idx.foreign_attr_stores:
                 continue
-            inner_name = dotted(inner.func)
-            if not inner_name or not ctx.is_new_line(m, node.lineno):
-                continue
-            # Silent when the inner call returns a callable, e.g. require_role("admin").
-            ref = idx.resolve_dotted(m, inner_name)
-            returns_fn = False
-            if ref is not None:
-                target_mod = idx.resolve(ref.module)
-                if target_mod is not None:
-                    src2 = _read_text(ctx, target_mod.path, encoding="utf-8-sig")
-                    if src2:
-                        try:
-                            returns_fn = _returns_a_function(ast.parse(src2), ref.qual)
-                        except SyntaxError:
-                            returns_fn = False
-            if returns_fn:
+            if not (sym.returns_only_none or sym.returns_plain_value or sym.is_generator):
                 continue
             yield finding(
                 "WC201",
                 Severity.ERROR,
                 m,
                 node.lineno,
-                f"`Depends({inner_name}())` calls `{inner_name}()` once at import; pass `{inner_name}` itself",
-                "FastAPI calls the dependency itself per request. "
-                f"Write `Depends({inner_name})`, not `Depends({inner_name}())`.",
-                inner_name,
+                f"`{outer}({inner}())` calls `{inner}()` once at import; pass `{inner}` itself",
+                f"FastAPI calls the dependency itself per request. Write `{outer}({inner})`.",
+                inner,
             )
 
 
