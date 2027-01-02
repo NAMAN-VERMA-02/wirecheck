@@ -2437,6 +2437,48 @@ def test_wc105_indexing_is_silent_when_a_decorator_rebuilds_the_class(repo):
     assert not findings_for(repo.check(), "WC105")
 
 
+_ITER_BOX = "class Box:\n    def run(self):\n        pass\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def f(b: Box):\n    for item in b:\n        print(item)\n",
+        "def f():\n    b = Box()\n    for item in b:\n        print(item)\n",
+        "class Sub(Box):\n    pass\n\n\ndef f(s: Sub):\n    for item in s:\n        print(item)\n",
+    ],
+)
+def test_wc105_looping_over_a_class_without_iter(repo, code):
+    repo.write({"app/box.py": f"{_ITER_BOX}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__iter__" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Box:\n    def __iter__(self):\n        return iter(())\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        "class Box:\n    def __getitem__(self, i):\n        return 0\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        "class Base:\n    def __iter__(self):\n        return iter(())\n\n\nclass Box(Base):\n    pass\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        "class Sub(Box):\n    def __iter__(self):\n        return iter(())\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        "class Box(list):\n    pass\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        f"{_ITER_BOX}\n\ndef f(b: list):\n    for item in b:\n        print(item)\n",
+        f"{_ITER_BOX}\n\ndef f(b: Box):\n    if isinstance(b, list):\n        for item in b:\n            print(item)\n",
+        f'{_ITER_BOX}\n\ndef f(b: Box):\n    if hasattr(b, "__iter__"):\n        for item in b:\n            print(item)\n',
+        f"{_ITER_BOX}\n\ndef f(b: Box):\n    try:\n        for item in b:\n            print(item)\n    except TypeError:\n        pass\n",
+        f"{_ITER_BOX}\n\nBox.__iter__ = lambda self: iter(())\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        f'{_ITER_BOX}\n\nsetattr(Box, "__iter__", lambda self: iter(()))\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n',
+        "from typing import Protocol\n\n\nclass Box(Protocol):\n    x: int\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        'def indexable(cls):\n    return type(cls.__name__, (cls,), {"__iter__": lambda self: iter(())})\n\n\n@indexable\nclass Box:\n    pass\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n',
+        "class Box:\n    def __new__(cls):\n        return []\n\n\ndef f(b: Box):\n    for item in b:\n        print(item)\n",
+        "class Box:\n    def __aiter__(self):\n        return self\n\n\nasync def f(b: Box):\n    async for item in b:\n        print(item)\n",
+    ],
+)
+def test_wc105_looping_over_an_iterable_class_is_silent(repo, code):
+    repo.write({"app/box.py": code})
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_indexing_is_silent_when_new_returns_another_type(repo):
     repo.write(
         {
