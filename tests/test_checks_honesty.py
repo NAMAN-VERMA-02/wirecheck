@@ -3715,3 +3715,45 @@ def test_wc401_allows_a_body_that_says_it_is_empty_on_purpose(repo, body):
 def test_wc401_still_reports_unfinished_bodies(repo, body):
     repo.write(_pay(f"def refund(order):\n    {body}\n"))
     assert findings_for(repo.check(), "WC401")
+
+
+def test_wc403_unittest_patch_decorator_and_context(repo):
+    repo.write(
+        {
+            "app/__init__.py": "",
+            "app/store.py": "def save(x):\n    return str(x)\n",
+            "tests/test_store.py": (
+                "from unittest.mock import patch\n"
+                "import app.store\n"
+                '@patch("app.store.save", return_value="[1]")\n'
+                "def test_save_dec(mock):\n"
+                '    assert app.store.save(1) == "[1]"\n'
+                "def test_save_with():\n"
+                '    with patch("app.store.save", return_value="[1]"):\n'
+                '        assert app.store.save(1) == "[1]"\n'
+                "def test_save_object():\n"
+                '    with patch.object(app.store, "save", return_value="[1]"):\n'
+                '        assert app.store.save(1) == "[1]"\n'
+            ),
+        }
+    )
+    found = findings_for(repo.check(), "WC403")
+    assert {f.symbol for f in found} == {"test_save_dec", "test_save_with", "test_save_object"}
+    assert all("`app.store.save`" in f.message for f in found)
+
+
+def test_wc403_unittest_patch_dependency_stays_silent(repo):
+    repo.write(
+        {
+            "app/__init__.py": "",
+            "app/store.py": "def write(x):\n    return x\ndef save(x):\n    return write(x)\n",
+            "tests/test_store.py": (
+                "from unittest.mock import patch\n"
+                "import app.store\n"
+                '@patch("app.store.write", return_value=2)\n'
+                "def test_save_uses_mocked_dep(mock):\n"
+                "    assert app.store.save(1) == 2\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC403")
