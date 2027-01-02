@@ -221,6 +221,16 @@ def bind_problem(target: Target, call: CallSite, spec: ParamSpec | None = None) 
     return spec.bind_error(call.nargs, call.kwnames, skip_first=target.skip_first)
 
 
+def _member_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
+    if acc.type_expr.startswith("@super:"):
+        find = _super_init_target if acc.attr == "__init__" else _super_method_target
+        return find(idx, m, acc)
+    cls = idx.resolve_type(m, acc.type_expr)
+    if cls is None:
+        return None
+    return _method_target(idx, cls, acc.attr, via_instance=True)
+
+
 def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Target]]:
     idx = ctx.index
     for nc in m.name_calls:
@@ -254,16 +264,7 @@ def _call_targets(ctx: CheckContext, m: Module) -> Iterator[tuple[CallSite, Targ
     for acc in m.member_accesses:
         if acc.call is None or not acc.call.checkable:
             continue
-        if acc.type_expr.startswith("@super:"):
-            find = _super_init_target if acc.attr == "__init__" else _super_method_target
-            target = find(idx, m, acc)
-            if target is not None:
-                yield acc.call, target
-            continue
-        cls = idx.resolve_type(m, acc.type_expr)
-        if cls is None:
-            continue
-        target = _method_target(idx, cls, acc.attr, via_instance=True)
+        target = _member_target(idx, m, acc)
         if target is not None:
             yield acc.call, target
 
@@ -1881,11 +1882,9 @@ def _call_targets_filtered(
                 yield nc.call, target
     for acc in m.member_accesses:
         if acc.call is not None and wanted(acc.call) and acc.attr in names:
-            cls = idx.resolve_type(m, acc.type_expr)
-            if cls is not None:
-                target = _method_target(idx, cls, acc.attr, via_instance=True)
-                if target is not None:
-                    yield acc.call, target
+            target = _member_target(idx, m, acc)
+            if target is not None:
+                yield acc.call, target
 
 
 # Code that uses these can define a name without spelling it out: `globals()[name] = ...`, `sys.modules[__name__]`.
