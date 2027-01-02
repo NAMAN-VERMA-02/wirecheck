@@ -3150,3 +3150,18 @@ def test_wc101_dunder_all_submodule_export(repo):
         }
     )
     assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize(
+    "name, files",
+    [
+        ("fast", {"app/fast.pyx": "def go(): return 1\n"}),
+        ("a_pb2", {".gitignore": "app/a_pb2.py\n"}),
+        ("ns", {"app/ns/child.py": "value = 1\n"}),
+    ],
+)
+def test_wc101_dunder_all_unindexed_submodule(repo, name, files):
+    repo.write(files).commit()
+    repo.write({"app/__init__.py": f'__all__ = ["{name}", "missing"]\n'})
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.symbol == "app.missing"

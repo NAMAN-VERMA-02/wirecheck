@@ -988,6 +988,14 @@ def unresolved_dunder_all(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # Existing bad exports are not new; removed bindings belong to WC203.
             if ctx.index.module_binds(m, name) is not False:
                 continue
+            if m.is_package:
+                child = f"{m.name}.{name}"
+                if (
+                    _on_disk(ctx, child)
+                    or _generated_submodule(ctx, m, name)
+                    or any(other.startswith(child + ".") for other in ctx.index.modules)
+                ):
+                    continue
             similar = did_you_mean(name, _public_names(m) | _children(ctx, m.name))
             yield finding(
                 "WC101",
