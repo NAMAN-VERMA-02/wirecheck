@@ -1691,30 +1691,36 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
-        for acc in m.subscript_uses:
+        for acc in [*m.subscript_uses, *m.iter_uses]:
             cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
             if cls is None or (cls, acc.attr) in reported:
                 continue
             if acc.attr in idx.foreign_attr_stores or idx.is_mixin(cls):
                 continue
-            if idx.class_has_member(cls, acc.attr) is not False:
+            # A class with `__getitem__` can be looped over even without `__iter__`.
+            needed = ("__iter__", "__getitem__") if acc.attr == "__iter__" else (acc.attr,)
+            if any(idx.class_has_member(cls, name) is not False for name in needed):
                 continue  # defined, inherited, or unknowable: a decorator, `__new__`, an external base
-            if any(idx.class_has_member(d, acc.attr) is not False for d in idx.descendants(cls)):
+            if any(idx.class_has_member(d, name) is not False for d in idx.descendants(cls) for name in needed):
                 continue  # a subclass may supply it
             owner, info = idx.class_info(cls)  # type: ignore[misc]
             if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
                 continue  # a protocol stands for the real class, which may have the method
-            if acc.attr in owner.string_refs | m.string_refs:
-                continue  # `setattr(Box, "__getitem__", ...)`
+            if any(name in owner.string_refs | m.string_refs for name in needed):
+                continue  # `setattr(Box, "__iter__", ...)`
             reported.add((cls, acc.attr))
             name = cls.rsplit(".", 1)[-1]
+            if acc.attr == "__iter__":
+                call, advice = f"for item in {acc.receiver}", "do not loop over it."
+            else:
+                call, advice = f"{acc.receiver}[...]", "do not index it."
             yield finding(
                 "WC105",
                 Severity.ERROR,
                 m,
                 acc.line,
-                f"`{acc.receiver}[...]` fails: `{name}` defines no `{acc.attr}`",
-                f"Add `{acc.attr}` to `{name}`, or do not index it.",
+                f"`{call}` fails: `{name}` defines no `{acc.attr}`",
+                f"Add `{acc.attr}` to `{name}`, or {advice}",
                 f"{cls}.{acc.attr}",
             )
         for acc in m.member_stores:
