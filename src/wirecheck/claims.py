@@ -196,6 +196,21 @@ _AGENT_ID = re.compile(r"[\w-]{1,128}")
 _NOTICE = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
 _TASK_ID = re.compile(r"<task-id>([\w-]+)</task-id>")
 _PARTIAL_OPTIONS = {"-k", "-m", "--lf", "--last-failed", "--testNamePattern", "-run", "--filter"}
+# Short options mean something else to another runner (`phpunit -t`, `make -f`), so each belongs to its own.
+_RUNNER_FILTERS = {
+    "jest": {"-t"},
+    "vitest": {"-t"},
+    "mocha": {"-g", "--grep", "-f", "--fgrep"},
+    "nextest": {"-E", "--filter-expr", "--filterset"},
+}
+# Cargo and unittest take the name of a test as a plain word. These options have a value in the next word.
+_CARGO_VALUES = {
+    *("-p", "--package", "--exclude", "--bin", "--example", "--test", "--bench", "-F", "--features", "-j", "--jobs"),
+    *("--profile", "--cargo-profile", "--target", "--target-dir", "--manifest-path", "--message-format", "--color"),
+    *("--config", "-Z", "-C", "--lockfile-path", "-P", "--retries", "--test-threads", "--partition", "--run-ignored"),
+    *("--skip", "--format", "--logfile", "--shuffle-seed", "--tool-config-file", "--config-file", "--max-fail"),
+    *("--success-output", "--failure-output", "--status-level", "--final-status-level", "--archive-file"),
+}
 _ONE_TEST_FILE = re.compile(r"::|(?:^|[/\\])(?:test_[^/\\]*|[^/\\]*_test)\.(?:py|go)$|\.(?:test|spec)\.[cm]?[jt]sx?$")
 # Prose never makes a test run stale. Agents often update the README or changelog last.
 _PROSE = (".md", ".rst", ".txt", ".adoc")
@@ -279,6 +294,28 @@ def _in_environment(args: list[str]) -> list[str]:
     return _after_options(args[1:], _COMPOSE_RUN_VALUES)[1:]
 
 
+def _names_tests(runner: str, args: list[str]) -> bool:
+    """Whether the arguments choose tests by name in the way that only this runner does."""
+    program = runner.split()[-1] if "nextest" not in runner else "nextest"
+    if any(a.split("=")[0] in _RUNNER_FILTERS.get(program, ()) for a in args):
+        return True
+    if runner.startswith("cargo"):
+        values = _CARGO_VALUES
+    elif program == "unittest" and "discover" not in args:
+        values = {"--durations"}
+    else:
+        return False
+    names = []
+    words = iter(args)
+    for word in words:
+        if word in values or re.fullmatch(r"\d*(?:>>?|<)", word):  # the file of a redirection is no test either
+            next(words, None)
+        elif word[0] not in "-$" and not re.match(r"\d*[<>]", word):
+            names.append(word)
+    # `python -m unittest tests` can load the whole suite from `tests/__init__.py`.
+    return any(name not in {"test", "tests"} for name in names) if program == "unittest" else bool(names)
+
+
 def _test_command(command: str) -> tuple[str, bool, bool] | None:
     """(runner, known, partial) when a shell command runs tests, or may run them (known=False)."""
     if not _TEST_WORD.search(command):
@@ -308,7 +345,10 @@ def _test_command(command: str) -> tuple[str, bool, bool] | None:
             line = " ".join(args)
             if match := _TEST_CMD.match(line):
                 rest = line[match.end() :].split()
+                if "discover" in rest:  # these patterns mean every test file
+                    rest = [a for a in rest if a not in {"test*.py", "test_*.py"}]
                 partial = any(a.split("=")[0] in _PARTIAL_OPTIONS or _ONE_TEST_FILE.search(a) for a in rest)
+                partial = partial or _names_tests(match.group(), rest)
                 # Only display the runner. An environment prefix or arguments may be sensitive.
                 return match.group(), True, partial
             installs = args[0] in _PACKAGE_MANAGERS and _INSTALLS.intersection(args[1:3]) or args[1:3] == ["-m", "pip"]

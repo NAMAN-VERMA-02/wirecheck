@@ -65,6 +65,8 @@
 - WC103 reports a wrong name after `import app.store`, such as `app.store.svae` (#246).
 - WC105 reports `with` or `async with` on a project class that does not have the context manager methods (#316).
 - Claims: a partial test run behind `docker compose run` and `conda run` no longer counts as a full run (#276).
+- Claims: `jest -t`, `vitest -t`, `mocha --grep`, `cargo test NAME` and `python -m unittest MODULE` no longer count as a
+  full run (#83).
 - WC201 reports a method that takes no parameter at all, so calling it on an instance raises
   `TypeError` (#429).
 - WC105 reports a method that the builtin a name holds does not have, such as `items.push(1)` on a

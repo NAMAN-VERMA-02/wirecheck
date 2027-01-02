@@ -1953,6 +1953,80 @@ def test_a_wrapped_full_run_stays_full(command):
     assert C._test_command(command) == ("pytest", True, False)
 
 
+@pytest.mark.parametrize(
+    ("command", "runner"),
+    [
+        ("jest -t cart", "jest"),
+        ("npx jest --ci -t 'adds items'", "jest"),
+        ("vitest run -t=cart", "vitest"),
+        ("mocha --grep cart", "mocha"),
+        ("mocha -g cart --invert", "mocha"),
+        ("mocha --fgrep=cart", "mocha"),
+        ("cargo test cart", "cargo test"),
+        ("cargo t --release cart::adds", "cargo t"),
+        ("cargo test -p shop --features fast cart", "cargo test"),
+        ("cargo test -- --test-threads 1 cart", "cargo test"),
+        ("cargo test cart > out.txt", "cargo test"),
+        ("cargo nextest run cart", "cargo nextest run"),
+        ("cargo nextest run -E 'test(cart)'", "cargo nextest run"),
+        ("python -m unittest tests.test_a", "python -m unittest"),
+        ("python3 -m unittest -v test_a.CartTest", "python3 -m unittest"),
+        ("coverage run -m unittest tests.test_a", "coverage run -m unittest"),
+        ("python -m unittest discover -p 'test_cart*.py' -k adds", "python -m unittest"),
+        ("docker compose run web cargo test cart", "cargo test"),
+    ],
+)
+def test_a_run_with_the_runners_own_filter_is_partial(command, runner):
+    assert C._test_command(command) == (runner, True, True)
+
+
+@pytest.mark.parametrize(
+    ("command", "runner"),
+    [
+        ("jest --ci", "jest"),
+        ("vitest run", "vitest"),
+        ("mocha --timeout 5000", "mocha"),
+        ("cargo test", "cargo test"),
+        ("cargo test --release", "cargo test"),
+        ("cargo test --workspace --features fast -j 4", "cargo test"),
+        ("cargo test --target=x86_64-unknown-linux-gnu -- --test-threads 1 --nocapture", "cargo test"),
+        ("cargo test > out.txt", "cargo test"),
+        ("cargo test 2>&1 | tail -5", "cargo test"),
+        ("cargo test 2>/dev/null", "cargo test"),
+        ("cargo test $ARGS", "cargo test"),
+        ("cargo nextest run --profile ci", "cargo nextest run"),
+        ("python -m unittest", "python -m unittest"),
+        ("python -m unittest -v", "python -m unittest"),
+        ("python -m unittest tests", "python -m unittest"),
+        ("python -m unittest --durations 5", "python -m unittest"),
+        ("python -m unittest discover", "python -m unittest"),
+        ("python -m unittest discover -s tests -p 'test_*.py' -t .", "python -m unittest"),
+        ("phpunit -t cart", "phpunit"),  # not a filter there
+        ("go test -t ./...", "go test"),
+        ("make test -f ci.mk", "make test"),
+    ],
+)
+def test_a_run_without_a_filter_of_that_runner_stays_full(command, runner):
+    assert C._test_command(command) == (runner, True, False)
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "status"),
+    [
+        ("cargo test cart", "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out", "unbacked"),
+        ("cargo test --release", "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured", "backed"),
+        ("npx jest -t cart", "Tests:       9 skipped, 3 passed, 12 total", "unbacked"),
+        ("python -m unittest tests.test_a", "Ran 3 tests in 0.001s\n\nOK", "unbacked"),
+        ("python -m unittest discover", "Ran 12 tests in 0.001s\n\nOK", "backed"),
+    ],
+)
+def test_all_tests_pass_after_a_run_with_the_runners_own_filter(tmp_path, command, output, status):
+    t = _transcript(tmp_path, _user("fix it"), _tool("1", "Bash", {"command": command}), _result("1", output))
+    runs = C.read_transcript(t)[2]
+    (v,) = C.check_report("All tests pass.", C.Evidence(test_runs=runs))[0]
+    assert v.status == status
+
+
 def test_uvx_with_options_is_still_only_a_possible_test_run():
     assert C._test_command("uvx --from pytest pytest -k cart") == ("uvx", False, False)
 
