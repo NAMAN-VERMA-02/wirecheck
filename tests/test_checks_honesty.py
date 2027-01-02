@@ -2377,6 +2377,57 @@ def test_wc403_unchanged_workflow_line_is_not_reported(repo):
 
 
 @pytest.mark.parametrize(
+    "content",
+    [
+        "test:\n  script: pytest\n  allow_failure: true\n",
+        "test:\n  script:\n    - ruff check .\n    - pytest\n  allow_failure: true\n",
+        "test:\n  allow_failure: true\n  script: pytest\n",
+        "test:\n  script: pytest || true\n",
+        "test:\n  script:\n    - pytest -q || true\n",
+        "test:\n  script: python -m pytest || :\n",
+    ],
+)
+def test_wc403_gitlab_ci_masked_test_job_is_reported(repo, content):
+    repo.write({".gitlab-ci.yml": content})
+    found = findings_for(repo.check(), "WC403")
+    assert [(f.path, f.severity) for f in found] == [(".gitlab-ci.yml", "warning")]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "lint:\n  script: ruff check .\n  allow_failure: true\n",
+        "test:\n  script: pytest\nlint:\n  script: ruff check .\n  allow_failure: true\n",
+        "test:\n  script: pytest\n  allow_failure: false\n",
+        "test:\n  script: pytest\n  allow_failure:\n    exit_codes: 137\n",
+        "test:\n  script: pytest\n  allow_failure: true  # wirecheck: ignore[WC403]\n",
+        "cleanup:\n  script: docker rm -f test-db || true\n",
+        "notify:\n  script: echo hi\n  needs:\n    - pytest\n  allow_failure: true\n",
+        "deploy:\n  script: deploy.sh\n  tags:\n    - pytest\n  allow_failure: true\n",
+        'test:\n  script: pytest\n  rules:\n    - if: $CI_PIPELINE_SOURCE == "merge_request_event"\n      allow_failure: true\n',
+    ],
+)
+def test_wc403_gitlab_ci_near_miss_is_quiet(repo, content):
+    repo.write({".gitlab-ci.yml": content})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+def test_wc403_gitlab_ci_new_allow_failure_on_existing_job_is_reported(repo):
+    base = "test:\n  script: pytest\n"
+    repo.write({".gitlab-ci.yml": base}).commit()
+    repo.write({".gitlab-ci.yml": base + "  allow_failure: true\n"})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 1 and "allow_failure" in found[0].message
+
+
+def test_wc403_gitlab_ci_existing_allow_failure_is_quiet(repo):
+    base = "test:\n  script: pytest\n  allow_failure: true\n"
+    repo.write({".gitlab-ci.yml": base}).commit()
+    repo.write({".gitlab-ci.yml": base + "lint:\n  script: ruff check .\n"})
+    assert findings_for(repo.check(), "WC403") == []
+
+
+@pytest.mark.parametrize(
     ("path", "content"),
     [
         ("pytest.ini", "[pytest]\naddopts = --ignore=tests/test_cart.py\n"),

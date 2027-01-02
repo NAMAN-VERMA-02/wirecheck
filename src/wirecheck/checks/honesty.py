@@ -598,11 +598,15 @@ _WORKFLOW_PATH = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$", re.IGNORECASE)
 # A command that ends by reporting success whatever happened before it.
 _MASKING = re.compile(r"(?:\|\|\s*(?:true|:|exit\s+0)(?=\s|$)|;\s*true(?=\s|$))", re.IGNORECASE)
 _CONTINUE_ON_ERROR_TRUE = re.compile(r"^\s*(?:-\s*)?continue-on-error:\s*true\s*(?:#.*)?$", re.IGNORECASE)
+_ALLOW_FAILURE_TRUE = re.compile(r"^\s*allow_failure:\s*true\s*(?:#.*)?$", re.IGNORECASE)
 _IF_FALSE = re.compile(
     r"^\s*(?:-\s*)?if:\s*(?:false|(['\"]?)\$\{\{\s*false\s*\}\}\1)\s*(?:#.*)?$",
     re.IGNORECASE,
 )
 _RUN_PREFIX = re.compile(r"^\s*(?:-\s*)?run:\s*")
+_GITLAB_SCRIPT_PREFIX = re.compile(r"^\s*(?:script:\s*|-\s+)")
+_GITLAB_SCRIPT_KEY = re.compile(r"^\s*(?:before_)?script:\s*(.*)$")
+_GITLAB_LIST_ITEM = re.compile(r"^\s*-\s+")
 
 
 def _workflow_lines(ctx: CheckContext, path: str) -> list[str] | None:
@@ -641,6 +645,50 @@ def _step_block(lines: list[str], index: int) -> range:
     while end < len(lines):
         nxt = lines[end]
         if nxt.strip().startswith("- ") or (nxt.strip() and len(nxt) - len(nxt.lstrip()) < indent):
+            break
+        end += 1
+    return range(start, end)
+
+
+def _job_script_lines(lines: list[str], index: int) -> Iterator[str]:
+    """Commands under `script:` or `before_script:` in the same GitLab CI job."""
+    in_script = False
+    script_indent = 0
+    for i in _job_block(lines, index):
+        line = lines[i]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if match := _GITLAB_SCRIPT_KEY.match(line):
+            in_script = True
+            script_indent = indent
+            if match[1]:
+                yield match[1]
+        elif in_script:
+            if indent < script_indent or (indent == script_indent and not stripped.startswith("- ")):
+                in_script = False
+            else:
+                yield _GITLAB_LIST_ITEM.sub("", line)
+
+
+def _job_block(lines: list[str], index: int) -> range:
+    """Lines in the same GitLab CI job as `lines[index]`."""
+    indent = len(lines[index]) - len(lines[index].lstrip())
+    if indent == 0:
+        return range(index, index + 1)
+    start = index
+    while start > 0:
+        prev = lines[start - 1]
+        stripped = prev.lstrip()
+        if stripped and not stripped.startswith("#") and len(prev) - len(stripped) < indent:
+            break
+        start -= 1
+    end = index + 1
+    while end < len(lines):
+        nxt = lines[end]
+        stripped = nxt.lstrip()
+        if stripped and not stripped.startswith("#") and len(nxt) - len(stripped) < indent:
             break
         end += 1
     return range(start, end)
@@ -748,9 +796,10 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
     for path in sorted(ctx.changes.added_lines):
         recipe = gitdiff.is_recipe_file(path)
         tox = PurePosixPath(path).name.lower() == "tox.ini"
+        gitlab = gitdiff.is_gitlab_ci(path)
         if (recipe or tox) and ctx.config.is_excluded(path):
             continue
-        if not recipe and not tox and not _WORKFLOW_PATH.match(path):
+        if not recipe and not tox and not gitlab and not _WORKFLOW_PATH.match(path):
             continue
         lines = _workflow_lines(ctx, path)
         if lines is None:
@@ -819,6 +868,29 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                         no,
                         "this recipe runs the tests but hides test failures",
                         "Remove the failure-masking command or prefix so failing tests fail the recipe.",
+                    )
+                continue
+
+            if gitlab:
+                if _MASKING.search(line) and _runs_tests(_GITLAB_SCRIPT_PREFIX.sub("", line)):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this job runs the tests but ends with a command that reports success either way",
+                        "Drop the `|| true` so a failing test fails the job.",
+                    )
+                elif _ALLOW_FAILURE_TRUE.match(line) and any(
+                    _runs_tests(cmd) for cmd in _job_script_lines(lines, no - 1)
+                ):
+                    yield finding(
+                        "WC403",
+                        Severity.WARNING,
+                        path,
+                        no,
+                        "this job runs the tests but `allow_failure: true` keeps a failure from failing the pipeline",
+                        "Remove `allow_failure: true` so failing tests fail the pipeline.",
                     )
                 continue
 
