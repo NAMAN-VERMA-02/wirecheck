@@ -333,6 +333,7 @@ class Module:
     member_accesses: list[MemberAccess] = field(default_factory=list)
     member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
     subscript_uses: list[MemberAccess] = field(default_factory=list)  # `x[k]` -> attr is the needed `__getitem__`
+    len_uses: list[MemberAccess] = field(default_factory=list)  # `len(x)` -> attr is the needed `__len__`
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
     nameerror_guarded: set[tuple[str, int]] = field(
