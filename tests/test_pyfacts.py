@@ -1239,3 +1239,26 @@ def test_give_up_todo_noun_before_real_marker():
 )
 def test_give_up_preserves_actionable_todo_markers(text):
     assert "TODO" in pyfacts.give_up_markers(text)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("cart = Cart()", {"cart": "Cart"}),
+        ("cart, count = Cart(), 2", {"cart": "Cart", "count": ""}),
+        ("cart, other = Cart(), Order()", {"cart": "Cart", "other": "Order"}),
+        ("cart, other = get_objects()", {"cart": "", "other": ""}),
+        ("cart, *other = Cart(), Order()", {"cart": "", "other": ""}),
+        ("cart, *other = get_objects()", {"cart": "", "other": ""}),
+        ("cart, other = *xs, Order()", {"cart": "", "other": ""}),
+        ("cart, other = Cart(), Order(), 3", {"cart": "", "other": ""}),
+        ("cart, other = dep, Order()", {"cart": "", "other": "Order"}),
+        ("(a, b), c = (Cart(), Order()), 2", {"a": "", "b": "", "c": ""}),
+        ("cart, other = Cart(), 1\ncart = Order()", {"cart": "", "other": ""}),
+        ("cart, other = Cart(), 1\ncart, count = Cart(), 2", {"cart": "Cart", "other": "", "count": ""}),
+    ],
+)
+def test_local_types_tuple_assignment(source, expected):
+    import ast
+
+    assert pyfacts.local_types(None, ast.parse(source).body) == expected

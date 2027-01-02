@@ -3370,3 +3370,43 @@ def test_wc101_dunder_all_unindexed_submodule(repo, name, files):
     repo.write({"app/__init__.py": f'__all__ = ["{name}", "missing"]\n'})
     (f,) = findings_for(repo.check(), "WC101")
     assert f.symbol == "app.missing"
+
+
+def test_wc105_tuple_assignment_missing_member(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def run():
+                    cart, count = Cart(), 2
+                    return cart.totl()
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "totl" in f.message and "total" in f.hint
+
+
+def test_wc105_tuple_assignment_valid_and_ambiguous_stay_silent(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def get_objects():
+                    return Cart(), 2
+
+                def run(xs):
+                    cart, count = Cart(), 2
+                    a, b = get_objects()
+                    c, *rest = Cart(), 2
+                    return cart.total(), a.totl(), c.totl()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
