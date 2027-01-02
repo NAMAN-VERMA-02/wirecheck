@@ -665,28 +665,6 @@ def _job_block(lines: list[str], index: int) -> range:
     return range(start, end)
 
 
-def _job_script_lines(lines: list[str], index: int) -> Iterator[str]:
-    """Commands under `script:` or `before_script:` in the same GitLab CI job."""
-    in_script = False
-    script_indent = 0
-    for i in _job_block(lines, index):
-        line = lines[i]
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(stripped)
-        if match := _GITLAB_SCRIPT_KEY.match(line):
-            in_script = True
-            script_indent = indent
-            if match[1]:
-                yield match[1]
-        elif in_script:
-            if indent < script_indent or (indent == script_indent and not stripped.startswith("- ")):
-                in_script = False
-            else:
-                yield _GITLAB_LIST_ITEM.sub("", line)
-
-
 def _strip_recipe_comment(command: str) -> str:
     """Remove an unquoted shell comment while preserving quoted hashes."""
     quote = None
