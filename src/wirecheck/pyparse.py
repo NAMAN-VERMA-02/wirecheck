@@ -1137,6 +1137,16 @@ class _Collector(ast.NodeVisitor):
         else:
             self.visit(node.target)
             self.visit(node.iter)
+        if (
+            isinstance(node, ast.For)  # `async for` needs `__aiter__`, which is a separate question
+            and (typ := self._receiver_type(node.iter))
+            and not self.attr_error_depth
+            and not self.call_error_depth
+            and not self.try_depth
+            and not self._guarded(node.iter, "__iter__")
+            and not self._guarded(node.iter, "__getitem__")
+        ):
+            self.mod.iter_uses.append(MemberAccess(_receiver_text(node.iter) or "?", typ, "__iter__", node.lineno))
         before_body_guards = set(self.guarded_paths)
         for stmt in node.body:
             self.visit(stmt)
