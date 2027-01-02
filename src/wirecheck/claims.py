@@ -1844,6 +1844,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             match = _CHANGE_IN_FILE.fullmatch(clause[:pos])
             if not match:
                 continue
+            if match["fixed"] and re.search(r"\btests?\b", clause[:pos], re.I):
+                continue  # a failing test is usually fixed in the code it tests
             # A crash in one file can be fixed by editing another.
             if (
                 match["fixed"]

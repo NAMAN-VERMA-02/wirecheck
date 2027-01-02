@@ -73,6 +73,8 @@ def test_change_inside_a_file_only_requires_a_diff_for_that_file(message):
         "Added logging similar to `app/pay.py`.",
         "Added a link to `app/pay.py`.",
         "Fixed the crash in `app/pay.py` by changing `app/other.py`.",
+        "Fixed the failing test in `tests/test_pay.py`.",
+        "Fixed two flaky tests in `tests/test_pay.py`.",
         "Added a fallback to `config.toml`.",
         "Added a redirect to `index.html`.",
         "Added a symlink to `app/pay.py`.",
