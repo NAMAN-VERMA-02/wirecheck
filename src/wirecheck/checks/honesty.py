@@ -1436,7 +1436,25 @@ def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[floa
 
 
 _NORMAL_OMIT_PATTERNS = re.compile(
-    r"^(?:(?:\*\*/|\*/)?(?:tests|migrations)/.*|(?:\*/)?(?:setup|conftest)\.py|(?:\*/)?test_[^/]*\.py|(?:\*/)?[^/]*_test\.py)$"
+    r"^(?:"
+    r"(?:\*\*/|[^/]+/)*(?:tests|migrations)/.*"
+    r"|(?:\*\*/|\*/)?site-packages/.*"
+    r"|(?:\*\*/|\*/)?(?:\.venv|venv|\.tox)/.*"
+    r"|(?:\*/)?(?:setup|conftest)\.py"
+    r"|(?:\*/)?test_[^/]*\.py"
+    r"|(?:\*/)?[^/]*_test\.py"
+    r")$"
+)
+_NORMAL_EXCLUDE_PATTERNS = re.compile(
+    r"^(?:#\s*)?(?:"
+    r"pragma:\s*no\s+cover"
+    r"|if\s+(?:typing\.)?TYPE_CHECKING\s*:?"
+    r"|raise\s+NotImplementedError(?:\(\))?"
+    r"|if\s+__name__\s*==\s*['\".]__main__['\".]\s*:?"
+    r"|@(?:typing\.)?overload"
+    r"|@(?:abc\.)?abstractmethod"
+    r"|def\s+__repr__(?:\([^)]*\))?:?"
+    r")$"
 )
 _BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 _BOOL_FALSE = frozenset({"false", "0", "no", "off"})
@@ -1517,22 +1535,47 @@ def _parse_coverage_config(name: str, text: str) -> tuple[bool | None, int, dict
     return branch, branch_line, lists, key_lines
 
 
+def _folder_old_coverage(ctx: CheckContext, folder: PurePosixPath) -> tuple[bool | None, dict[str, set[str]]]:
+    """Combined old coverage settings across all config files in `folder`."""
+    old_lists: dict[str, set[str]] = {"omit": set(), "exclude_lines": set(), "exclude_also": set()}
+    old_branch: bool | None = None
+    for cfg_name in (".coveragerc", "pyproject.toml", "setup.cfg", "tox.ini"):
+        rel = cfg_name if str(folder) == "." else f"{folder}/{cfg_name}"
+        old_text = _read_text(ctx, rel, base=True) or ""
+        if not old_text:
+            continue
+        b, _, lists, _ = _parse_coverage_config(cfg_name, old_text)
+        if b is True:
+            old_branch = True
+        elif b is False and old_branch is None:
+            old_branch = False
+        for key in old_lists:
+            old_lists[key] |= lists[key]
+    return old_branch, old_lists
+
+
 def _coverage_config_weakened(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: new coverage `omit`/`exclude_lines`/`exclude_also` entries or `branch = False`."""
     candidates = sorted(set(ctx.changes.base_sources) | set(ctx.changes.added_lines))
+    folder_cache: dict[PurePosixPath, tuple[bool | None, dict[str, set[str]]]] = {}
     for path in candidates:
         if not gitdiff.is_pytest_settings(path) or path in ctx.changes.deleted_files:
             continue
-        name = PurePosixPath(path).name
+        p = PurePosixPath(path)
+        name = p.name
         if name not in (".coveragerc", "pyproject.toml", "setup.cfg", "tox.ini"):
             continue
         new_text = _read_text(ctx, path, base=False) or ""
         if not new_text:
             continue
         old_text = _read_text(ctx, path, base=True) or ""
-        old_branch, _, old_lists, _ = _parse_coverage_config(name, old_text)
+        old_branch, _, _, _ = _parse_coverage_config(name, old_text)
+        if p.parent not in folder_cache:
+            folder_cache[p.parent] = _folder_old_coverage(ctx, p.parent)
+        folder_branch, folder_old_lists = folder_cache[p.parent]
         new_branch, new_branch_line, new_lists, new_lines = _parse_coverage_config(name, new_text)
-        if old_branch is True and new_branch is False and not _is_suppressed_wc403(new_text, new_branch_line):
+        effective_old_branch = old_branch if old_branch is not None else folder_branch
+        if effective_old_branch is True and new_branch is False and not _is_suppressed_wc403(new_text, new_branch_line):
             yield finding(
                 "WC403",
                 Severity.WARNING,
@@ -1542,9 +1585,11 @@ def _coverage_config_weakened(ctx: CheckContext) -> Iterator[Finding]:
                 "Keep branch coverage enabled instead of disabling it to raise the reported percentage.",
             )
         for key in ("omit", "exclude_lines", "exclude_also"):
-            added = sorted(new_lists[key] - old_lists[key])
+            added = sorted(new_lists[key] - folder_old_lists[key])
             if key == "omit":
                 added = [entry for entry in added if not _NORMAL_OMIT_PATTERNS.match(entry)]
+            else:
+                added = [entry for entry in added if not _NORMAL_EXCLUDE_PATTERNS.match(entry)]
             if not added:
                 continue
             line_no = new_lines.get(key, 1)

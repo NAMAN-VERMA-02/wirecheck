@@ -3506,3 +3506,38 @@ def test_wc403_coverage_normal_omit_and_pyproject_exclude(repo):
     repo.write({"pyproject.toml": after_excl})
     (f,) = findings_for(repo.check(), "WC403")
     assert "`exclude_lines`" in f.message and "if self.broken" in f.message
+
+
+def test_wc403_coverage_allows_standard_omit_patterns(repo):
+    before = "[tool.coverage.run]\nomit = []\n"
+    after = '[tool.coverage.run]\nomit = ["*/site-packages/*", ".venv/*", "venv/*", ".tox/*", "src/app/tests/*"]\n'
+    repo.write({"pyproject.toml": before}).commit()
+    repo.write({"pyproject.toml": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_allows_standard_exclude_patterns(repo):
+    before = "[tool.coverage.report]\nexclude_lines = []\nexclude_also = []\n"
+    after = (
+        "[tool.coverage.report]\n"
+        'exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError", '
+        '"if __name__ == .__main__.:", "@overload", "@abstractmethod", "def __repr__"]\n'
+        'exclude_also = ["if TYPE_CHECKING:", "@abstractmethod"]\n'
+    )
+    repo.write({"pyproject.toml": before}).commit()
+    repo.write({"pyproject.toml": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_migrating_coveragerc_to_pyproject_stays_silent(repo):
+    old_rc = "[run]\nomit = app/generated.py\nbranch = True\n[report]\nexclude_lines = def legacy_debug\n"
+    new_toml = (
+        "[tool.coverage.run]\n"
+        'omit = ["app/generated.py"]\n'
+        "branch = true\n"
+        "[tool.coverage.report]\n"
+        'exclude_lines = ["def legacy_debug"]\n'
+    )
+    repo.write({".coveragerc": old_rc}).commit()
+    repo.delete(".coveragerc").write({"pyproject.toml": new_toml})
+    assert not findings_for(repo.check(), "WC403")
