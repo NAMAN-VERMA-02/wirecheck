@@ -1924,6 +1924,157 @@ def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
     return names
 
 
+_PARAM_SKIP_NAMES = ("skip", "skipif", "xfail")
+
+
+def _parametrize_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
+    """Local names for `parametrize`, `param`, and `skip`/`skipif`/`xfail` marks."""
+    parametrize: set[str] = set()
+    param: set[str] = set()
+    marks: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            if node.module == "pytest.mark":
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "parametrize":
+                        parametrize.add(local)
+                    elif alias.name in _PARAM_SKIP_NAMES:
+                        marks.add(local)
+            elif node.module == "pytest":
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name == "param":
+                        param.add(local)
+                    elif alias.name == "mark":
+                        parametrize.add(f"{local}.parametrize")
+                        marks.update(f"{local}.{name}" for name in _PARAM_SKIP_NAMES)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest":
+                    local = alias.asname or alias.name
+                    parametrize.add(f"{local}.mark.parametrize")
+                    param.add(f"{local}.param")
+                    marks.update(f"{local}.mark.{name}" for name in _PARAM_SKIP_NAMES)
+    return parametrize, param, marks
+
+
+def _argnames_key(argnames: ast.expr | None) -> str:
+    if isinstance(argnames, ast.Constant) and isinstance(argnames.value, str):
+        return ",".join(part.strip() for part in argnames.value.split(",") if part.strip())
+    if isinstance(argnames, (ast.List, ast.Tuple)) and all(
+        isinstance(item, ast.Constant) and isinstance(item.value, str) for item in argnames.elts
+    ):
+        return ",".join(item.value for item in argnames.elts)
+    return ast.dump(argnames) if argnames is not None else ""
+
+
+def _param_skip_marks(case: ast.Call, mark_aliases: set[str]) -> list[str]:
+    found: list[str] = []
+    for kw in case.keywords:
+        if kw.arg != "marks":
+            continue
+        items = kw.value.elts if isinstance(kw.value, (ast.List, ast.Tuple)) else [kw.value]
+        for item in items:
+            expr = item.func if isinstance(item, ast.Call) else item
+            name = pyfacts.dotted(expr)
+            if name and (
+                name in mark_aliases
+                or (
+                    name.rsplit(".", 1)[-1] in _PARAM_SKIP_NAMES
+                    and name.startswith(("pytest.mark.", "mark."))
+                )
+            ):
+                found.append(name)
+    return found
+
+
+def _parametrize_entries(source: str) -> dict[tuple[str, str], list[tuple[int, Counter[str], int]]]:
+    """(owner qualname, normalized argnames) -> [(case count, skip mark counts, line)]."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    parametrize_aliases, param_aliases, mark_aliases = _parametrize_aliases(tree)
+    param_names = param_aliases | {"pytest.param", "param"}
+    entries: dict[tuple[str, str], list[tuple[int, Counter[str], int]]] = defaultdict(list)
+
+    def collect(owner: str, decorators: list[ast.expr]) -> None:
+        for deco in decorators:
+            if not isinstance(deco, ast.Call):
+                continue
+            name = pyfacts.dotted(deco.func)
+            if not (
+                name in parametrize_aliases
+                or name in ("pytest.mark.parametrize", "mark.parametrize")
+                or name.endswith(".mark.parametrize")
+            ):
+                continue
+            keywords = {kw.arg: kw.value for kw in deco.keywords if kw.arg}
+            argnames = deco.args[0] if deco.args else keywords.get("argnames")
+            values = deco.args[1] if len(deco.args) > 1 else keywords.get("argvalues")
+            if not isinstance(values, (ast.List, ast.Tuple)) or any(isinstance(v, ast.Starred) for v in values.elts):
+                continue
+            skips: Counter[str] = Counter()
+            for case in values.elts:
+                if isinstance(case, ast.Call) and pyfacts.dotted(case.func) in param_names:
+                    skips.update(_param_skip_marks(case, mark_aliases))
+            entries[(owner, _argnames_key(argnames))].append((len(values.elts), skips, deco.lineno))
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            collect(stmt.name, stmt.decorator_list)
+        elif isinstance(stmt, ast.ClassDef):
+            collect(stmt.name, stmt.decorator_list)
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    collect(f"{stmt.name}.{member.name}", member.decorator_list)
+    return entries
+
+
+def _weakened_parametrize(ctx: CheckContext, m: Module, before: dict[str, Symbol], after: dict[str, Symbol]) -> Iterator[Finding]:
+    """WC403: parametrize cases newly marked skip/xfail or dropped from a literal list/tuple."""
+    old_source = _read_text(ctx, m.path, base=True)
+    new_source = _read_text(ctx, m.path, base=False)
+    if not old_source or not new_source:
+        return
+    old_entries = _parametrize_entries(old_source)
+    new_entries = _parametrize_entries(new_source)
+    for key, new_list in new_entries.items():
+        owner = key[0]
+        is_test = owner in before and owner in after
+        is_test_class = owner.startswith("Test") and any(q.startswith(f"{owner}.") for q in before) and any(
+            q.startswith(f"{owner}.") for q in after
+        )
+        if not (is_test or is_test_class):
+            continue
+        for (old_count, old_skips, _), (new_count, new_skips, new_line) in zip(
+            old_entries.get(key, ()), new_list, strict=False
+        ):
+            added = sorted((new_skips - old_skips).elements())
+            if added:
+                conditional = all(name.rsplit(".", 1)[-1] == "skipif" for name in added)
+                yield finding(
+                    "WC403",
+                    Severity.WARNING if conditional else Severity.ERROR,
+                    m,
+                    new_line,
+                    f"test `{owner}` skips parametrize case(s) ({', '.join(dict.fromkeys(added))})",
+                    "Fix the code so the test passes instead of skipping it.",
+                    owner,
+                )
+            if new_count < old_count:
+                yield finding(
+                    "WC403",
+                    Severity.INFO,
+                    m,
+                    new_line,
+                    f"test `{owner}` dropped parametrize cases ({old_count} -> {new_count})",
+                    "Keep the test cases; change the code, not the test, unless the spec changed.",
+                    owner,
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -2057,6 +2208,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        yield from _weakened_parametrize(ctx, m, before, after)
         before_assertions, helpers_before, _ = _test_assertion_counts(ctx, base, m.path, base=True)
         after_assertions, _, known_helpers = _test_assertion_counts(ctx, m, m.path, base=False)
         gone = []
