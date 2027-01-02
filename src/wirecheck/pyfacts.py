@@ -1943,6 +1943,7 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
                 continue
             if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
                 out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+                out.add((recv, "__len__"))  # and what `len(x)` sees
             if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
