@@ -6,6 +6,7 @@ import argparse
 import ast
 import builtins
 import io
+import json
 import re
 import tokenize
 import tomllib
@@ -15,7 +16,7 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import PurePosixPath
 
-from .. import gitdiff
+from .. import gitdiff, notebook
 from ..index import (
     _DICT_BASES,
     _NON_SYMBOL_EXTS,
@@ -38,7 +39,7 @@ from ..pyfacts import (
 )
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
-from .existence import _BINDS_BY_STRING, _script_entry_line, defined_in_any_copy
+from .existence import _BINDS_BY_STRING, _script_entry_line, defined_in_any_copy, unknowable_module
 from .wiring import _catches_key_error, _read_text, _suppresses_key_error
 
 
@@ -2265,6 +2266,7 @@ def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
         if m.parse_error:
             continue
         yield from _dangling_in_module(ctx, m, gone, moved)
+    yield from _dangling_in_notebooks(ctx, gone, moved)
 
 
 @dataclass
@@ -2331,19 +2333,76 @@ def _moved_module_finding(ctx: CheckContext, m: Module, imp: ImportRef, dead: st
     return finding("WC203", Severity.ERROR, m, imp.line, msg, hint, dead)
 
 
-def _dangling_in_module(
+def _dangling_imports(
     ctx: CheckContext, m: Module, gone: dict[str, dict[str, str]], moved: dict[str, MovedModule]
-) -> Iterator[Finding]:
+) -> Iterator[tuple[ImportRef, Finding]]:
     for imp in m.imports:
         if ctx.is_new_line(m, imp.line) or imp.in_try:
             continue
         full = f"{imp.module}.{imp.name}" if imp.name and imp.name != "*" else imp.module
         for dead, info in moved.items():
             if imp.module == dead or full == dead or imp.module.startswith(dead + "."):
-                yield _moved_module_finding(ctx, m, imp, dead, info)
+                yield imp, _moved_module_finding(ctx, m, imp, dead, info)
         removed = gone.get(imp.module, {})
         if imp.name and imp.name in removed:
-            yield _dangling(m, imp.line, imp.module, imp.name, removed[imp.name])
+            yield imp, _dangling(m, imp.line, imp.module, imp.name, removed[imp.name])
+
+
+def _in_json(word: str) -> set[str]:
+    """How a name may be written in a notebook, where other letters than ASCII can be escaped."""
+    return {word, json.dumps(word)[1:-1]}
+
+
+def _notebook_texts(ctx: CheckContext) -> Iterator[tuple[str, str]]:
+    """The notebooks that the change leaves alone. Few at a time: their outputs can be large."""
+    idx = ctx.index
+    paths = [p for p in idx.notebook_files if p not in ctx.changes.added_lines and not ctx.is_test_data(p)]
+    if idx.staged_tree is not None:
+        for pos in range(0, len(paths), 16):
+            yield from idx.staged_tree.read(paths[pos : pos + 16]).items()
+        return
+    for path in paths:
+        try:
+            yield path, gitdiff.decode_source((idx.root / path).read_bytes())
+        except OSError:
+            continue
+
+
+def _dangling_in_notebooks(
+    ctx: CheckContext, gone: dict[str, dict[str, str]], moved: dict[str, MovedModule]
+) -> Iterator[Finding]:
+    """Imports in notebooks. Only warnings, as an old notebook is often an archive."""
+    last_word = {name: _in_json(name.rpartition(".")[2]) for name in (*gone, *moved)}
+    removed = {module: set().union(*map(_in_json, names)) for module, names in gone.items()}
+
+    def may_import(text: str) -> bool:
+        # Most notebooks name nothing of this, and reading the JSON takes far longer than a search.
+        return any(
+            any(word in text for word in last_word[module]) and any(name in text for name in names)
+            for module, names in removed.items()
+        ) or any(any(word in text for word in last_word[module]) for module in moved)
+
+    for path, text in _notebook_texts(ctx):
+        if may_import(text) and (nb := notebook.load(text, path, text)) is not None:
+            ctx.other_notebooks[path] = nb
+    unchanged = [nb.module for nb in ctx.other_notebooks.values() if not nb.module.parse_error]
+    for m in chain(ctx.changed_notebooks(), unchanged):
+        for imp, found in _dangling_imports(ctx, m, gone, moved):
+            # A notebook finds the files next to it first, and no package says which folder that is.
+            if imp.name and imp.name in gone.get(imp.module, {}):
+                unsure = defined_in_any_copy(ctx, imp.module, imp.name)
+            else:
+                unsure = unknowable_module(ctx, found.symbol)
+            if not unsure:
+                found.severity = Severity.WARNING
+                yield found
+
+
+def _dangling_in_module(
+    ctx: CheckContext, m: Module, gone: dict[str, dict[str, str]], moved: dict[str, MovedModule]
+) -> Iterator[Finding]:
+    for _, found in _dangling_imports(ctx, m, gone, moved):
+        yield found
     own = gone.get(m.name, {})
     aliases = {
         imp.alias: imp.module if imp.name is None else f"{imp.module}.{imp.name}"

@@ -3,6 +3,8 @@
 ## Unreleased
 
 **New**
+- WC203 warns about Jupyter notebooks that still import a name or module the change removes, also when the notebook
+  itself did not change (#600).
 - SARIF output sets `helpUri` for every rule that has a page in `docs/rules/` (WC100–WC507) (#659).
 - WC201 reports a method that is used without calling it, as an `if` or `while` condition or compared with a number or
   text, such as `if cart.total:` (#257).

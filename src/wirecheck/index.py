@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .config import Config, cache_dir
-from .gitdiff import PYTHON_SUFFIXES, StagedTree, decode_source
+from .gitdiff import PYTHON_SUFFIXES, StagedTree, decode_source, is_notebook
 from .model import (
     AttrRef,
     CallSite,
@@ -353,6 +353,7 @@ class ProjectIndex:
     config_refs: set[str] = field(default_factory=set)
     template_refs: set[str] = field(default_factory=set)
     text_files: list[str] = field(default_factory=list)
+    notebook_files: list[str] = field(default_factory=list)  # only listed: nothing imports a notebook
     top_packages: set[str] = field(default_factory=set)
     stats: dict = field(default_factory=dict)
     _ref_names: dict[str, set[str]] | None = None
@@ -1374,6 +1375,7 @@ def build_index(
 
     index.top_packages = {name.split(".")[0] for name in index.modules}
     index.text_files = text_files
+    index.notebook_files = [p for p in files if is_notebook(p)]
     for rel in text_files:
         if staged_tree is not None:
             text = config_text.pop(rel, "")

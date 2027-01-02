@@ -86,7 +86,8 @@ def _collect(
 
 
 def _load_notebooks(root: Path, cfg: Config, changes: ChangeSet) -> dict[str, notebook.Notebook]:
-    """The changed notebooks. Nothing imports a notebook, so the index does not need the others.
+    """The changed notebooks. Nothing imports a notebook, so the index does not need the others;
+    WC203 reads them itself when the change removes a name.
 
     `max_file_bytes` does not apply: a few plots in the outputs exceed it, however short the code is.
     """

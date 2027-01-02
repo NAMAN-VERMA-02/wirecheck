@@ -34,6 +34,7 @@ class CheckContext:
     deps: DependencyOracle
     base_modules: dict[str, Module | None] = field(default_factory=dict)
     notebooks: dict[str, Notebook] = field(default_factory=dict)  # the changed ones, by path
+    other_notebooks: dict[str, Notebook] = field(default_factory=dict)  # those a rule had to read as well
     hubs: dict[str, Hub] = field(default_factory=dict)
     history_loader: Callable[[], History | None] | None = None
     touched: set[str] | None = None  # every path the change touches, any file type
@@ -71,6 +72,9 @@ class CheckContext:
         for path, nb in self.notebooks.items():
             if not nb.module.parse_error and not self.is_test_data(path):
                 yield nb.module
+
+    def notebook_at(self, path: str) -> Notebook | None:
+        return self.notebooks.get(path) or self.other_notebooks.get(path)
 
     def is_test_data(self, path: str) -> bool:
         """Input for a test, such as the cases of a formatter: Python in form, but not code of the project."""
@@ -228,7 +232,7 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
         if key in seen:
             continue
         seen.add(key)
-        nb = ctx.notebooks.get(f.path)
+        nb = ctx.notebook_at(f.path)
         mod = nb.module if nb is not None else ctx.index.module_at(f.path)
         if mod is not None:
             sup = mod.suppressions.get(f.line, set())
@@ -239,7 +243,7 @@ def run_checks(ctx: CheckContext, selected: set[str] | None = None) -> list[Find
         out.append(f)
     out.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
     for f in out:
-        if f.path in ctx.notebooks:  # so far a line of the joined code
-            at = ctx.notebooks[f.path].lines[f.line - 1]
+        if (nb := ctx.notebook_at(f.path)) is not None:  # so far a line of the joined code
+            at = nb.lines[f.line - 1]
             f.line, f.cell, f.cell_line = at.file_line, at.cell, at.line
     return out

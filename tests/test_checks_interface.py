@@ -1,5 +1,6 @@
 """Interface rules WC201–WC203."""
 
+import json
 from textwrap import dedent, indent
 
 import pytest
@@ -1862,6 +1863,21 @@ def test_wc203_deleted_module_still_imported(repo):
     repo.delete("app/extra.py")
     (f,) = findings_for(repo.check(), "WC203")
     assert f.path == "app/use.py" and "deletes" in f.message
+
+
+@pytest.mark.parametrize(
+    ("line", "count"), [("from app.users import create_user", 1), ("from other.users import create_user", 0)]
+)
+def test_wc203_notebook_that_did_not_change(repo, line, count):
+    # More notebook cases are in `test_notebook.py`.
+    cell = {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": ["x = 1\n", line]}
+    source = json.dumps({"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}, indent=1)
+    repo.write({"analysis.ipynb": source}).commit("notebook")
+    repo.write({"app/users.py": dedent(BASE["app/users.py"]).replace("def create_user(", "def make_user(")})
+    found = [f for f in findings_for(repo.check(), "WC203") if f.path == "analysis.ipynb"]
+    assert [(f.severity.value, f.cell, f.cell_line, f.hint) for f in found] == [
+        ("warning", 1, 2, "Use `make_user` here.")
+    ] * count
 
 
 def test_wc203_silent_when_callers_updated(repo):

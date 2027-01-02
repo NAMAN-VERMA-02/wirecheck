@@ -404,3 +404,123 @@ def test_command_line(repo, monkeypatch, capsys):
     monkeypatch.chdir(repo.root)
     assert cli.main(["check"]) == 1
     assert "cell 1, line 1" in capsys.readouterr().out
+
+
+# WC203: names and modules that the change removes ------------------------------------
+STORE = BASE["app/store.py"]
+TWO = STORE + "\n\ndef load():\n    return 1\n"
+
+
+def wc203(repo, **kwargs):
+    return [(f.path, f.cell, f.cell_line) for f in findings_for(repo.check(**kwargs), "WC203")]
+
+
+@pytest.fixture
+def two(repo):
+    """`app.store` with `save` and `load`; the tests remove `load`."""
+    return repo.write({"app/store.py": TWO}).commit()
+
+
+def test_wc203_old_notebook_imports_a_removed_name(two):
+    two.write({"old/a.ipynb": nb(text("# Title"), code("x = 1\nfrom app.store import save, load\nload()"))}).commit()
+    two.write({"app/store.py": STORE})
+    (f,) = findings_for(two.check(), "WC203")
+    assert (f.path, f.cell, f.cell_line, f.severity.value) == ("old/a.ipynb", 2, 2, "warning")
+    assert f.message == "uses `app.store.load`, which this change removes"
+
+
+@pytest.mark.parametrize(
+    ("line", "count"),
+    [("import app.store", 1), ("from app import store", 1), ("from app.store import load", 1), ("import app", 0)],
+)
+def test_wc203_old_notebook_imports_a_deleted_module(two, line, count):
+    two.write({"a.ipynb": nb(code(line))}).commit()
+    two.delete("app/store.py")
+    assert wc203(two) == [("a.ipynb", 1, 1)] * count
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        ["from app.store import save"],
+        ["from other.store import load"],
+        ["# from app.store import load"],
+        ["from app.store import load  # wirecheck: ignore[WC203]"],
+        ["try:\n    from app.store import load\nexcept ImportError:\n    load = None"],
+        ["%%bash\nfrom app.store import load"],
+        ["%%writefile app/store.py\ndef load(): ...", "from app.store import load"],
+        ["!git clone https://example.invalid/x", "from app.store import load"],
+    ],
+)
+def test_wc203_silent_in_notebooks(two, cells):
+    two.write({"a.ipynb": nb(*map(code, cells))}).commit()
+    two.write({"app/store.py": STORE})
+    assert wc203(two) == []
+
+
+@pytest.mark.parametrize(
+    "line", ["from app.new import load", "from app.new import load as load", "from app.new import *"]
+)
+def test_wc203_silent_when_the_old_module_still_imports_the_name(two, line):
+    two.write({"a.ipynb": nb(code("from app.store import load"))}).commit()
+    two.write({"app/new.py": "def load():\n    return 1\n", "app/store.py": f"{line}\n\n{STORE}"})
+    assert wc203(two) == []
+
+
+def test_wc203_silent_for_other_languages_and_broken_notebooks(two):
+    two.write(
+        {"a.ipynb": nb(code("from app.store import load"), language="julia"), "b.ipynb": "app.store load"}
+    ).commit()
+    two.write({"app/store.py": STORE})
+    assert wc203(two) == []
+
+
+@pytest.mark.parametrize("folder", ["notebooks", "my-notebooks"])
+def test_wc203_silent_for_a_module_next_to_the_notebook(repo, folder):
+    helper = "def nice():\n    pass\n"
+    cells = nb(code("from helper import nice"))
+    repo.write({"helper.py": helper, f"{folder}/helper.py": helper, f"{folder}/a.ipynb": cells}).commit()
+    repo.delete("helper.py")
+    assert wc203(repo) == []
+
+
+def test_wc203_silent_for_a_removed_copy_of_a_dependency(repo):
+    project = '[project]\nname = "app"\ndependencies = ["six"]\n'
+    repo.write({"pyproject.toml": project, "six.py": "PY3 = True\n", "a.ipynb": nb(code("import six"))}).commit()
+    repo.delete("six.py")
+    assert wc203(repo) == []
+
+
+def test_wc203_in_a_changed_notebook(two):
+    old = code("from app.store import load")
+    two.write({"a.ipynb": nb(old)}).commit()
+    two.write({"app/store.py": STORE, "a.ipynb": nb(old, code("from app.store import load"))})
+    # The old cell breaks through the change. The new one is a wrong import, which WC101 reports.
+    assert wc203(two) == [("a.ipynb", 1, 1)]
+    assert [f.cell for f in wc101(two)] == [2]
+
+
+def test_wc203_finds_escaped_names(two):
+    two.write({"app/store.py": TWO + "\n\ndef größe():\n    pass\n"})
+    two.write({"a.ipynb": nb(code("from app.store import größe"))}).commit()
+    assert "größe" not in (two.root / "a.ipynb").read_text(encoding="utf-8")
+    two.write({"app/store.py": TWO})
+    assert wc203(two) == [("a.ipynb", 1, 1)]
+
+
+def test_wc203_reads_notebooks_from_the_index(two):
+    two.write({"a.ipynb": nb(code("from app.store import load"))}).commit()
+    two.write({"app/store.py": STORE}).git("add", "-A")
+    two.write({"a.ipynb": nb(code("x = 1"))})
+    assert wc203(two, staged=True) == [("a.ipynb", 1, 1)]
+
+
+def test_other_notebooks_are_read_only_when_a_name_is_removed(two, monkeypatch):
+    two.write({"a.ipynb": nb(code("from app.store import load")), "b.ipynb": nb(code("import json"))}).commit()
+    read = []
+    real = notebook.load
+    monkeypatch.setattr(notebook, "load", lambda text, path, base=None: read.append(path) or real(text, path, base))
+    two.write({"app/store.py": TWO + "\n\nX = 1\n"})
+    assert wc203(two) == [] and read == []
+    two.write({"app/store.py": STORE})
+    assert wc203(two) == [("a.ipynb", 1, 1)] and read == ["a.ipynb"]
