@@ -223,6 +223,20 @@ def bind_problem(target: Target, call: CallSite, spec: ParamSpec | None = None) 
 
 
 def _member_target(idx: ProjectIndex, m: Module, acc: MemberAccess) -> Target | None:
+    if acc.type_expr.startswith("@constructor:"):
+        cls = f"{m.name}.{acc.type_expr.removeprefix('@constructor:')}"
+        if cls not in idx.classes:
+            return None
+        spec = idx.constructor_spec(cls)
+        if spec is None:
+            return None
+        owner = idx.lookup_member_owner(cls, "__init__")
+        for child in idx.descendants(cls):
+            if idx.lookup_member_owner(child, "__init__") != owner:
+                return None
+            if idx.constructor_spec(child) != spec:
+                return None
+        return _class_target(idx, Ref("class", cls, m.name))
     if acc.type_expr.startswith("@super:"):
         find = _super_init_target if acc.attr == "__init__" else _super_method_target
         return find(idx, m, acc)

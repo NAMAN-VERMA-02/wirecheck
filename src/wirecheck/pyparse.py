@@ -491,6 +491,8 @@ class _Collector(ast.NodeVisitor):
         self.containers: set[str] = set()  # names that mean a container with one item type
         self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
+        self.constructor_receiver = ""
+        self.instance_constructor_receiver = ""
         self.func_depth = 0
         self.try_depth = 0
         self.type_checking_depth = 0
@@ -733,6 +735,21 @@ class _Collector(ast.NodeVisitor):
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
         self.envs.append(pyfacts.local_types(node, node.body, self_type, self.containers, self.rebound))
+        outer_constructor_receiver = self.constructor_receiver
+        outer_instance_constructor_receiver = self.instance_constructor_receiver
+        self.constructor_receiver = ""
+        self.instance_constructor_receiver = ""
+        params = node.args.posonlyargs + node.args.args
+        if self_type and params and self.envs[-1].get(params[0].arg) == self_type and params[0].arg not in self.rebound:
+            decorators = [pyfacts.dotted(d) for d in node.decorator_list]
+            if (
+                decorators == ["classmethod"]
+                and "classmethod" not in self.mod.bound_names
+                and "classmethod" not in self._shadowed_imports()
+            ):
+                self.constructor_receiver = params[0].arg
+            elif not decorators:
+                self.instance_constructor_receiver = params[0].arg
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
@@ -766,6 +783,8 @@ class _Collector(ast.NodeVisitor):
         self.order_try_depth = outer_order_try
         self.guards.pop()
         self.envs.pop()
+        self.constructor_receiver = outer_constructor_receiver
+        self.instance_constructor_receiver = outer_instance_constructor_receiver
         self.scope = outer_scope
         self.mod.typed_attrs.extend(
             TypedAttr(name, attr, line, typ)
@@ -1550,7 +1569,47 @@ class _Collector(ast.NodeVisitor):
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
-        if isinstance(func, ast.Attribute) and (typ := (pair := self._receiver_type_and_source(func.value))[0]):
+        if (
+            isinstance(func, ast.Name)
+            and func.id == self.constructor_receiver
+            and self.func_depth == 1
+            and len(self.class_stack) == 1
+            and self.scope.kind == "function"
+        ):
+            self.mod.member_accesses.append(
+                MemberAccess(
+                    func.id,
+                    f"@constructor:{self.class_stack[0]}",
+                    "__init__",
+                    node.lineno,
+                    site,
+                )
+            )
+        elif (
+            isinstance(func, ast.Call)
+            and isinstance(func.func, ast.Name)
+            and func.func.id == "type"
+            and len(func.args) == 1
+            and not func.keywords
+            and isinstance(func.args[0], ast.Name)
+            and func.args[0].id == self.instance_constructor_receiver
+            and self.func_depth == 1
+            and len(self.class_stack) == 1
+            and self.scope.kind == "function"
+            and "type" not in self.mod.bound_names
+            and not any("type" in env for env in self.envs)
+            and "type" not in self._shadowed_imports()
+        ):
+            self.mod.member_accesses.append(
+                MemberAccess(
+                    ast.unparse(func),
+                    f"@constructor:{self.class_stack[0]}",
+                    "__init__",
+                    node.lineno,
+                    site,
+                )
+            )
+        elif isinstance(func, ast.Attribute) and (typ := (pair := self._receiver_type_and_source(func.value))[0]):
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):
                 self.mod.member_accesses.append(

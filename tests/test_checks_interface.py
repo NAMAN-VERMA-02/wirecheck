@@ -3879,3 +3879,263 @@ def test_wc203_deleted_template_that_is_not_needed_is_silent(tmp_path, files, vi
     )
     repo.delete("app/templates/cart.html")
     assert not findings_for(repo.check(), "WC203")
+
+
+# WC201: indirect constructor calls
+
+
+def test_wc201_cls_constructor_bad_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_cls_constructor_valid_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_subclass_override(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+        """,
+            "app/special.py": """
+            from app.cart import Cart
+
+            class SpecialCart(Cart):
+                def __init__(self, a, b, c):
+                    self.values = (a, b, c)
+        """,
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_inherited(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+
+            class SpecialCart(Cart):
+                pass
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_cls_constructor_reassigned(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(cls):
+                    cls = lambda a, b, c: (a, b, c)
+                    return cls(1, 2, 3)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_custom_receiver(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @classmethod
+                def empty(klass):
+                    return klass(1, 2, 3)
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_cls_constructor_staticmethod(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                @staticmethod
+                def empty(cls):
+                    return cls(1, 2, 3)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_bad_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self):
+                    return type(self)(1, 2, 3)
+        """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "takes at most 1" in hit.message
+
+
+def test_wc201_type_self_constructor_valid_call(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self):
+                    return type(self)(1)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_shadowed(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self, type):
+                    return type(self)(1, 2, 3)
+        """
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_subclass_override(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+            class Cart:
+                def __init__(self, n):
+                    self.n = n
+
+                def copy(self):
+                    return type(self)(1, 2, 3)
+        """,
+            "app/special.py": """
+            from app.cart import Cart
+
+            class SpecialCart(Cart):
+                def __init__(self, a, b, c):
+                    self.values = (a, b, c)
+        """,
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_type_self_constructor_late_shadowing(repo):
+    repo.write(
+        {
+            "app/api.py": """
+class Cart:
+    def __init__(self, n):
+        self.n = n
+
+    def copy(self):
+        return type(self)(1, 2, 3)
+
+
+def type(obj):
+    return lambda *args: args
+"""
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_cls_constructor_shadowed_decorator(repo):
+    repo.write(
+        {
+            "app/api.py": """
+def classmethod(func):
+    return lambda: func(lambda *args: args)
+
+
+class Cart:
+    def __init__(self, n):
+        self.n = n
+
+    @classmethod
+    def create(cls):
+        return cls(1, 2, 3)
+"""
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
