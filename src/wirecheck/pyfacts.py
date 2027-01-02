@@ -374,12 +374,27 @@ def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
 
 
 def call_site(node: ast.Call) -> CallSite:
+    # `*[a, b]` and `**{"k": v}` can be read, so they count like arguments written out.
+    args: list[ast.expr] = []
+    for arg in node.args:
+        literal = isinstance(arg, ast.Starred) and isinstance(arg.value, (ast.List, ast.Tuple))
+        args += arg.value.elts if literal else [arg]
+    kwnames: list[str] = []
+    kwstar = False
+    for keyword in node.keywords:
+        if keyword.arg:
+            kwnames.append(keyword.arg)
+            continue
+        keys = keyword.value.keys if isinstance(keyword.value, ast.Dict) else [None]
+        names = [k.value for k in keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        kwnames += names
+        kwstar = kwstar or len(names) < len(keys)
     return CallSite(
         line=node.lineno,
-        nargs=sum(1 for a in node.args if not isinstance(a, ast.Starred)),
-        kwnames=[k.arg for k in node.keywords if k.arg],
-        star=any(isinstance(a, ast.Starred) for a in node.args),
-        kwstar=any(k.arg is None for k in node.keywords),
+        nargs=sum(1 for a in args if not isinstance(a, ast.Starred)),
+        kwnames=kwnames,
+        star=any(isinstance(a, ast.Starred) for a in args),
+        kwstar=kwstar,
         end_line=node.end_lineno or node.lineno,
     )
 
@@ -2000,7 +2015,11 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for nodes_root in nodes:
         for node in ast.walk(nodes_root):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or len(node.args) < 2:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
+                out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+            if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
@@ -2566,6 +2585,44 @@ def pytestmark_skips(body: list[ast.stmt]) -> list[str]:
             if name.rsplit(".", 1)[-1] in SKIP_NAMES:
                 out.append(f"pytestmark: {name}")
     return out
+
+
+SWITCHED_OFF = "__test__ = False"
+SKIPPING_SETUPS = ("setup_method", "setup_class", "setUp", "setUpClass")
+
+
+def class_switch_offs(node: ast.ClassDef) -> list[str]:
+    """Ways to skip every test of a class from its own body: `__test__ = False`, or a setup that always skips."""
+    marks = []
+    collected = True
+    setups = SKIPPING_SETUPS if node.bases else SKIPPING_SETUPS[:2]  # `setUp` only runs in a `TestCase`
+    for stmt in node.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if stmt.value is not None and any(isinstance(t, ast.Name) and t.id == "__test__" for t in targets):
+                collected = not (isinstance(stmt.value, ast.Constant) and stmt.value.value is False)
+        elif (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name in setups
+            and (skip := _always_skips(stmt.body))
+        ):
+            marks.append(f"{stmt.name}: {skip}")
+    return marks if collected else [SWITCHED_OFF, *marks]
+
+
+def _always_skips(body: list[ast.stmt]) -> str:
+    """The skip that a function reaches on every run, or "". Only its own top level, where no condition decides."""
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            name = dotted(stmt.value.func)
+            if name in ("pytest.skip", "self.skipTest", "cls.skipTest"):
+                return name
+        elif isinstance(stmt, ast.Raise):
+            name = dotted(stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc)
+            return name if name in ("unittest.SkipTest", "SkipTest", "pytest.skip.Exception") else ""
+        elif not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Import, ast.ImportFrom)):
+            return ""  # an `if`, a loop, `with`, `try` or `return` may leave before the skip
+    return ""
 
 
 def _module_skip_callee(stmt: ast.stmt) -> str:

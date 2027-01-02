@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from datetime import date, timedelta
@@ -108,24 +109,31 @@ def tally(lines: Iterable[bytes], days: Days, seen: set[str], done: set[str], se
         c["looked"] += stop.looked
 
 
-def read_logs(root: Path) -> tuple[Days, int, int]:
-    """Counts from every main session under `root`, how many were read and how many could not be."""
-    days: Days = {}
+def read_logs(root: Path, days: int = 0) -> tuple[Days, int, int]:
+    """Counts from main sessions under `root` (of the last `days` days, if given), how many were read and how many
+    could not be."""
+    start = time.time() - days * 86400 if days else 0.0
+    since = time.strftime("%Y-%m-%d", time.gmtime(start)) if days else ""
+    out: Days = {}
     seen: set[str] = set()
     done: set[str] = set()
     read = skipped = 0
     logs = sorted((p.stat().st_mtime, p) for p in root.rglob("*.jsonl") if "subagents" not in p.parts)
-    for number, (_, path) in enumerate(logs):
+    for number, (_, path) in enumerate(x for x in logs if x[0] >= start):
         mine: Days = {}  # added only when the whole log was read, so "not counted" is true
         try:
             with path.open("rb", buffering=trust.BUFFER) as fh:
+                if since and trust._ends_before(fh, since):
+                    continue
                 tally(fh, mine, seen, done, number)
         except (OSError, MemoryError):
             skipped += 1  # one unreadable log must not cost the whole report
             continue
-        days.update(mine)  # keys carry the log's number, so nothing is overwritten
+        if since:
+            mine = {k: v for k, v in mine.items() if k[0] >= since}
+        out.update(mine)  # keys carry the log's number, so nothing is overwritten
         read += 1
-    return days, read, skipped
+    return out, read, skipped
 
 
 # -------------------------------------------------------------------- report
