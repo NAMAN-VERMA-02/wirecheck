@@ -1,6 +1,6 @@
 """Interface rules WC201–WC203."""
 
-from textwrap import dedent
+from textwrap import dedent, indent
 
 import pytest
 
@@ -3474,3 +3474,130 @@ def test_wc201_for_and_async_for_mismatch(tmp_path, caller, expected):
 )
 def test_wc201_for_and_async_for_near_misses_stay_silent(tmp_path, defs, caller):
     assert not _for_loop_findings(tmp_path, caller, defs)
+
+
+_CART = """
+class Cart:
+    def total(self):
+        return 1
+
+    def other(self):
+        return 2
+
+    @staticmethod
+    def count():
+        return 0
+
+    @classmethod
+    def size(cls):
+        return 0
+
+    @property
+    def price(self):
+        return 3
+"""
+
+
+def _uncalled_findings(tmp_path, body, cart=_CART, extra=None):
+    repo = Repo(tmp_path).write({"cart.py": cart, **(extra or {})}).commit()
+    repo.write({"use.py": "from cart import Cart\n\n\ndef use(cart: Cart):\n" + indent(body, "    ")})
+    return findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("body", "effect"),
+    [
+        ("if cart.total:\n    pass", "always true"),
+        ("if cart:\n    pass\nelif cart.count:\n    pass", "always true"),
+        ("while cart.size:\n    pass", "always true"),
+        ("return cart.total > 3", "raises TypeError"),
+        ("return -1.5 <= cart.total", "raises TypeError"),
+        ("return 0 < cart.total < 10", "raises TypeError"),
+        ('return cart.total == "ten"', "always False"),
+    ],
+)
+def test_wc201_method_used_without_calling_it(tmp_path, body, effect):
+    (f,) = _uncalled_findings(tmp_path, body)
+    assert "is a method that is not called" in f.message and effect in f.message
+    assert "Call it" in f.hint and "cart.py:" in f.hint
+
+
+def test_wc201_method_of_self_used_without_calling_it(tmp_path):
+    cart = _CART + "\n    def check(self):\n        if self.total:\n            pass\n"
+    repo = Repo(tmp_path).commit()
+    repo.write({"cart.py": cart})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f.symbol == "cart.Cart.total"
+
+
+def test_wc201_method_passed_stored_or_called_is_silent(tmp_path):
+    body = """
+    if cart.total() > 3 or cart.price > 3:
+        pass
+    if cart.price:
+        pass
+    if cart.total is not None:
+        pass
+    if not callable(cart.total):
+        pass
+    sorted([cart], key=cart.total)
+    saved = cart.total
+    same = cart.total == cart.other
+    different = cart.total != 3
+    missing = cart.total == None
+    return cart.total
+    """
+    assert not _uncalled_findings(tmp_path, dedent(body).lstrip())
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "class Sub(Cart):\n    total = 5",
+        "class Sub(Cart):\n    @property\n    def total(self):\n        return 5",
+        "class Sub(Cart):\n    def __init__(self):\n        self.total = 5",
+        "def fill(cart):\n    cart.total = 5",
+    ],
+    ids=["subclass-attribute", "subclass-property", "subclass-instance-attribute", "assigned-from-outside"],
+)
+def test_wc201_method_that_may_be_something_else_is_silent(tmp_path, addition):
+    assert not _uncalled_findings(tmp_path, "if cart.total:\n    pass", cart=f"{_CART}\n\n{addition}\n")
+
+
+@pytest.mark.parametrize(
+    "cart",
+    [
+        "class Cart:\n    @cached\n    def total(self):\n        return 1",
+        "class Cart:\n    def __getattr__(self, name):\n        return 1\n\n    def total(self):\n        return 1",
+        "from vendor import Base\n\nclass Cart(Base):\n    def total(self):\n        return 1",
+        "class Base:\n    def __init__(self):\n        self.total = 5\n\n"
+        "class Cart(Base):\n    def total(self):\n        return 1",
+        "from typing import Protocol\n\nclass Cart(Protocol):\n    def total(self): ...",
+    ],
+    ids=["decorator", "dynamic-class", "unknown-base", "attribute-of-a-base", "protocol"],
+)
+def test_wc201_method_of_an_uncertain_class_is_silent(tmp_path, cart):
+    assert not _uncalled_findings(tmp_path, "if cart.total:\n    pass", cart=cart + "\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'if hasattr(cart, "total") and cart.total:\n    pass\nif cart.total:\n    pass',
+        "with pytest.raises(TypeError):\n    cart.total > 3",
+    ],
+    ids=["probed", "expected-error"],
+)
+def test_wc201_uncalled_method_on_purpose_is_silent(tmp_path, body):
+    assert not _uncalled_findings(tmp_path, body)
+
+
+@pytest.mark.parametrize("target", ['"cart.Cart.total"', 'Cart, "total"'])
+def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
+    test = (
+        "from cart import Cart\n\n\ndef test_total(monkeypatch):\n"
+        f"    monkeypatch.setattr({target}, 5)\n    cart = Cart()\n    assert cart.total == 5\n"
+    )
+    repo = Repo(tmp_path).write({"cart.py": _CART}).commit()
+    repo.write({"tests/test_cart.py": test})
+    assert not findings_for(repo.check(), "WC201")

@@ -184,7 +184,7 @@ class MemberAccess:
     attr: str
     line: int
     call: CallSite | None = None
-    value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
+    value_use: tuple[str, int, int] | None = None  # ("operation", "result" or the test, e.g. "if"; first/last line)
     via_property: str = ""  # "Class.prop" when receiver type came from a property getter
 
 

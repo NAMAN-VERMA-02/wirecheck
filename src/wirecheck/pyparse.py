@@ -161,6 +161,15 @@ def _receiver_text(node: ast.AST) -> str:
     return "super()" if pyfacts.is_super_call(node) else _dotted(node)
 
 
+_COMPARE_OPS: dict[type[ast.cmpop], str] = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "=="}
+
+
+def _is_number_or_text(node: ast.expr) -> bool:
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant) and isinstance(node.value, (int, float, complex, str))
+
+
 def _is_log_print(node: ast.Call) -> bool:
     """Whether a print() call targets stdout (file=None or file=sys.stdout)."""
     for keyword in node.keywords:
@@ -1123,6 +1132,7 @@ class _Collector(ast.NodeVisitor):
         # The body runs again, so a read at the top of it may follow the binding of a previous pass.
         self.order_loop_depth += 1
         if isinstance(node, ast.While):
+            self._mark_read(node.test, "while", node.test)
             self.visit(node.test)
         else:
             self.visit(node.target)
@@ -1236,6 +1246,7 @@ class _Collector(ast.NodeVisitor):
         pos_guards, neg_guards = pyfacts.file_existence_guards(
             test, imports=self.mod.imports, shadowed=self._shadowed_imports()
         )
+        self._mark_read(test, "if", test)
         self.visit(test)
         self.version_depth += versioned
         self.env_depth += env_guarded
@@ -1443,6 +1454,12 @@ class _Collector(ast.NodeVisitor):
         self._record_custom_test_env(node)
         if pyfacts.is_test_special_case(node):
             self.mod.markers.append(Marker(node.lineno, "test-special-case", ast.unparse(node)[:80]))
+        operands = [node.left, *node.comparators]
+        for op, left, right in zip(node.ops, operands, operands[1:], strict=False):
+            if symbol := _COMPARE_OPS.get(type(op)):
+                for operand, other in ((left, right), (right, left)):
+                    if _is_number_or_text(other):
+                        self._mark_read(operand, symbol, node)
         self.generic_visit(node)
 
     def _debugger_call_label(self, node: ast.Call) -> str | None:

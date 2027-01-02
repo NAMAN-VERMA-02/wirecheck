@@ -3,6 +3,8 @@
 ## Unreleased
 
 **New**
+- WC201 reports a method that is used without calling it, as an `if` or `while` condition or compared with a number or
+  text, such as `if cart.total:` (#257).
 - WC401 stays silent when the docstring or a comment says a body is empty on purpose, unless it also has a TODO
   (#628).
 - WC101 and WC103 check the code cells of changed Jupyter notebooks and show the cell and its line (#279). The other
@@ -12,6 +14,10 @@
   (#233).
 - WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
 - WC105 reports `cart["total"]` when a project class defines no `__getitem__` (#317).
+- `check --output` can be given several times, each with its own format such as `--output sarif=out.sarif
+  --output markdown=summary.md`, and `FORMAT=-` writes that report to standard output. One check now feeds every
+  consumer, so the GitHub Action runs the check once instead of up to four times (#666). A plain `--output FILE`
+  still writes the `--format` report to that file.
 - WC202 reports old calls that do not await a function that became async, and calls that still await one that no longer
   is (#236).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
