@@ -3691,6 +3691,80 @@ def test_wc403_parametrize_name_that_a_fixture_takes(repo, decorator, used, in_c
 
 
 @pytest.mark.parametrize(
+    ("new_case", "expected_severity"),
+    [
+        ("pytest.param(2, marks=pytest.mark.skip)", "error"),
+        ("pytest.param(2, marks=pytest.mark.xfail)", "error"),
+        ('pytest.param(2, marks=[pytest.mark.skip(reason="broken")])', "error"),
+        ('pytest.param(2, marks=pytest.mark.skipif(True, reason="tmp"))', "warning"),
+    ],
+    ids=["skip", "xfail", "skip-list-call", "skipif"],
+)
+def test_wc403_parametrize_case_marked_skip_or_xfail(repo, new_case, expected_severity):
+    base = 'import pytest\n\n@pytest.mark.parametrize("n", [1, 2])\ndef test_num(n):\n    assert n > 0\n'
+    changed = f'import pytest\n\n@pytest.mark.parametrize("n", [1, {new_case}])\ndef test_num(n):\n    assert n > 0\n'
+    repo.write({"tests/test_param_skip.py": base}).commit()
+    repo.write({"tests/test_param_skip.py": changed})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == "tests/test_param_skip.py"
+    assert f.severity.value == expected_severity
+    assert "skips parametrize case" in f.message
+
+
+def test_wc403_parametrize_dropped_cases_is_info(repo):
+    base = 'import pytest\n\n@pytest.mark.parametrize("n", [1, 2, 3])\ndef test_num(n):\n    assert n > 0\n'
+    changed = 'import pytest\n\n@pytest.mark.parametrize("n", [1])\ndef test_num(n):\n    assert n > 0\n'
+    repo.write({"tests/test_param_drop.py": base}).commit()
+    repo.write({"tests/test_param_drop.py": changed})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.path == "tests/test_param_drop.py"
+    assert f.severity.value == "info"
+    assert "3 -> 1" in f.message
+
+
+def test_wc403_parametrize_direct_import_dropped_cases(repo):
+    base = 'from pytest.mark import parametrize\n\n@parametrize("n", [1, 2, 3])\ndef test_num(n):\n    assert n > 0\n'
+    changed = 'from pytest.mark import parametrize\n\n@parametrize("n", [1])\ndef test_num(n):\n    assert n > 0\n'
+    repo.write({"tests/test_param_direct.py": base}).commit()
+    repo.write({"tests/test_param_direct.py": changed})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert f.severity.value == "info"
+    assert "3 -> 1" in f.message
+
+
+@pytest.mark.parametrize(
+    ("base", "changed"),
+    [
+        (
+            'import pytest\n\n@pytest.mark.parametrize("n", [1, 2])\ndef test_num(n):\n    assert n > 0\n',
+            'import pytest\n\n@pytest.mark.parametrize("n", [1, 2, 3])\ndef test_num(n):\n    assert n > 0\n',
+        ),
+        (
+            'import pytest\nCASES = [1, 2, 3]\n\n@pytest.mark.parametrize("n", CASES)\ndef test_num(n):\n    assert n > 0\n',
+            'import pytest\nCASES = [1]\n\n@pytest.mark.parametrize("n", CASES)\ndef test_num(n):\n    assert n > 0\n',
+        ),
+        (
+            'import pytest\n\n@pytest.mark.parametrize("n", [1, pytest.param(2, marks=pytest.mark.skip)])\n'
+            "def test_num(n):\n    assert n > 0\n",
+            'import pytest\n\n@pytest.mark.parametrize("n", [1, pytest.param(2, marks=pytest.mark.skip), 3])\n'
+            "def test_num(n):\n    assert n > 0\n",
+        ),
+        (
+            'import pytest\n\n@pytest.mark.parametrize("n", [1, pytest.param(2, marks=pytest.mark.xfail)])\n'
+            "def test_num(n):\n    assert n > 0\n",
+            'import pytest\n\n@pytest.mark.parametrize("n", [1, pytest.param(2, marks=pytest.mark.xfail(reason="x"))])\n'
+            "def test_num(n):\n    assert n > 0\n",
+        ),
+    ],
+    ids=["added-case", "non-literal-var", "existing-skip", "existing-xfail"],
+)
+def test_wc403_parametrize_near_misses_stay_silent(repo, base, changed):
+    repo.write({"tests/test_param_ok.py": base}).commit()
+    repo.write({"tests/test_param_ok.py": changed})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
     "body",
     [
         '"""Intentionally empty."""',
