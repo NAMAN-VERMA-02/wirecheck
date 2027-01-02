@@ -998,6 +998,49 @@ def test_wc102_module_removed_from_the_standard_library(repo, module, version, h
     assert f.message == f"`{module}` was removed from the standard library in Python {version}"
 
 
+@pytest.mark.parametrize(
+    "source,symbol,version,replacement",
+    [
+        ("from collections import Mapping", "collections.Mapping", "3.10", "collections.abc.Mapping"),
+        (
+            "import collections as c\nx = c.MutableSequence",
+            "collections.MutableSequence",
+            "3.10",
+            "collections.abc.MutableSequence",
+        ),
+        ("import inspect\ninspect.getargspec(run)", "inspect.getargspec", "3.11", "inspect.getfullargspec"),
+        ("from asyncio import coroutine as coro", "asyncio.coroutine", "3.11", "async def"),
+    ],
+)
+def test_wc102_removed_name(repo, source, symbol, version, replacement):
+    repo.write({"app/api.py": source + "\n"})
+    (problem,) = findings_for(repo.check(), "WC102")
+    assert symbol in problem.message and version in problem.message
+    assert replacement in problem.hint
+    assert problem.line == len(source.splitlines())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from collections.abc import Mapping",
+        "from collections import Counter",
+        "import inspect\ninspect.getfullargspec(run)",
+        "import asyncio\nasyncio.coroutines",
+        "import inspect as i\ndef f():\n    from unittest.mock import sentinel as i\n    return i.getargspec",
+        "import collections\ncollections.abc.Mapping",
+        "try:\n    import inspect\n    inspect.getargspec(run)\nexcept ImportError:\n    pass",
+        "try:\n    from collections import Mapping\nexcept ImportError:\n    from collections.abc import Mapping",
+        "import inspect\ntry:\n    inspect.getargspec(run)\nexcept ImportError:\n    pass",
+        "import inspect\ndef f(inspect):\n    return inspect.getargspec(run)",
+        "import sys, inspect\nif sys.version_info < (3, 11):\n    inspect.getargspec(run)",
+    ],
+)
+def test_wc102_removed_name_near_miss(repo, source):
+    repo.write({"app/api.py": source + "\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_table_of_removed_modules_fits_this_python():
     for module, (version, _) in _REMOVED_STDLIB.items():
         gone = sys.version_info[:2] >= tuple(int(n) for n in version.split("."))
@@ -3037,6 +3080,50 @@ def test_wc104_multiline_statement_ignore(repo, first):
         assert "`unrelated`" in f.message
 
 
+def test_wc105_imported_module_object_catches_missing_method(repo):
+    repo.write(
+        {
+            "app/shared.py": "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "app/pay.py": "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`cart.totl`" in f.message and "total" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("shared", "pay"),
+    [
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\ncart = object()\n",
+            "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        ),
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n\ndef reset():\n    global cart\n    cart = Cart()\n",
+            "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        ),
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "from app.shared import cart\ncart = object()\n\ndef run():\n    return cart.totl()\n",
+        ),
+    ],
+    ids=["reassigned-in-owner", "global-rebind-in-owner", "reassigned-in-importer"],
+)
+def test_wc105_imported_module_object_silent_when_reassigned(repo, shared, pay):
+    repo.write({"app/shared.py": shared, "app/pay.py": pay})
+
+
+def test_wc105_imported_module_object_silent_when_another_module_sets_it(repo):
+    repo.write(
+        {
+            "app/shared.py": "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "app/boot.py": "from app import shared\n\nshared.cart = object()\n",
+            "app/pay.py": "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 @pytest.mark.parametrize(
     "decorator_import, decorator",
     [
@@ -3370,6 +3457,30 @@ def test_wc101_dunder_all_unindexed_submodule(repo, name, files):
     repo.write({"app/__init__.py": f'__all__ = ["{name}", "missing"]\n'})
     (f,) = findings_for(repo.check(), "WC101")
     assert f.symbol == "app.missing"
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["list[int]", "dict[str, int]", "set[int]", "tuple[int, ...]"],
+)
+def test_wc105_builtin_generic_parameter(repo, annotation):
+    repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.push(1)\n")})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "rows.push" in f.message
+
+
+@pytest.mark.parametrize(
+    "annotation, method",
+    [
+        ("list[int]", "append"),
+        ("dict[str, int]", "get"),
+        ("set[int]", "add"),
+        ("tuple[int, ...]", "count"),
+    ],
+)
+def test_wc105_builtin_generic_parameter_valid_method(repo, annotation, method):
+    repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.{method}(1)\n")})
+    assert not findings_for(repo.check(), "WC105")
 
 
 def test_wc105_tuple_assignment_missing_member(repo):

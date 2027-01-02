@@ -266,6 +266,103 @@ def _path_fits(earlier: str, later: str) -> bool:
     return len(first) == len(second) and all(map(_part_fits, first, second))
 
 
+_DJANGO_URL_MODULES = frozenset({"django.urls", "django.urls.conf"})
+
+
+def _django_url_bindings(m: Module) -> tuple[set[str], set[str], set[str]]:
+    """Return (path names, url module aliases, include names) imported from Django."""
+    path_names: set[str] = set()
+    path_modules: set[str] = set()
+    include_names: set[str] = {"include"}
+    for imp in m.imports:
+        if imp.module in _DJANGO_URL_MODULES:
+            if imp.name == "path":
+                path_names.add(imp.alias)
+            elif imp.name == "include":
+                include_names.add(imp.alias)
+            elif imp.name is None:
+                path_modules.add(imp.alias)
+        elif imp.module == "django" and imp.name == "urls":
+            path_modules.add(imp.alias)
+    return path_names, path_modules, include_names
+
+
+def _django_path_call(
+    call: ast.Call,
+    path_names: set[str],
+    path_modules: set[str],
+    include_names: set[str],
+) -> tuple[str, str] | None:
+    """Return `(route, view_label)` for a literal Django `path(...)` call, else None."""
+    func = call.func
+    if isinstance(func, ast.Name):
+        if func.id not in path_names:
+            return None
+    elif isinstance(func, ast.Attribute):
+        if func.attr != "path" or ast.unparse(func.value) not in path_modules:
+            return None
+    else:
+        return None
+    if any(kw.arg is None for kw in call.keywords):
+        return None
+    kws = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    route_node = call.args[0] if call.args else kws.get("route")
+    view_node = call.args[1] if len(call.args) >= 2 else kws.get("view")
+    if not isinstance(route_node, ast.Constant) or not isinstance(route_node.value, str) or view_node is None:
+        return None
+    if isinstance(view_node, ast.Call) and (
+        (isinstance(view_node.func, ast.Name) and view_node.func.id in include_names)
+        or (isinstance(view_node.func, ast.Attribute) and view_node.func.attr == "include")
+    ):
+        return None
+    if isinstance(view_node, ast.Attribute) and view_node.attr == "urls":
+        return None  # `admin.site.urls` and `api.urls` hold many routes, like an `include`
+    return route_node.value, ast.unparse(view_node)
+
+
+def _scan_urlpatterns(
+    ctx: CheckContext,
+    m: Module,
+    val: ast.expr,
+    path_names: set[str],
+    path_modules: set[str],
+    include_names: set[str],
+) -> list[Finding]:
+    """Report duplicate literal `path(...)` entries inside one Django `urlpatterns` list or tuple."""
+    if not isinstance(val, ast.List | ast.Tuple):
+        return []
+    seen: dict[str, tuple[int, str]] = {}
+    out: list[Finding] = []
+    for elt in val.elts:
+        if not isinstance(elt, ast.Call):
+            continue
+        parsed = _django_path_call(elt, path_names, path_modules, include_names)
+        if parsed is None:
+            continue
+        route_path, view_name = parsed
+        if route_path in seen:
+            first_line, first_name = seen[route_path]
+            if view_name == first_name:
+                continue  # one view under two names, so that `reverse()` finds both
+            if ctx.is_new_line(m, elt.lineno) or ctx.is_new_line(m, first_line):
+                out.append(
+                    finding(
+                        "WC303",
+                        Severity.ERROR,
+                        m,
+                        elt.lineno,
+                        f"route `path({route_path!r})` for `{view_name}` duplicates `{first_name}` "
+                        f"(line {first_line}): Django uses the first matching entry in `urlpatterns`",
+                        f"Use a distinct path, or remove `{view_name}` ({m.path}:{elt.lineno}) "
+                        f"or `{first_name}` ({m.path}:{first_line}).",
+                        f"{m.name}.{view_name}",
+                    )
+                )
+        else:
+            seen[route_path] = (elt.lineno, view_name)
+    return out
+
+
 def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) -> list[Finding]:
     """Scan one module AST for duplicate route decorators, and for routes that an earlier one hides."""
     import ast
@@ -277,6 +374,7 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
     first_match: dict[tuple[tuple[str, ...], str], bool] = {}
     # Every route of an object so far, in order: (methods, path, line, handler).
     ordered: dict[tuple[tuple[str, ...], str, int], list[tuple[frozenset[str], str, int, str]]] = {}
+    django_urls = _django_url_bindings(m)
     yield_findings: list[Finding] = []
 
     def visit_stmts(stmts: list[ast.stmt], scope: tuple[str, ...], in_branch: bool) -> None:
@@ -291,6 +389,14 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
                         ctor = _assigned_router_kind(val) if val is not None else None
                         known_routers[key] = ctor in _KNOWN_ROUTER_CONSTRUCTORS
                         first_match[key] = _takes_first_match(m, val)
+                        if (
+                            not in_branch
+                            and scope == ()
+                            and tgt.id == "urlpatterns"
+                            and val is not None
+                            and (django_urls[0] or django_urls[1])
+                        ):
+                            yield_findings.extend(_scan_urlpatterns(ctx, m, val, *django_urls))
             elif isinstance(stmt, (ast.If, ast.Try)):
                 if isinstance(stmt, ast.If):
                     visit_stmts(stmt.body, scope, True)
@@ -541,10 +647,24 @@ def _application_imports(idx: ProjectIndex, importers: set[str]) -> bool:
     return any((mod := idx.resolve(name)) is not None and not mod.is_test for name in importers)
 
 
+def _is_alembic_env(idx: ProjectIndex, m: Module) -> bool:
+    path = PurePosixPath(m.path)
+    if path.name != "env.py":
+        return False
+    if any(imp.level == 0 and imp.module.partition(".")[0] == "alembic" for imp in m.imports):
+        return True
+    if idx.has_file(str(path.with_name("script.py.mako"))):
+        return True
+    versions = path.with_name("versions")
+    if idx.staged_tree is not None:
+        return str(versions) in idx.staged_tree.directories
+    return (idx.root / versions).is_dir()
+
+
 def _unwired_kind(ctx: CheckContext, m: Module) -> str:
     """'none' (nothing imports it), 'tests' (only tests do) or '' (wired or unknowable)."""
     idx = ctx.index
-    if idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
+    if _is_alembic_env(idx, m) or idx.config_mentions(m.name) or _dynamic_discovery_near(ctx, m):
         return ""
     importers = idx.importers_of(m.name)
     if _application_imports(idx, importers):

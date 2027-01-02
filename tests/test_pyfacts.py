@@ -236,7 +236,8 @@ def test_annotation_type_forms():
     assert t(expr("Optional[Foo]")) == "Foo"
     assert t(expr("Foo | None")) == "Foo"
     assert t(expr("'Foo'")) == "Foo"
-    assert t(expr("list[Foo]")) == ""
+    assert t(expr("list[Foo]")) == "list"
+    assert t(expr("Box[Foo]")) == ""
     assert t(expr("Foo | Bar")) == ""
     assert t(expr("Any")) == ""
 
