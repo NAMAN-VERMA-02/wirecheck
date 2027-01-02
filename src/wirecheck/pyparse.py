@@ -528,6 +528,7 @@ class _Collector(ast.NodeVisitor):
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
         self.sequence_uses: dict[int, str] = {}  # id(call) -> `CallSite.sequence_use`
         self.none_uses: dict[int, list[tuple[str, int]]] = {}
+        self.process_error_depth = 0  # a command that fails is expected here
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
@@ -1194,6 +1195,7 @@ class _Collector(ast.NodeVisitor):
         expects_file = pyfacts.expects_file_error(node, imports=self.mod.imports, shadowed=shadowed)
         expects_store = pyfacts.expects_attribute_error(node)
         may_fail = pyfacts.expects_import_error(node)
+        fails_process = pyfacts.expects_process_error(node)
         probes_name = pyfacts.expects_name_error(node)
         statement = "async with" if isinstance(node, ast.AsyncWith) else "with"
         self.patch_error_depth += probes or expects_store or may_fail  # also `with raises(...), patch(...):`
@@ -1219,6 +1221,7 @@ class _Collector(ast.NodeVisitor):
         self.store_error_depth += expects_store
         self.name_error_depth += probes_name
         self.try_depth += may_fail
+        self.process_error_depth += fails_process
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
@@ -1227,6 +1230,7 @@ class _Collector(ast.NodeVisitor):
         self.store_error_depth -= expects_store
         self.name_error_depth -= probes_name
         self.try_depth -= may_fail
+        self.process_error_depth -= fails_process
         self.patch_error_depth -= probes or expects_store or may_fail
         if expects_file or added_file_depth:
             self.guarded_paths = before_with_guards
@@ -1629,6 +1633,10 @@ class _Collector(ast.NodeVisitor):
         """Recognize Python -m commands without mistaking script arguments for interpreter flags."""
         argv = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
         if not isinstance(argv, ast.List) or len(argv.elts) < 3:
+            return None
+        # In another folder or with its own PYTHONPATH the command finds other modules.
+        elsewhere = self.cwd_changed or any(kw.arg in (None, "cwd", "env") for kw in node.keywords)
+        if elsewhere or self.process_error_depth:
             return None
         executable, flag, module = argv.elts[:3]
         if not isinstance(flag, ast.Constant) or flag.value != "-m":

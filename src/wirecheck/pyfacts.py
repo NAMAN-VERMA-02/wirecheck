@@ -1734,8 +1734,9 @@ def local_types(
     """Receiver types for names bound in one scope. "" marks a name whose type is unknown.
 
     A name gets a type only when every binding in the scope agrees: an annotation, an
-    assignment from a class call, or a `for` loop over an annotated container. Anything
-    else (other loops, tuple unpacking, other calls) makes it unknown, so the checks stay silent about it.
+    assignment from a class call (including equal-length tuple unpacking of simple names
+    without starred expressions), or a `for` loop over an annotated container. Anything
+    else (other loops, ambiguous tuple unpacking, other calls) makes it unknown, so the checks stay silent about it.
     """
     seen: dict[str, set[str]] = {}
 
@@ -1778,6 +1779,16 @@ def local_types(
             for t in node.targets:
                 if isinstance(t, ast.Name):
                     bind(t.id, typ)
+                elif (
+                    isinstance(t, ast.Tuple)
+                    and isinstance(node.value, ast.Tuple)
+                    and len(t.elts) == len(node.value.elts)
+                    and all(isinstance(elt, ast.Name) for elt in t.elts)
+                    and not any(isinstance(val, ast.Starred) for val in node.value.elts)
+                ):
+                    for elt, val in zip(t.elts, node.value.elts, strict=True):
+                        val_typ = "" if isinstance(val, ast.Name) else value_type(val, param_types)
+                        bind(elt.id, val_typ)
                 else:
                     for n in ast.walk(t):
                         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
@@ -2453,6 +2464,11 @@ def expects_call_error(node: ast.With | ast.AsyncWith) -> bool:
     A test that asserts a call fails with TypeError makes a bad call on purpose.
     """
     return _expects_raise(node, _CALL_ERRORS)
+
+
+def expects_process_error(node: ast.With | ast.AsyncWith) -> bool:
+    """`with pytest.raises(CalledProcessError):` and friends: a test starts a command that fails on purpose."""
+    return _expects_raise(node, {"CalledProcessError", "SubprocessError", "Exception", "BaseException"})
 
 
 def expects_attribute_error(node: ast.With | ast.AsyncWith) -> bool:

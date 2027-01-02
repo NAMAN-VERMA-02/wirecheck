@@ -3518,3 +3518,59 @@ def test_wc101_subprocess_near_miss(repo, args):
         }
     )
     assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.run(CMD, cwd=folder)",
+        "subprocess.run(CMD, env={'PYTHONPATH': folder})",
+        "subprocess.run(CMD, **options)",
+        "os.chdir(folder)\n    subprocess.run(CMD)",
+        "with pytest.raises(subprocess.CalledProcessError):\n        subprocess.run(CMD, check=True)",
+    ],
+)
+def test_wc101_subprocess_that_may_find_other_modules_is_silent(repo, call):
+    call = call.replace("CMD", '[sys.executable, "-m", "app.made"]')
+    repo.write({"start.py": f"import os, subprocess, sys\nimport pytest\n\ndef test_a(folder, options):\n    {call}\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc105_tuple_assignment_missing_member(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def run():
+                    cart, count = Cart(), 2
+                    return cart.totl()
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "totl" in f.message and "total" in f.hint
+
+
+def test_wc105_tuple_assignment_valid_and_ambiguous_stay_silent(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def get_objects():
+                    return Cart(), 2
+
+                def run(xs):
+                    cart, count = Cart(), 2
+                    a, b = get_objects()
+                    c, *rest = Cart(), 2
+                    return cart.total(), a.totl(), c.totl()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
