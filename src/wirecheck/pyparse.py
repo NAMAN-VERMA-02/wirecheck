@@ -1418,7 +1418,8 @@ class _Collector(ast.NodeVisitor):
             and not self.store_error_depth
             and not self._guarded(node.value, node.attr)
         ):
-            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno))
+            guarded = bool(self.try_depth or self.version_depth or self.type_checking_depth or self.env_depth)
+            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno, guarded))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 

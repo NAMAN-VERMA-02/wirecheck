@@ -1336,6 +1336,40 @@ def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_pat
     assert "Cart.create(cls, n)" in f.hint
 
 
+def test_wc202_super_init_broken_by_new_required_parameter(tmp_path):
+    base = "class Base:\n    def __init__(self):\n        pass\n"
+    child = "from base import Base\n\nclass Child(Base):\n    def __init__(self):\n        super().__init__()\n"
+    repo = Repo(tmp_path).write({"base.py": base, "child.py": child}).commit()
+    repo.write({"base.py": "class Base:\n    def __init__(self, name):\n        self.name = name\n"})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "child.py" and f.line == 5
+    assert "Base.__init__" in f.message and "no longer fits" in f.message
+
+
+@pytest.mark.parametrize(
+    ("after", "child"),
+    [
+        (
+            "class Base:\n    def __init__(self, name=''):\n        self.name = name\n",
+            "from base import Base\n\nclass Child(Base):\n    def __init__(self):\n        super().__init__()\n",
+        ),
+        (
+            "class Base:\n    def __init__(self, name):\n        self.name = name\n",
+            "from base import Base\n\nclass Mixin:\n    pass\n\nclass Child(Base, Mixin):\n    def __init__(self):\n        super().__init__()\n",
+        ),
+        (
+            "class Base:\n    def __init__(self, name):\n        self.name = name\n",
+            "from base import Base\n\nclass Child(Base):\n    def __init__(self, *args, **kwargs):\n        super().__init__(*args, **kwargs)\n",
+        ),
+    ],
+)
+def test_wc202_super_init_near_miss_is_silent(tmp_path, after, child):
+    base = "class Base:\n    def __init__(self):\n        pass\n"
+    repo = Repo(tmp_path).write({"base.py": base, "child.py": child}).commit()
+    repo.write({"base.py": after})
+    assert not findings_for(repo.check(), "WC202")
+
+
 # A property can be accessed as a value, but a converted method must not still be called.
 @pytest.mark.parametrize("new_call", [False, True])
 def test_wc202_method_converted_to_property(tmp_path, new_call):
