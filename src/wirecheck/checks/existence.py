@@ -1691,7 +1691,7 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
-        for acc in m.subscript_uses:
+        for acc in [*m.subscript_uses, *m.len_uses]:
             cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
             if cls is None or (cls, acc.attr) in reported:
                 continue
@@ -1708,13 +1708,17 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # `setattr(Box, "__getitem__", ...)`
             reported.add((cls, acc.attr))
             name = cls.rsplit(".", 1)[-1]
+            if acc.attr == "__len__":
+                call, advice = f"len({acc.receiver})", "do not call `len()` on it."
+            else:
+                call, advice = f"{acc.receiver}[...]", "do not index it."
             yield finding(
                 "WC105",
                 Severity.ERROR,
                 m,
                 acc.line,
-                f"`{acc.receiver}[...]` fails: `{name}` defines no `{acc.attr}`",
-                f"Add `{acc.attr}` to `{name}`, or do not index it.",
+                f"`{call}` fails: `{name}` defines no `{acc.attr}`",
+                f"Add `{acc.attr}` to `{name}`, or {advice}",
                 f"{cls}.{acc.attr}",
             )
         for acc in m.member_stores:
