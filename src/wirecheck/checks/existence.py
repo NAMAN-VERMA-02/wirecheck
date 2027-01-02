@@ -70,6 +70,45 @@ _NEWER_STDLIB_NAMES = {
     ("enum", "StrEnum"): ((3, 11), ""),
 }
 
+# Only the aliases exported before 3.10, not later additions to collections.abc.
+_REMOVED_STDLIB_NAMES = {
+    ("collections", name): ("3.10", f"collections.abc.{name}")
+    for name in [
+        "Awaitable",
+        "Coroutine",
+        "AsyncIterable",
+        "AsyncIterator",
+        "AsyncGenerator",
+        "Hashable",
+        "Iterable",
+        "Iterator",
+        "Generator",
+        "Reversible",
+        "Sized",
+        "Container",
+        "Callable",
+        "Collection",
+        "Set",
+        "MutableSet",
+        "Mapping",
+        "MutableMapping",
+        "MappingView",
+        "KeysView",
+        "ItemsView",
+        "ValuesView",
+        "Sequence",
+        "MutableSequence",
+        "ByteString",
+    ]
+}
+_REMOVED_STDLIB_NAMES.update(
+    {
+        ("inspect", "getargspec"): ("3.11", "inspect.getfullargspec"),
+        ("asyncio", "coroutine"): ("3.11", "async def"),
+    }
+)
+
+
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
     "aifc": ("3.13", ""),
@@ -113,11 +152,19 @@ _HOST_SUPPLIED_MODULES = frozenset(
     {
         "bpy",  # Blender
         "bmesh",  # Blender
+        "mathutils",  # Blender
         "gdb",  # GDB
         "lldb",  # LLDB
         "idaapi",  # IDA Pro
         "idc",  # IDA Pro
         "maya",  # Autodesk Maya
+        "nuke",  # Nuke
+        "FreeCAD",  # FreeCAD
+        "qgis",  # QGIS
+        "arcpy",  # ArcGIS
+        "sublime",  # Sublime Text
+        "vim",  # Vim
+        "xbmcgui",  # Kodi
         "hou",  # SideFX Houdini
         "unreal",  # Unreal Engine
         "machine",  # MicroPython
@@ -969,6 +1016,45 @@ def unresolved_uvicorn_targets(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, mod, node.lineno, message, hint, missing)
 
 
+# Code that can bind names without spelling them out.
+_BINDS_BY_STRING = {"globals", "locals", "vars", "exec", "eval", "modules"}
+
+
+def unresolved_dunder_all(ctx: CheckContext) -> Iterator[Finding]:
+    """Names newly listed in a literal __all__ that the module never binds."""
+    for m in ctx.changed_modules():
+        if m.dunder_all_partial or _BINDS_BY_STRING & m.referenced_names:
+            continue
+        base = ctx.base_modules.get(m.path)
+        if base is not None and (base.parse_error or base.dunder_all_partial):
+            continue
+        for name, line in m.dunder_all_lines.items():
+            if not ctx.is_new_line(m, line):
+                continue
+            if base is not None and (name in base.dunder_all_lines or name in base.symbols or name in base.top_bound):
+                continue  # Existing bad exports are not new; removed bindings belong to WC203.
+            if ctx.index.module_binds(m, name) is not False:
+                continue
+            if m.is_package:
+                child = f"{m.name}.{name}"
+                if (
+                    _on_disk(ctx, child)
+                    or _generated_submodule(ctx, m, name)
+                    or any(other.startswith(child + ".") for other in ctx.index.modules)
+                ):
+                    continue
+            similar = did_you_mean(name, _public_names(m) | _children(ctx, m.name))
+            yield finding(
+                "WC101",
+                Severity.ERROR,
+                m,
+                line,
+                f"`__all__` lists `{name}`, which is not defined or imported in `{m.name}`",
+                f"Define or import `{name}`, or remove it from `__all__`. {similar}".strip(),
+                f"{m.name}.{name}",
+            )
+
+
 def wc101(ctx: CheckContext) -> Iterator[Finding]:
     # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
     yield from unresolved_imports(ctx)
@@ -977,6 +1063,7 @@ def wc101(ctx: CheckContext) -> Iterator[Finding]:
     yield from stdlib_module_shadowing(ctx)
     yield from missing_url_for_views(ctx)
     yield from unresolved_uvicorn_targets(ctx)
+    yield from unresolved_dunder_all(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
@@ -1195,6 +1282,47 @@ def _too_new_for_project(
     )
 
 
+def _removed_stdlib_names(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    aliases: dict[str, str] = {}
+    uses: list[tuple[str, str, int]] = []
+    for imp in m.imports:
+        if imp.module not in {"collections", "inspect", "asyncio"} or imp.level:
+            continue
+        if imp.in_try or imp.env_checked or imp.version_checked or imp.type_checking:
+            continue
+        if ctx.index.is_project_module(imp.module) or ctx.index.exists_near(m.path, imp.module):
+            continue
+        if imp.name is None:
+            aliases[imp.alias] = imp.module
+        else:
+            uses.append((imp.module, imp.name, imp.line))
+    if aliases:
+        # A different import can bind the same alias in another scope.
+        for imp in m.imports:
+            if imp.alias in aliases and (imp.module != aliases[imp.alias] or imp.name or imp.level):
+                del aliases[imp.alias]
+        for ref in m.attr_refs:
+            if ref.base in aliases and not ref.guarded and ref.attr not in m.foreign_attr_stores:
+                uses.append((aliases[ref.base], ref.attr, ref.line))
+    seen = set()
+    for module, name, line in uses:
+        key = (module, name)
+        if key in seen or key not in _REMOVED_STDLIB_NAMES or not ctx.is_new_line(m, line):
+            continue
+        seen.add(key)
+        version, replacement = _REMOVED_STDLIB_NAMES[key]
+        symbol = f"{module}.{name}"
+        yield finding(
+            "WC102",
+            Severity.ERROR if ctx.is_library(m) else Severity.WARNING,
+            m,
+            line,
+            f"`{symbol}` was removed in Python {version}",
+            f"Use `{replacement}` instead.",
+            symbol,
+        )
+
+
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     """WC102: unavailable dependencies and incompatible standard-library imports."""
     deps = ctx.deps
@@ -1202,12 +1330,13 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
         seen: set[str] = set()
+        yield from _removed_stdlib_names(ctx, m)
         too_new: set[str] = set()
         seen_names: set[tuple[str, str]] = set()
         optional_names = {(imp.module, imp.name) for imp in m.imports if imp.in_try and not imp.level}
         optional = {imp.module.split(".")[0] for imp in m.imports if imp.in_try and not imp.level}
         for imp in m.imports:
-            if imp.level or not imp.module or imp.in_try or not ctx.is_new_line(m, imp.line):
+            if imp.level or not imp.module or imp.in_try or imp.env_checked or not ctx.is_new_line(m, imp.line):
                 continue
             top = imp.module.split(".")[0]
             if top in _HOST_SUPPLIED_MODULES or _is_tool_supplied_package(m.path, top):
@@ -1691,6 +1820,40 @@ def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
                 continue  # supplied by a subclass or a sibling mixin
             reported.add((cls, acc.attr))
             yield _unknown_member_finding(ctx, m, acc.receiver, acc.attr, acc.line, cls)
+        for acc in [*m.subscript_uses, *m.len_uses, *m.iter_uses]:
+            cls = idx.resolve_type(m, acc.type_expr) if ctx.is_new_line(m, acc.line) else None
+            if cls is None or (cls, acc.attr) in reported:
+                continue
+            if acc.attr in idx.foreign_attr_stores or idx.is_mixin(cls):
+                continue
+            # A class with `__getitem__` can be looped over even without `__iter__`.
+            needed = ("__iter__", "__getitem__") if acc.attr == "__iter__" else (acc.attr,)
+            if any(idx.class_has_member(cls, name) is not False for name in needed):
+                continue  # defined, inherited, or unknowable: a decorator, `__new__`, an external base
+            if any(idx.class_has_member(d, name) is not False for d in idx.descendants(cls) for name in needed):
+                continue  # a subclass may supply it
+            owner, info = idx.class_info(cls)  # type: ignore[misc]
+            if any(base.split("[")[0].endswith("Protocol") for base in info.bases):
+                continue  # a protocol stands for the real class, which may have the method
+            if any(name in owner.string_refs | m.string_refs for name in needed):
+                continue  # `setattr(Box, "__iter__", ...)`
+            reported.add((cls, acc.attr))
+            name = cls.rsplit(".", 1)[-1]
+            if acc.attr == "__iter__":
+                call, advice = f"for item in {acc.receiver}", "do not loop over it."
+            elif acc.attr == "__len__":
+                call, advice = f"len({acc.receiver})", "do not call `len()` on it."
+            else:
+                call, advice = f"{acc.receiver}[...]", "do not index it."
+            yield finding(
+                "WC105",
+                Severity.ERROR,
+                m,
+                acc.line,
+                f"`{call}` fails: `{name}` defines no `{acc.attr}`",
+                f"Add `{acc.attr}` to `{name}`, or {advice}",
+                f"{cls}.{acc.attr}",
+            )
         for acc in m.member_stores:
             if not ctx.is_new_line(m, acc.line):
                 continue

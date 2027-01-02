@@ -293,7 +293,7 @@ shop/repo.py:
 
 </details>
 
-`wirecheck explain WC105` explains one rule. `wirecheck contracts` shows what was learned from your repo, with
+`wirecheck explain WC105 WC201` explains the rules you name. `wirecheck contracts` shows what was learned from your repo, with
 the evidence.
 
 ## 📊 Numbers
@@ -370,7 +370,7 @@ The brackets take rule ids and names, such as `ignore[unknown-member]`.
 ## 🤝 Contributing
 
 Small, clear issues are waiting: [good first issues](https://github.com/NAMAN-VERMA-02/wirecheck/issues?q=is%3Aissue+state%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee).
-Comment on one and it is yours. [CONTRIBUTING.md](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/CONTRIBUTING.md) has the setup.
+Comment on one and wait until it is assigned to you, then open a pull request. [CONTRIBUTING.md](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/CONTRIBUTING.md) has the setup.
 
 Did wirecheck flag correct code? [Tell us](https://github.com/NAMAN-VERMA-02/wirecheck/issues/new?template=false_positive.md),
 that helps the most. Anything else you liked or missed: [feedback](https://github.com/NAMAN-VERMA-02/wirecheck/discussions/60).

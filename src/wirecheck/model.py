@@ -103,6 +103,8 @@ class Symbol:
     # What a call gives: "coroutine", "async generator", "value" (certainly nothing to await) or "" (unknown).
     call_result: str = ""
     returns_only_none: bool = False
+    # "value": every way through returns something. "none": no `return` gives anything. "": anything else.
+    return_kind: str = ""
     returns_plain_value: bool = False  # undecorated, and every `return` gives a literal or nothing
     is_generator: bool = False  # the body yields and the name is not assigned again
     parameter_lines: dict[str, int] = field(default_factory=dict)
@@ -184,7 +186,7 @@ class MemberAccess:
     attr: str
     line: int
     call: CallSite | None = None
-    value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
+    value_use: tuple[str, int, int] | None = None  # ("operation", "result" or the test, e.g. "if"; first/last line)
     via_property: str = ""  # "Class.prop" when receiver type came from a property getter
 
 
@@ -210,6 +212,7 @@ class ImportRef:
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
     version_checked: bool = False  # only reached after the code looked at the Python version
+    env_checked: bool = False  # guarded by Python version, sys.platform, or os.name (not find_spec)
     in_main: bool = False  # inside if __name__ == '__main__'
 
 
@@ -238,6 +241,7 @@ class AttrRef:
     base: str  # what the attribute is read from: a local name, or `app.store` when `app` is imported
     attr: str
     line: int
+    guarded: bool = False
 
 
 @dataclass
@@ -298,6 +302,7 @@ class Module:
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
     symbols: dict[str, Symbol] = field(default_factory=dict)  # qualname -> Symbol
     module_lambdas: dict[str, ParamSpec | None] = field(default_factory=dict)  # None when rebound
+    module_types: dict[str, str] = field(default_factory=dict)  # single top-level binding -> receiver type
     imports: list[ImportRef] = field(default_factory=list)
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)
@@ -331,6 +336,9 @@ class Module:
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
     member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
+    subscript_uses: list[MemberAccess] = field(default_factory=list)  # `x[k]` -> attr is the needed `__getitem__`
+    iter_uses: list[MemberAccess] = field(default_factory=list)  # `for x in y` -> attr is the needed `__iter__`
+    len_uses: list[MemberAccess] = field(default_factory=list)  # `len(x)` -> attr is the needed `__len__`
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
     nameerror_guarded: set[tuple[str, int]] = field(

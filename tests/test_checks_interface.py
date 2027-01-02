@@ -1,6 +1,6 @@
 """Interface rules WC201–WC203."""
 
-from textwrap import dedent
+from textwrap import dedent, indent
 
 import pytest
 
@@ -542,6 +542,46 @@ def test_wc201_method_call_on_typed_receiver(repo):
     (f,) = findings_for(repo.check(), "WC201")
     assert "Repo.get" in f.message and "takes at most 2" in f.message
     assert "(key, default=...)" in f.hint  # self is not shown to the caller
+
+
+@pytest.mark.parametrize(
+    ("call", "problem"),
+    [
+        ("create_user(*[1, 2, 3])", "takes at most 2 positional"),
+        ("create_user(*(1, 2, 3))", "takes at most 2 positional"),
+        ('create_user("a", "b", *["c"])', "takes at most 2 positional"),
+        ("create_user(*[])", "missing required argument `email`"),
+        ('create_user(**{"email": "a", "bad": 2})', "has no parameter `bad`"),
+        ('create_user("a", **{"email": "b"})', "got multiple values for `email`"),
+        ('create_user(*["a"], nmae="x")', "has no parameter `nmae`"),
+        ('Point(**{"x": 1, "z": 2})', "has no field `z`"),
+    ],
+)
+def test_wc201_literal_unpacking_that_cannot_bind(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'create_user(*["a", "b"])',
+        'create_user(**{"email": "a", "active": False})',
+        'create_user(**{"email": "a", "email": "b"})',
+        'create_user(*["a"], **{})',
+        "create_user(*[1, 2, 3, *args])",
+        "create_user(*[*args], *[1, 2, 3])",
+        'create_user(**{"bad": 2, **opts})',
+        'create_user(**{"bad": 2, args: 1})',
+        'create_user(**{"bad": 2, 3: 1})',
+        'create_user(**{"bad": 2}, **opts)',
+        "create_user(*{1, 2, 3})",
+    ],
+)
+def test_wc201_silent_for_literal_unpacking_that_may_bind(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
 
 
 def test_wc201_keyword_typo_gets_suggestion(repo):
@@ -1125,6 +1165,49 @@ def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
     assert findings_for(repo.check(), "WC201") == []
 
 
+@pytest.mark.parametrize(
+    ("stmt", "expected"),
+    [
+        ('raise "the cart is empty"', "'the cart is empty'"),
+        ('raise f"bad {x}"', "f'bad {x}'"),
+        ("raise 42", "42"),
+        ('raise b"err"', "b'err'"),
+        ("raise None", "None"),
+        ("raise True", "True"),
+    ],
+)
+def test_wc201_raise_literal(repo, stmt, expected):
+    repo.write({"app/m.py": f"def f(x):\n    {stmt}\n"})
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("app/m.py", 2, "raise")
+    assert f"`raise` uses literal `{expected}`" in hit.message
+    assert "BaseException" in hit.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "try:\n        x()\n    except ValueError:\n        raise",
+        'raise ValueError("msg")',
+        'raise ValueError("msg") from None',
+        "raise err",
+        "raise make_err()",
+        "class CustomError(Exception):\n        pass\n    raise CustomError",
+    ],
+    ids=["bare-reraise", "value-error", "from-none", "variable", "call", "subclass"],
+)
+def test_wc201_raise_literal_near_misses_stay_silent(repo, body):
+    repo.write({"app/m.py": f"def f(x, err, make_err):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_raise_literal_alone(repo):
+    existing = 'def f():\n    raise "old"\n'
+    repo.write({"app/m.py": existing}).commit()
+    repo.write({"app/m.py": existing + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 # WC202 ------------------------------------------------------------------------------
 _STORE = """\
 from abc import ABC as AbstractBase, abstractmethod as abstract
@@ -1242,6 +1325,26 @@ def test_wc202_classmethod_to_instance_keeps_instance_calls(tmp_path):
     assert not findings_for(repo.check(), "WC202")
 
 
+@pytest.mark.parametrize(
+    ("declaration", "reported"),
+    [("global save", True), ("nonlocal save", False), ("pass", False)],
+)
+def test_wc201_global_in_a_nested_function_means_the_project_function(repo, declaration, reported):
+    repo.write(
+        {
+            "app/cart.py": (
+                "def save(a, b=1): ...\n\n\n"
+                "def outer(save):\n"
+                "    def inner():\n"
+                f"        {declaration}\n"
+                "        return save(1, 2, 3)\n\n"
+                "    return inner\n"
+            )
+        }
+    )
+    assert bool(findings_for(repo.check(), "WC201")) is reported
+
+
 def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_path):
     before = "class Cart:\n    @classmethod\n    def create(cls, n):\n        return n\n"
     after = "class Cart:\n    def create(cls, n):\n        return n\n"
@@ -1251,6 +1354,40 @@ def test_wc202_classmethod_kind_change_detected_without_parameter_rename(tmp_pat
     (f,) = findings_for(repo.check(), "WC202")
     assert f.path == "use.py" and "no longer fits" in f.message
     assert "Cart.create(cls, n)" in f.hint
+
+
+def test_wc202_super_init_broken_by_new_required_parameter(tmp_path):
+    base = "class Base:\n    def __init__(self):\n        pass\n"
+    child = "from base import Base\n\nclass Child(Base):\n    def __init__(self):\n        super().__init__()\n"
+    repo = Repo(tmp_path).write({"base.py": base, "child.py": child}).commit()
+    repo.write({"base.py": "class Base:\n    def __init__(self, name):\n        self.name = name\n"})
+    (f,) = findings_for(repo.check(), "WC202")
+    assert f.path == "child.py" and f.line == 5
+    assert "Base.__init__" in f.message and "no longer fits" in f.message
+
+
+@pytest.mark.parametrize(
+    ("after", "child"),
+    [
+        (
+            "class Base:\n    def __init__(self, name=''):\n        self.name = name\n",
+            "from base import Base\n\nclass Child(Base):\n    def __init__(self):\n        super().__init__()\n",
+        ),
+        (
+            "class Base:\n    def __init__(self, name):\n        self.name = name\n",
+            "from base import Base\n\nclass Mixin:\n    pass\n\nclass Child(Base, Mixin):\n    def __init__(self):\n        super().__init__()\n",
+        ),
+        (
+            "class Base:\n    def __init__(self, name):\n        self.name = name\n",
+            "from base import Base\n\nclass Child(Base):\n    def __init__(self, *args, **kwargs):\n        super().__init__(*args, **kwargs)\n",
+        ),
+    ],
+)
+def test_wc202_super_init_near_miss_is_silent(tmp_path, after, child):
+    base = "class Base:\n    def __init__(self):\n        pass\n"
+    repo = Repo(tmp_path).write({"base.py": base, "child.py": child}).commit()
+    repo.write({"base.py": after})
+    assert not findings_for(repo.check(), "WC202")
 
 
 # A property can be accessed as a value, but a converted method must not still be called.
@@ -2627,6 +2764,93 @@ def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, ol
     assert not findings_for(repo.check(), "WC203")
 
 
+# WC203: Sphinx autodoc references in .rst files -------------------------------------
+def test_wc203_sphinx_rst_autofunction_full_name(tmp_path):
+    store = "def load():\n    return 1\n\n\ndef keep():\n    return 2\n"
+    docs = "API\n===\n\n.. autofunction:: app.store.load\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 4, "warning", "app.store.load")
+    assert f.message == "references `app.store.load`, which this change removes"
+    assert f.hint
+
+
+def test_wc203_sphinx_rst_currentmodule_short_name(tmp_path):
+    store = "def load():\n    return 1\n\n\ndef keep():\n    return 2\n"
+    docs = "API\n===\n\n.. currentmodule:: app.store\n\n.. autofunction:: load\n.. autofunction:: keep\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 6, "warning", "app.store.load")
+    assert "removes" in f.message
+
+
+def test_wc203_sphinx_rst_autoclass_and_automethod(tmp_path):
+    store = (
+        "class Store:\n"
+        "    def load(self):\n"
+        "        return 1\n\n"
+        "    def save(self):\n"
+        "        return 2\n\n\n"
+        "class Legacy:\n"
+        "    pass\n"
+    )
+    docs = (
+        ".. currentmodule:: app.store\n\n"
+        ".. autoclass:: Legacy\n"
+        ".. automethod:: Store.load\n"
+        ".. automethod:: app.store.Store.save\n"
+    )
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": store, "docs/api.rst": docs}).commit()
+    repo.write({"app/store.py": "class Store:\n    def save(self):\n        return 2\n"})
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value, f.symbol) for f in found] == [
+        ("docs/api.rst", 3, "warning", "app.store.Legacy"),
+        ("docs/api.rst", 4, "warning", "app.store.Store.load"),
+    ]
+
+
+def test_wc203_sphinx_rst_automodule_deleted(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/store.py": "def load():\n    return 1\n",
+                "docs/api.rst": ".. automodule:: app.store\n   :members:\n",
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/store.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert (f.path, f.line, f.severity.value, f.symbol) == ("docs/api.rst", 1, "warning", "app.store")
+    assert "deletes" in f.message
+
+
+def test_wc203_sphinx_rst_near_misses_stay_silent(tmp_path):
+    files = {
+        "app/__init__.py": "",
+        "app/store.py": "def load():\n    return 1\n\n\ndef keep():\n    return 2\n",
+        "app/other.py": "def load():\n    return 3\n",
+        "docs/api.rst": (
+            ".. currentmodule:: app.other\n\n"
+            ".. autofunction:: load\n"
+            ".. currentmodule:: app.store\n"
+            ".. autofunction:: keep\n"
+            ".. currentmodule:: None\n"
+            ".. autofunction:: load\n"
+            ".. currentmodule:: app.store\n"
+            ".. module:: app.other\n"
+            ".. autofunction:: load\n"
+        ),
+    }
+    repo = Repo(tmp_path).write(files).commit()
+    repo.write({"app/store.py": "def keep():\n    return 2\n"})
+    assert not findings_for(repo.check(), "WC203")
+
+
 @pytest.mark.parametrize(
     "call, problem",
     [
@@ -3391,3 +3615,354 @@ def test_wc201_for_and_async_for_mismatch(tmp_path, caller, expected):
 )
 def test_wc201_for_and_async_for_near_misses_stay_silent(tmp_path, defs, caller):
     assert not _for_loop_findings(tmp_path, caller, defs)
+
+
+_OLD_LOAD = "def load():\n    rows = read()\n    return rows\n"
+_NEW_LOAD = "def load():\n    rows = read()\n"
+
+
+def _lost_return_findings(tmp_path, caller, old=_OLD_LOAD, new=_NEW_LOAD, path="app/report.py"):
+    head = "from app.store import load\n\n\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/store.py": old, path: head + caller}).commit()
+    repo.write({"app/store.py": new})
+    return [f for f in findings_for(repo.check(), "WC202") if "no longer returns" in f.message]
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "total = len(load())\n",
+        "first = load()[0]\n",
+        "name = load().name\n",
+        "for row in load():\n    print(row)\n",
+        "def report():\n    rows = load()\n    rows.sort()\n",
+    ],
+)
+def test_wc202_result_used_after_the_return_is_gone(tmp_path, caller):
+    [found] = _lost_return_findings(tmp_path, caller)
+    assert found.path == "app/report.py" and "app/store.py" in found.message
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "load()\n",
+        "rows = load()\n",
+        "print(load())\n",
+        "def report():\n    return load()\n",
+        "def report():\n    rows = load()\n    if rows:\n        rows.sort()\n",
+        "try:\n    load().sort()\nexcept AttributeError:\n    pass\n",
+    ],
+)
+def test_wc202_result_that_is_not_used_in_a_failing_way(tmp_path, caller):
+    assert not _lost_return_findings(tmp_path, caller)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (_OLD_LOAD, "def load():\n    rows = read()\n    if rows:\n        return rows\n"),
+        ("def load():\n    if ready():\n        return read()\n", _NEW_LOAD),
+        (_OLD_LOAD, "def load():\n    raise RuntimeError\n"),
+        (_OLD_LOAD, "def load():\n    sys.exit(1)\n"),
+        (_OLD_LOAD, "def load():\n    yield 1\n"),
+        (_OLD_LOAD, "async def load():\n    await read()\n"),
+        (_OLD_LOAD, "@wrap\ndef load():\n    read()\n"),
+        (_OLD_LOAD, "def load():\n    ...\n"),
+    ],
+)
+def test_wc202_function_that_may_still_give_something(tmp_path, old, new):
+    assert not _lost_return_findings(tmp_path, "total = len(load())\n", old, new)
+
+
+def test_wc202_lost_return_in_a_test_file(tmp_path):
+    assert not _lost_return_findings(tmp_path, "total = len(load())\n", path="tests/test_report.py")
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "def load():\n    for row in read():\n        print(row)\n    return 1\n",
+        "def load():\n    if ready():\n        return 1\n    else:\n        raise RuntimeError\n",
+        "def load():\n    try:\n        return read()\n    except OSError:\n        return []\n",
+    ],
+)
+def test_wc202_lost_return_with_branches_in_the_old_function(tmp_path, old):
+    assert len(_lost_return_findings(tmp_path, "total = len(load())\n", old)) == 1
+
+
+_CART = """
+class Cart:
+    def total(self):
+        return 1
+
+    def other(self):
+        return 2
+
+    @staticmethod
+    def count():
+        return 0
+
+    @classmethod
+    def size(cls):
+        return 0
+
+    @property
+    def price(self):
+        return 3
+"""
+
+
+def _uncalled_findings(tmp_path, body, cart=_CART, extra=None):
+    repo = Repo(tmp_path).write({"cart.py": cart, **(extra or {})}).commit()
+    repo.write({"use.py": "from cart import Cart\n\n\ndef use(cart: Cart):\n" + indent(body, "    ")})
+    return findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("body", "effect"),
+    [
+        ("if cart.total:\n    pass", "always true"),
+        ("if cart:\n    pass\nelif cart.count:\n    pass", "always true"),
+        ("while cart.size:\n    pass", "always true"),
+        ("return cart.total > 3", "raises TypeError"),
+        ("return -1.5 <= cart.total", "raises TypeError"),
+        ("return 0 < cart.total < 10", "raises TypeError"),
+        ('return cart.total == "ten"', "always False"),
+    ],
+)
+def test_wc201_method_used_without_calling_it(tmp_path, body, effect):
+    (f,) = _uncalled_findings(tmp_path, body)
+    assert "is a method that is not called" in f.message and effect in f.message
+    assert "Call it" in f.hint and "cart.py:" in f.hint
+
+
+def test_wc201_method_of_self_used_without_calling_it(tmp_path):
+    cart = _CART + "\n    def check(self):\n        if self.total:\n            pass\n"
+    repo = Repo(tmp_path).commit()
+    repo.write({"cart.py": cart})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert f.symbol == "cart.Cart.total"
+
+
+def test_wc201_method_passed_stored_or_called_is_silent(tmp_path):
+    body = """
+    if cart.total() > 3 or cart.price > 3:
+        pass
+    if cart.price:
+        pass
+    if cart.total is not None:
+        pass
+    if not callable(cart.total):
+        pass
+    sorted([cart], key=cart.total)
+    saved = cart.total
+    same = cart.total == cart.other
+    different = cart.total != 3
+    missing = cart.total == None
+    return cart.total
+    """
+    assert not _uncalled_findings(tmp_path, dedent(body).lstrip())
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "class Sub(Cart):\n    total = 5",
+        "class Sub(Cart):\n    @property\n    def total(self):\n        return 5",
+        "class Sub(Cart):\n    def __init__(self):\n        self.total = 5",
+        "def fill(cart):\n    cart.total = 5",
+    ],
+    ids=["subclass-attribute", "subclass-property", "subclass-instance-attribute", "assigned-from-outside"],
+)
+def test_wc201_method_that_may_be_something_else_is_silent(tmp_path, addition):
+    assert not _uncalled_findings(tmp_path, "if cart.total:\n    pass", cart=f"{_CART}\n\n{addition}\n")
+
+
+@pytest.mark.parametrize(
+    "cart",
+    [
+        "class Cart:\n    @cached\n    def total(self):\n        return 1",
+        "class Cart:\n    def __getattr__(self, name):\n        return 1\n\n    def total(self):\n        return 1",
+        "from vendor import Base\n\nclass Cart(Base):\n    def total(self):\n        return 1",
+        "class Base:\n    def __init__(self):\n        self.total = 5\n\n"
+        "class Cart(Base):\n    def total(self):\n        return 1",
+        "from typing import Protocol\n\nclass Cart(Protocol):\n    def total(self): ...",
+    ],
+    ids=["decorator", "dynamic-class", "unknown-base", "attribute-of-a-base", "protocol"],
+)
+def test_wc201_method_of_an_uncertain_class_is_silent(tmp_path, cart):
+    assert not _uncalled_findings(tmp_path, "if cart.total:\n    pass", cart=cart + "\n")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'if hasattr(cart, "total") and cart.total:\n    pass\nif cart.total:\n    pass',
+        "with pytest.raises(TypeError):\n    cart.total > 3",
+    ],
+    ids=["probed", "expected-error"],
+)
+def test_wc201_uncalled_method_on_purpose_is_silent(tmp_path, body):
+    assert not _uncalled_findings(tmp_path, body)
+
+
+@pytest.mark.parametrize("target", ['"cart.Cart.total"', 'Cart, "total"'])
+def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
+    test = (
+        "from cart import Cart\n\n\ndef test_total(monkeypatch):\n"
+        f"    monkeypatch.setattr({target}, 5)\n    cart = Cart()\n    assert cart.total == 5\n"
+    )
+    repo = Repo(tmp_path).write({"cart.py": _CART}).commit()
+    repo.write({"tests/test_cart.py": test})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc203_deleted_template_still_rendered_by_bare_name(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/templates/cart.html": "<p>cart</p>\n",
+                "app/views.py": 'def cart():\n    return render_template("cart.html")\n',
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.severity.value == "warning"
+    assert (f.path, f.line) == ("app/views.py", 2)
+    assert "cart.html" in f.message
+    assert "app/templates/cart.html" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("files", "views"),
+    [
+        (
+            {"admin/templates/cart.html": "<p>admin cart</p>\n"},
+            'def cart():\n    return render_template("cart.html")\n',
+        ),
+        (
+            {"admin/templates/cart.html": "<p>admin cart</p>\n"},
+            'def cart():\n    return render(request, template_name="cart.html")\n',
+        ),
+    ],
+    ids=["another templates folder has the file", "template_name keyword, file still in another folder"],
+)
+def test_wc203_deleted_template_silent_when_another_templates_folder_has_it(tmp_path, files, views):
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/templates/cart.html": "<p>cart</p>\n", "app/views.py": views, **files})
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_file_outside_templates_with_bare_string_is_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "docs/cart.html": "<p>cart</p>\n",
+                "app/views.py": 'def cart():\n    return render_template("cart.html")\n',
+            }
+        )
+        .commit()
+    )
+    repo.delete("docs/cart.html")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_template_named_only_in_a_test_is_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/templates/cart.html": "<p>cart</p>\n",
+                "tests/test_views.py": 'def test_cart(client):\n    assert render_template("cart.html")\n',
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_template_in_a_comment_or_log_message_is_silent(tmp_path):
+    views = (
+        "def cart():\n"
+        '    # old code: return render_template("cart.html")\n'
+        '    log.info("serving cart.html")\n'
+        "    return None\n"
+    )
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/templates/cart.html": "<p>cart</p>\n", "app/views.py": views})
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_template_passed_to_a_bare_render_function_is_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/templates/cart.html": "<p>cart</p>\n",
+                "app/views.py": 'def cart():\n    return render("cart.html")\n',
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_template_passed_to_a_django_style_render_is_reported(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "app/__init__.py": "",
+                "app/templates/cart.html": "<p>cart</p>\n",
+                "app/views.py": 'def cart(request):\n    return render(request, "cart.html")\n',
+            }
+        )
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.severity.value == "warning"
+    assert (f.path, f.line) == ("app/views.py", 2)
+    assert "cart.html" in f.message
+
+
+@pytest.mark.parametrize(
+    ("files", "views"),
+    [
+        ({"app/emails/cart.html": "hi\n"}, 'def cart(env):\n    return env.get_template("cart.html")\n'),
+        (
+            {},
+            "def cart():\n    try:\n"
+            '        return render_template("cart.html")\n'
+            "    except TemplateNotFound:\n        return ''\n",
+        ),
+    ],
+    ids=["a loader for a folder with another name", "a missing template is handled"],
+)
+def test_wc203_deleted_template_that_is_not_needed_is_silent(tmp_path, files, views):
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/templates/cart.html": "<p>cart</p>\n", "app/views.py": views, **files})
+        .commit()
+    )
+    repo.delete("app/templates/cart.html")
+    assert not findings_for(repo.check(), "WC203")
