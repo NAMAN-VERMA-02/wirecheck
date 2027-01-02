@@ -2869,3 +2869,36 @@ def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, outpu
     *_, coverage = C.read_task(t)
     (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
     assert v.status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Removed all TODOs.",
+        "No TODOs left.",
+        "No placeholder code.",
+    ],
+)
+def test_no_todos_claim_contradicted_by_unfinished_findings(message):
+    from wirecheck.model import Finding, Severity
+
+    todo = Finding("WC402", Severity.WARNING, "app/views.py", 12, "new code says it is unfinished: 'TODO'")
+    stub = Finding("WC401", Severity.ERROR, "app/views.py", 20, "new function `save` has no implementation")
+    assert bad(message, ev(SRC, unfinished=[todo])) == ["WC602"]
+    assert bad(message, ev(SRC, unfinished=[stub])) == ["WC602"]
+    assert bad(message, ev(SRC)) == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Should remove all TODOs later.",
+        "No TODOs left except in tests.",
+        "Old TODOs in other files were not touched.",
+    ],
+)
+def test_no_todos_near_misses_stay_silent(message):
+    from wirecheck.model import Finding, Severity
+
+    todo = Finding("WC402", Severity.WARNING, "app/views.py", 12, "new code says it is unfinished: 'TODO'")
+    assert bad(message, ev(SRC, unfinished=[todo])) == []

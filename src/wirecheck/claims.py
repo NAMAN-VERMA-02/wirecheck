@@ -86,6 +86,7 @@ class Evidence:
     coverage_reports: list[CoverageReport] | None = None  # coverage totals in the session; None: no transcript
     git_runs: list[GitRun] | None = None  # git commit/push runs; None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
+    unfinished: list[Finding] = field(default_factory=list)  # WC401/WC402 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
     known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
 
@@ -1263,6 +1264,25 @@ _NOT_NO_DEPS = re.compile(
     r"except|other than|besides|apart from|aside from|beyond|unless|but)\b",
     re.IGNORECASE,
 )
+_NO_TODOS = re.compile(
+    r"\b(?:"
+    r"(?:removed?|delet(?:e|ed)|eliminat(?:e|ed)|clear(?:ed)?|clean(?:ed)?\s+up)\s+"
+    r"(?:all\s+|any\s+|the\s+|remaining\s+|leftover\s+)*"
+    r"(?:todos?|fixmes?|placeholders?(?:\s+(?:code|implementations?|stubs?))?|stubs?)"
+    r"|"
+    r"(?:all\s+|remaining\s+|leftover\s+)*(?:todos?|fixmes?|placeholders?)\s+(?:were\s+|have\s+been\s+|are\s+)?(?:removed|deleted|eliminated|cleared)"
+    r"|"
+    r"(?:no|zero)\s+(?:remaining\s+|leftover\s+|new\s+|more\s+)?(?:todos?|fixmes?|placeholders?(?:\s+(?:code|implementations?|stubs?))?|stubs?)(?:\s+(?:left|remaining))?"
+    r"|"
+    r"without\s+(?:any\s+|leaving\s+)?(?:todos?|fixmes?|placeholders?(?:\s+(?:code|implementations?|stubs?))?|stubs?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_NOT_NO_TODOS = re.compile(
+    r"\b(?:should|could|would|will|might|may|must|needs? to|plan(?:ned|s)?|if|"
+    r"except|other than|besides|apart from|aside from|beyond|unless|but)\b",
+    re.IGNORECASE,
+)
 _NEW_CODE = re.compile(r"\b[Aa] new\s+(?:[\w-]+\s+){0,2}?`([^`\n]{1,80})`")
 _SENTENCE = re.compile(r"(?<=[.!?;])\s+(?=[A-Z`*])")
 _DEP_VERB = (
@@ -1797,6 +1817,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(only_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
+        if _NO_TODOS.search(st) and not _NOT_NO_TODOS.search(st):
+            add(Claim("no_todos", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
         if any(m["passed"] is None or m["passed"] == m["total"] for m in _TESTS_PASS.finditer(st)):
@@ -2694,6 +2716,11 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             f = ev.broken_callers[0]
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
+    if claim.kind == "no_todos":
+        if ev.unfinished:
+            f = ev.unfinished[0]
+            return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
+        return Verdict(claim, "unknown", "no unfinished work found in the change")
     if claim.kind == "type_hints":
         target = claim.target.removesuffix("()").rsplit(".", 1)[-1] if claim.target else ""
         uncertain = ev.truncated
@@ -2826,6 +2853,7 @@ _LABEL = {
     "type_hints": "type hints were added",
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
+    "no_todos": "no TODOs or placeholders remain",
     "coverage": "coverage is at that number",
 }
 

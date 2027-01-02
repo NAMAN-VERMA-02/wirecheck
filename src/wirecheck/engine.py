@@ -173,6 +173,7 @@ def _check_claims(
         return None
     ev = _diff_evidence(root, changes.base, changes.staged) if has_git else claims.Evidence(truncated=True)
     ev.broken_callers = [f for f in findings if f.rule in ("WC202", "WC203")]
+    ev.unfinished = [f for f in findings if f.rule in ("WC401", "WC402")]
     if transcript is not None:
         try:
             final, edits, ev.test_runs, ev.check_runs, ev.coverage_reports = claims.read_task(transcript)
