@@ -512,6 +512,40 @@ def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
         yield from _visit_for_loops(ctx, m, tree, frozenset(), False)
 
 
+def _direct_fixture_calls(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    if m.language != "python" or m.has_star_import:
+        return
+    # name_calls already excludes local bindings, including injected fixture parameters.
+    for nc in m.name_calls:
+        if nc.call.expects_error or not ctx.is_new_line(m, nc.call.line):
+            continue
+        ref = ctx.index.resolve_dotted(m, nc.callee)
+        if ref is None or ref.kind != "function":
+            continue
+        owner = ctx.index.resolve(ref.module)
+        if owner is None or owner.has_star_import:
+            continue
+        sym = owner.symbols[ref.qual]
+        if not sym.decorators:
+            continue
+        root, _, attr = sym.decorators[0].partition(".")
+        imp = ctx.index._import_binding(owner, root)
+        if root in owner.symbols or not imp or imp.in_function or imp.type_checking or imp.module != "pytest":
+            continue
+        if (imp.name, attr) not in {(None, "fixture"), ("fixture", "")}:
+            continue
+        yield finding(
+            "WC201",
+            Severity.ERROR,
+            m,
+            nc.call.line,
+            f"pytest fixture `{nc.callee}` cannot be called directly",
+            f"Request the fixture as a test parameter and use its value instead. "
+            f"Defined as {signature_hint(sym.name, sym.params, sym)}.",
+            ref.fq,
+        )
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: calls to modules, calls with incompatible arguments, `await` on a plain function,
     `for`/`async for` on the wrong kind of function, or a method that is tested without calling it."""
@@ -522,6 +556,7 @@ def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     yield from _bad_for_loops(ctx)
     for m in ctx.changed_modules():
         yield from _calls_to_modules(ctx, m)
+        yield from _direct_fixture_calls(ctx, m)
         for call, target in _call_targets(ctx, m):
             if not ctx.is_new_line(m, call.line):
                 continue
