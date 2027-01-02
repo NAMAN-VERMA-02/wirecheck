@@ -72,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 78
+_CACHE_SCHEMA = 79
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",

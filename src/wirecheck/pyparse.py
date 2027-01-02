@@ -1592,6 +1592,10 @@ class _Collector(ast.NodeVisitor):
         literal_import = self._import_module_literal(node)
         if literal_import is not None:
             self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
+        elif (module_arg := self._subprocess_module(node)) is not None:
+            self.mod.dynamic_import_calls.append(
+                DynamicImport(module_arg.value, module_arg.lineno, in_try=self.try_depth > 0)
+            )
         if (callee := pyfacts.dotted(func)) and (patched := pyfacts.patch_target(node, callee)):
             patched.in_try = self.try_depth > 0 or self.patch_error_depth > 0
             self.patches.append((callee, patched, self.scope))
@@ -1620,6 +1624,38 @@ class _Collector(ast.NodeVisitor):
         self.file_error_depth -= expects_file
         if guarded_lambda is not None:
             self._file_error_lambdas.discard(id(guarded_lambda))
+
+    def _subprocess_module(self, node: ast.Call) -> ast.Constant | None:
+        """Recognize Python -m commands without mistaking script arguments for interpreter flags."""
+        argv = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
+        if not isinstance(argv, ast.List) or len(argv.elts) < 3:
+            return None
+        executable, flag, module = argv.elts[:3]
+        if not isinstance(flag, ast.Constant) or flag.value != "-m":
+            return None
+        if not isinstance(module, ast.Constant) or not isinstance(module.value, str):
+            return None
+        if not all(part.isidentifier() for part in module.value.split(".")):
+            return None
+        if _dotted(executable) != "sys.executable" and not (
+            isinstance(executable, ast.Constant)
+            and isinstance(executable.value, str)
+            and re.fullmatch(r"python(?:3(?:[.]\d+)?)?", executable.value)
+        ):
+            return None
+        callee = _dotted(node.func)
+        for imp in self.mod.imports:
+            if imp.module != "subprocess":
+                continue
+            if imp.name is None and callee.startswith(imp.alias + "."):
+                method = callee.removeprefix(imp.alias + ".")
+            elif callee == imp.alias:
+                method = imp.name
+            else:
+                continue
+            if method in {"run", "call", "check_call", "check_output", "Popen"}:
+                return module
+        return None
 
     def _import_module_literal(self, node: ast.Call) -> str | None:
         """The string argument of importlib.import_module() when it is a literal."""
