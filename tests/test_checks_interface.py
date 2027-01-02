@@ -1170,6 +1170,49 @@ def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
     assert findings_for(repo.check(), "WC201") == []
 
 
+@pytest.mark.parametrize(
+    ("stmt", "expected"),
+    [
+        ('raise "the cart is empty"', "'the cart is empty'"),
+        ('raise f"bad {x}"', "f'bad {x}'"),
+        ("raise 42", "42"),
+        ('raise b"err"', "b'err'"),
+        ("raise None", "None"),
+        ("raise True", "True"),
+    ],
+)
+def test_wc201_raise_literal(repo, stmt, expected):
+    repo.write({"app/m.py": f"def f(x):\n    {stmt}\n"})
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("app/m.py", 2, "raise")
+    assert f"`raise` uses literal `{expected}`" in hit.message
+    assert "BaseException" in hit.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "try:\n        x()\n    except ValueError:\n        raise",
+        'raise ValueError("msg")',
+        'raise ValueError("msg") from None',
+        "raise err",
+        "raise make_err()",
+        "class CustomError(Exception):\n        pass\n    raise CustomError",
+    ],
+    ids=["bare-reraise", "value-error", "from-none", "variable", "call", "subclass"],
+)
+def test_wc201_raise_literal_near_misses_stay_silent(repo, body):
+    repo.write({"app/m.py": f"def f(x, err, make_err):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_raise_literal_alone(repo):
+    existing = 'def f():\n    raise "old"\n'
+    repo.write({"app/m.py": existing}).commit()
+    repo.write({"app/m.py": existing + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 # WC202 ------------------------------------------------------------------------------
 _STORE = """\
 from abc import ABC as AbstractBase, abstractmethod as abstract

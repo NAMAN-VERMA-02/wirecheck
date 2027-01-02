@@ -266,6 +266,21 @@ def test_wc302_silent_when_imported_or_entry_point(repo):
     assert not findings_for(repo.check(), "WC302")
 
 
+@pytest.mark.parametrize("path", ["wsgi.py", "asgi.py", "settings.py", "urls.py"])
+def test_wc302_silent_for_top_level_entry_files(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "Project\n"}).commit()
+    repo.write({path: "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC302")
+
+
+@pytest.mark.parametrize("path", ["my_wsgi.py", "helper.py"])
+def test_wc302_still_reports_unimported_top_level_module(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "Project\n"}).commit()
+    repo.write({path: "VALUE = 1\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.path == path
+
+
 @pytest.mark.parametrize("statement", ["import two", "from two import f"])
 def test_wc302_counts_bare_import_between_neighboring_scripts(tmp_path, statement):
     repo = Repo(tmp_path).write({"README.md": "Scripts\n"}).commit()
