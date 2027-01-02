@@ -152,7 +152,19 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("hardcoded for now", re.compile(r"\bhard-?coded (?:for now|temporarily)\b", re.IGNORECASE)),
     (
         "existing code elided",
-        re.compile(r"(?:\.\.\.|…)\s*\(?\s*(?:existing|rest of(?: the)?|remaining|other|previous) code", re.IGNORECASE),
+        re.compile(
+            r"(?:\.\.\.|…)\s*\(?\s*(?:existing|rest of(?: the)?|remaining|other|previous) code"
+            r"|(?:\.\.\.|…)\s*\(?\s*rest of the (?:function|file|class|method|module|implementation)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "code left out",
+        re.compile(
+            r"\[\s*(?:previous|existing) code remains the same\s*\]"
+            r"|\b(?:remaining|other) (?:methods?|functions?|code) (?:omitted|elided|left out)\b",
+            re.IGNORECASE,
+        ),
     ),
     (
         "rest unchanged",
