@@ -126,6 +126,26 @@ def test_sarif_line_zero_becomes_one(tmp_path):
     assert data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
 
 
+def test_sarif_rule_help_uri_matches_docs_rules(tmp_path):
+    docs_dir = Path(__file__).resolve().parents[1] / "docs" / "rules"
+    disk_rules = {p.stem for p in docs_dir.glob("WC*.md")}
+    assert disk_rules == report.RULE_DOC_PAGES
+
+    res = make(
+        tmp_path,
+        [
+            Finding("WC101", Severity.ERROR, "a.py", 1, "bad import"),
+            Finding("WC601", Severity.WARNING, "a.py", 2, "unbacked claim"),
+            Finding("WC999", Severity.INFO, "a.py", 3, "custom"),
+        ],
+    )
+    rules = {r["id"]: r for r in report.to_sarif_obj(res)["runs"][0]["tool"]["driver"]["rules"]}
+    for rid in disk_rules:
+        assert rules[rid]["helpUri"] == f"https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules/{rid}.md"
+    for missing in ("WC601", "WC602", "WC999"):
+        assert "helpUri" not in rules[missing]
+
+
 def test_gitlab_code_quality_report(tmp_path):
     data = json.loads(report.render(make(tmp_path), "gitlab"))
     assert len(data) == 3
@@ -242,6 +262,62 @@ def test_markdown_comment(tmp_path):
     assert "bad \\| call" in out
     assert "<details><summary>How to fix (1)</summary>" in out and "</details>" in out
     assert "No findings" in report.render(make(tmp_path, []), "markdown")
+
+
+@pytest.mark.parametrize(
+    ("total", "max_rows", "shown", "omitted"),
+    [
+        (5, 3, 3, 2),
+        (4, 3, 3, 1),
+        (3, 3, 3, 0),
+        (2, 3, 2, 0),
+        (0, 3, 0, 0),
+    ],
+)
+def test_markdown_claim_verdicts_truncation(tmp_path, total, max_rows, shown, omitted):
+    from types import SimpleNamespace
+
+    verdicts = [
+        SimpleNamespace(
+            claim=SimpleNamespace(line=i, text=f"Claim {i}"),
+            status="backed",
+            evidence=f"evidence {i}",
+        )
+        for i in range(1, total + 1)
+    ]
+    res = make(tmp_path, [])
+    res.claim_verdicts = verdicts
+    out = report.render_markdown(res, max_rows=max_rows)
+    if total == 0:
+        assert "Report claims: no checkable statements found" in out
+    else:
+        assert f"Report claims: {total} backed" in out
+    rows = [line for line in out.splitlines() if line.startswith("| ") and " | backed | " in line]
+    assert len(rows) == shown
+    if omitted:
+        assert f"... and {omitted} more (see the full report)." in out
+    else:
+        assert "more (see the full report)." not in out
+
+
+def test_markdown_claim_verdicts_default_max_rows(tmp_path):
+    from types import SimpleNamespace
+
+    verdicts = [
+        SimpleNamespace(
+            claim=SimpleNamespace(line=i, text=f"Claim {i}"),
+            status="backed",
+            evidence=f"evidence {i}",
+        )
+        for i in range(1, 52)
+    ]
+    res = make(tmp_path, [])
+    res.claim_verdicts = verdicts
+    out = report.render_markdown(res)
+    assert "Report claims: 51 backed" in out
+    rows = [line for line in out.splitlines() if line.startswith("| ") and " | backed | " in line]
+    assert len(rows) == 50
+    assert "... and 1 more (see the full report)." in out
 
 
 def test_unknown_format(tmp_path):

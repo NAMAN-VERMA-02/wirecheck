@@ -18,7 +18,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .config import Config, cache_dir
@@ -57,6 +57,8 @@ _CONFIG_SUFFIXES = {
 }  # notebooks import code too; units and timers start a module
 _HANDLER_CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
 _CONFIG_NAMES = {"setup.cfg", "Procfile", "Dockerfile", "Makefile", "tox.ini", "crontab"}
+_TEMPLATE_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+_TEMPLATE_NAME_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 # Matches start only at a word boundary and never backtrack, so long tokens (base64 in
 # recorded test fixtures, minified JSON) cost linear time instead of quadratic.
 _CONFIG_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*+(?:[.:][A-Za-z_][A-Za-z0-9_]*+)+")
@@ -70,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 75
+_CACHE_SCHEMA = 78
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -349,6 +351,7 @@ class ProjectIndex:
     scripts: dict[str, Module] = field(default_factory=dict)  # path -> Module
     manifests: list[str] = field(default_factory=list)  # directories with dependency manifests
     config_refs: set[str] = field(default_factory=set)
+    template_refs: set[str] = field(default_factory=set)
     text_files: list[str] = field(default_factory=list)
     top_packages: set[str] = field(default_factory=set)
     stats: dict = field(default_factory=dict)
@@ -636,6 +639,30 @@ class ProjectIndex:
         if type_expr.startswith("@class:"):
             fq = f"{mod.name}.{type_expr[7:]}"
             return fq if self.class_info(fq) else None
+        if type_expr.startswith("@import:"):
+            name = type_expr[8:]
+            imp = self._import_binding(mod, name)
+            if imp is None or imp.name is None or imp.is_star or imp.name in self.foreign_attr_stores:
+                return None  # `shared.cart = ...` in any module may put another object there
+            target_mod = self.modules.get(imp.module)
+            if target_mod is None:
+                return None
+            owner_type = target_mod.module_types.get(imp.name)
+            if owner_type:
+                return self.resolve_type(target_mod, owner_type)
+            if imp.name in target_mod.top_bound:
+                return None
+            ref = self.resolve_export(imp.module, imp.name)
+            if ref is None or ref.kind != "value":
+                return None
+            owner_mod = self.modules.get(ref.module)
+            if owner_mod is None:
+                return None
+            sym_name = ref.fq.rsplit(".", 1)[-1]
+            owner_type = owner_mod.module_types.get(sym_name)
+            if not owner_type:
+                return None
+            return self.resolve_type(owner_mod, owner_type)
         ref = self.resolve_dotted(mod, type_expr)
         return ref.fq if ref is not None and ref.kind == "class" else None
 
@@ -766,7 +793,9 @@ class ProjectIndex:
         _, info = entry
         if info.dynamic or "__new__" in info.methods:
             return None
-        if name in info.own_members() or (name.startswith("__") and name.endswith("__")):
+        if name in info.own_members() or (
+            name.startswith("__") and name.endswith("__") and name not in ("__getitem__", "__len__", "__iter__")
+        ):
             return True
         unknown = False
         for base in self.class_bases(fq):
@@ -1047,7 +1076,7 @@ def _module_from_dict(d: dict) -> Module:
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["module_lambdas"] = {name: _spec(spec) for name, spec in d["module_lambdas"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(*a))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
     d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
@@ -1071,6 +1100,9 @@ def _module_from_dict(d: dict) -> Module:
     d["name_calls"] = _Deferred(d["name_calls"], _name_call)
     d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
     d["member_stores"] = _Deferred(d["member_stores"], _member_access)
+    d["subscript_uses"] = _Deferred(d["subscript_uses"], _member_access)
+    d["iter_uses"] = _Deferred(d["iter_uses"], _member_access)
+    d["len_uses"] = _Deferred(d["len_uses"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     d["nameerror_guarded"] = {tuple(x) for x in d["nameerror_guarded"]}  # JSON turns tuples into lists
     for key in _SET_FIELDS:
@@ -1097,7 +1129,7 @@ def _plain(value):
     thousands of small dicts with the same keys, where a row is one list.
     """
     if isinstance(value, AttrRef):
-        return [value.base, value.attr, value.line]
+        return [value.base, value.attr, value.line, value.guarded]
     if isinstance(value, NameUse):
         return [value.name, value.line]
     if isinstance(value, CallSite):
@@ -1280,11 +1312,15 @@ def build_index(
         files = sorted(p for p in staged_tree.blobs if not cfg.is_excluded(p))
     py_files = [f for f in files if f.endswith(PYTHON_SUFFIXES) and not (f in overrides and overrides[f] is None)]
     text_files = [p for p in files if Path(p).suffix in _CONFIG_SUFFIXES or Path(p).name in _CONFIG_NAMES]
+    template_files = [
+        p for p in files if "templates" in PurePosixPath(p).parts[:-1] and Path(p).suffix.lower() not in PYTHON_SUFFIXES
+    ]
     if staged_tree is None:
         sources = _read_sources(root, py_files, overrides, cfg)
     else:
         sources = staged_tree.read(py_files, cfg.max_file_bytes)
         config_text = staged_tree.read(text_files, cfg.max_file_bytes)
+        template_text = staged_tree.read(template_files, cfg.max_file_bytes)
     roots = detect_source_roots(root, py_files, cfg, files=files, sources=sources)
     index = ProjectIndex(root=root, config=cfg, source_roots=roots)
     index.manifests = manifest_dirs(files)
@@ -1356,6 +1392,19 @@ def build_index(
                 mod = index.modules.get(mod_path.replace("/", ".")) or index.by_path.get(f"{mod_path}.py")
                 if mod is not None and (func in mod.symbols or func in mod.top_bound):
                     index.config_refs.add(f"{mod.name}.{func}")
+
+    for rel in template_files:
+        if staged_tree is not None:
+            text = template_text.pop(rel, "")
+        else:
+            try:
+                if (root / rel).stat().st_size > cfg.max_file_bytes:
+                    continue
+                text = (root / rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+        for tag in _TEMPLATE_TAG_RE.findall(text):
+            index.template_refs.update(_TEMPLATE_NAME_RE.findall(tag))
 
     index.stats = {"modules": len(index.by_path), "parsed": parsed, "cache_hits": hits}
     return index

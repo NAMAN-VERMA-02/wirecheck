@@ -1148,7 +1148,7 @@ def _check_runs(
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | only_files | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
+    kind: str  # tests | docs | file | only_files | symbol | async_symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -1226,6 +1226,12 @@ _PATH = re.compile(rf"`?((?:(?<![\w./@*-])/)?(?:[\w.@-]+/)*\.?[\w@-][\w.@-]*\.(?
 _PATH_END = re.compile(rf"\.(?:{_EXTS})$")
 _NOT_PATHS = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", "chart.js", "express.js", "nuxt.js"}
 _CODE = re.compile(r"`([^`\n]{1,80})`")
+_CHANGE_IN_FILE = re.compile(
+    r"^(?:(?:I|We|This PR|This change)\s+)?"
+    r"(?:Added\s+(?:logging|type\s+hints|tests?|(?:a\s+)?(?:docstrings?|comments?)|validation|error\s+handling)\s+to"
+    r"|Removed\s+.+?\s+from|(?P<fixed>Fixed)\s+.+?\s+in)\s+$",
+    re.IGNORECASE,
+)
 _STOP_WORDS = re.compile(
     r"\b(to|in|into|for|from|of|on|at|with|within|inside|under|via|by|when|so|because|that|which|"
     r"where|across|around|after|before|using|through|against|between|per)\b",
@@ -1732,6 +1738,33 @@ _GIT_CLAIM = re.compile(
 )
 
 
+# "`run` is now async", "Made `run` async", "Converted `Cart.run` to async" (issue #657).
+# "async-safe" is a different claim, so the word must end there.
+_ASYNC_CLAIM = re.compile(
+    r"`(?P<name>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)`\s+is\s+now\s+async(?![-\w])"
+    r"|\b(?:made|converted)\s+`(?P<name2>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)`\s+(?:to\s+)?async(?![-\w])",
+    re.I,
+)
+
+
+def _async_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    out: list[Claim] = []
+    for m in _ASYNC_CLAIM.finditer(st):
+        if negation and _NEGATION.search(st[: m.start()]):
+            continue
+        if re.search(r"\b(if|when|unless)\b", st[: m.start()], re.I):  # a condition, not a report
+            continue
+        full = m.group("name") or m.group("name2")
+        # A file name (`cart.py`) keeps its full name, so it can only be unknown.
+        name = (
+            full
+            if full.rsplit(".", 1)[-1] in {"py", "js", "ts", "tsx", "jsx", "rs", "go", "java", "rb"}
+            else full.rsplit(".", 1)[-1]
+        )
+        out.append(Claim("async_symbol", no, st, verb="change", target=name))
+    return out
+
+
 def _git_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     out: list[Claim] = []
     m = _GIT_CLAIM.match(st.strip())
@@ -1786,6 +1819,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(format_claim)
         for git_claim in _git_claims_in(no, st, negation=negation):
             add(git_claim)
+        for async_claim in _async_claims_in(no, st, negation=negation):
+            add(async_claim)
         for only_claim in _only_files_claims_in(no, st, negation=negation):
             only_claim.mentioned_paths = mentioned_paths
             add(only_claim)
@@ -1832,6 +1867,22 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             name = _symbol_name(nm.group(1))
             if name:
                 add(Claim("symbol", no, st, verb="add", target=name))
+        # "Added logging to x.py" says x.py changed, not that it was created.
+        clause = _first_clause(st)
+        for path, pos, end in _iter_paths(clause):
+            match = _CHANGE_IN_FILE.fullmatch(clause[:pos])
+            if not match:
+                continue
+            if match["fixed"] and re.search(r"\btests?\b", clause[:pos], re.I):
+                continue  # a failing test is usually fixed in the code it tests
+            # A crash in one file can be fixed by editing another.
+            if (
+                match["fixed"]
+                and (by := re.search(r"\bby\b", clause[end:], re.I))
+                and any(other != path for other, _, _ in _iter_paths(clause[end + by.end() :]))
+            ):
+                continue
+            add(Claim("file", no, st, verb="change", target=path))
         if not verb_m:
             continue
         word, rest = verb_m.group(1).lower(), verb_m.group(2)
@@ -2462,6 +2513,19 @@ def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
     return Verdict(claim, "unbacked", f"`{claim.target}` did not run cleanly after the last edit")
 
 
+def _says_file_is_new(claim: Claim) -> bool:
+    """ "Created `x.py`" or "Added the file `x.py`", but not "Added `x.py` to the list" or "Created `x.py` tests"."""
+    return bool(
+        re.search(
+            r"\b(?:created?\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:file\s+)?"
+            r"|add(?:ed)?\s+(?:an?\s+|the\s+)?(?:new\s+)?file\s+)"
+            rf"[`'\"]?{re.escape(claim.target)}(?![`'\"]?\s+(?!(?:and|as|with|from|for|by|in|to|that|which|so)\b)\w)",
+            claim.text,
+            re.IGNORECASE,
+        )
+    )
+
+
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
     if claim.kind == "coverage":
@@ -2477,6 +2541,19 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if f"{last:.{decimals}f}" == f"{float(claim.target):.{decimals}f}":
             return Verdict(claim, "backed", f"the last coverage report shows {last:g}%")
         return Verdict(claim, "contradicted", f"the last coverage report shows {last:g}%, not {claim.target}%")
+    if claim.kind == "async_symbol":
+        pat = re.compile(rf"^\s*async\s+def\s+{re.escape(claim.target)}\s*\(")
+        hit = [f.path for f in files for line in f.added if pat.search(line)]
+        if hit:
+            return Verdict(claim, "backed", f"the change adds `async def {claim.target}` in {hit[0]}")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        # Only a plain Python `def` proves the claim false; other languages and
+        # non-function names (a class, module or file) stay unknown.
+        plain = re.compile(rf"^\s*def\s+{re.escape(claim.target)}\s*\(")
+        if any(f.path.lower().endswith(".py") and plain.search(line) for f in files for line in f.added):
+            return Verdict(claim, "unbacked", f"the change adds no `async def {claim.target}` line")
+        return Verdict(claim, "unknown", f"no plain Python `def {claim.target}` to check the claim against")
     if claim.kind == "tests":
         test_files = [f for f in files if _TEST_PATH.search(f.path) and (f.added or f.status == "added")]
         # Rust unit tests live in the source file, not under a test path (issue #112):
@@ -2554,6 +2631,23 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                 return Verdict(claim, "backed", gone[0].old_path or gone[0].path)
             if hit:
                 return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but not removed")
+        elif claim.verb == "add" and _says_file_is_new(claim):
+            added = [f for f in hit if f.status == "added"]
+            if added:
+                return Verdict(claim, "backed", added[0].path)
+            if ev.truncated:
+                return Verdict(claim, "unknown", "some patches are missing")
+            if hit:
+                if any(f.status == "renamed" for f in hit):
+                    # git calls a new file a rename when it looks like one that was deleted.
+                    return Verdict(claim, "unknown", f"git reports `{hit[0].path}` as renamed")
+                if any(f.overwritten for f in hit):
+                    return Verdict(
+                        claim, "unknown", f"`{hit[0].path}` was overwritten; whether it existed before is unknown"
+                    )
+                if hit[0].status == "removed":
+                    return Verdict(claim, "unbacked", f"`{hit[0].path}` is removed, not added")
+                return Verdict(claim, "unbacked", f"`{hit[0].path}` is modified, not added")
         elif hit:
             return Verdict(claim, "backed", hit[0].path)
         if ev.truncated:
@@ -2805,6 +2899,7 @@ _LABEL = {
     "dependency": "a dependency version was changed",
     "no_deps": "no dependency was added",
     "coverage": "coverage is at that number",
+    "async_symbol": "a function was made async",
 }
 
 

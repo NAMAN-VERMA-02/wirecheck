@@ -307,7 +307,11 @@ def run_check(
     # Workflow and pytest config files are read as text by WC403, so their added lines stay in the change set.
     def kept(p: str) -> bool:
         return (
-            gitdiff.has_code(p) or gitdiff.is_workflow(p) or gitdiff.is_pytest_settings(p) or gitdiff.is_recipe_file(p)
+            gitdiff.has_code(p)
+            or gitdiff.is_workflow(p)
+            or gitdiff.is_gitlab_ci(p)
+            or gitdiff.is_pytest_settings(p)
+            or gitdiff.is_recipe_file(p)
         )
 
     removed_workflows = {

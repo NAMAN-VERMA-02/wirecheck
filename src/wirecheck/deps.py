@@ -16,6 +16,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -113,6 +114,9 @@ IMPORT_ALIASES: dict[str, set[str]] = {
     "tree_sitter": {"tree-sitter"},
     "socks": {"pysocks"},
     "rest_framework": {"djangorestframework"},
+    "rest_framework_simplejwt": {"djangorestframework-simplejwt"},
+    "oauth2_provider": {"django-oauth-toolkit"},
+    "rest_framework_swagger": {"django-rest-swagger"},
     "django_filters": {"django-filter"},
     "corsheaders": {"django-cors-headers"},
     "debug_toolbar": {"django-debug-toolbar"},
@@ -755,6 +759,108 @@ def _conda_dependencies(text: str) -> set[str]:
     return _names_from_requirements(specs)
 
 
+_INSTALL_PATH = re.compile(r"Dockerfile[^/]*|Makefile|\.github/workflows/[^/]+\.yml")
+_INSTALL_SPEC = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[\w.,-]+\])?"
+    r"(?:(?:===|==|!=|~=|<=?|>=?)[\w.*+-]+(?:,(?:===|==|!=|~=|<=?|>=?)[\w.*+-]+)*)?"
+)
+# Only skip the following word for known value options. Stop on unknown options.
+_INSTALL_VALUE_FLAGS = _PIP_VALUE_FLAGS.union(
+    ("-r", "--requirement", "-C", "--config-settings", "--only-binary", "--no-binary", "--upgrade-strategy"),
+    ("--prefix", "--root", "--src", "--cache-dir"),
+    ("--python", "--platform", "--python-version", "--implementation", "--abi"),
+    ("--index", "--default-index", "--trusted-host", "--proxy", "--cert", "--client-cert", "--keyring-provider"),
+    ("--retries", "--timeout", "--report", "--log"),
+)
+_INSTALL_SWITCHES = frozenset().union(
+    ("--no-cache-dir", "--no-cache", "--no-index", "--no-input", "--quiet", "--verbose"),
+    ("--upgrade", "--pre", "--force-reinstall", "--reinstall", "--ignore-installed", "--prefer-binary"),
+    ("--user", "--system", "--break-system-packages", "--no-deps", "--no-build-isolation", "--require-hashes"),
+    ("--disable-pip-version-check", "--no-compile", "--no-warn-script-location"),
+)
+
+
+def _install_specs(command: str) -> list[str]:
+    """Read only a direct install, never commands embedded in other shell code."""
+    match = re.match(r"(?:uv\s+)?pip\s+install\s+", command)
+    if not match:
+        return []
+    # Keep spaced workflow expressions and Make substitutions from becoming separate arguments.
+    args = re.sub(r"\$\{\{[^}]*\}\}|\$\{[^}]*\}|\$\([^()]*\)", "$", command[match.end() :])
+    lexer = shlex.shlex(args, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.escape = ""  # A Windows path must not turn into a package name.
+    try:
+        tokens = list(lexer)
+    except ValueError:  # Unclosed quote.
+        return []
+    specs = []
+    skip_value = False
+    for i, token in enumerate(tokens):
+        if re.match(r"[;&|@]|[0-9]*[<>]", token) or "`" in token or "$(" in token:
+            break
+        if token == "--dry-run" and not skip_value:
+            return []
+        if skip_value:
+            skip_value = False
+        elif token in _INSTALL_VALUE_FLAGS:
+            skip_value = True
+        elif token.startswith("-"):
+            if token in _INSTALL_SWITCHES or "=" in token or re.fullmatch(r"-(?:[UqvI]+|[rceiftC].+)", token):
+                continue
+            break  # An unknown option may consume the following word.
+        elif _INSTALL_SPEC.fullmatch(token) and not token.lower().endswith(
+            (".whl", ".zip", ".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz")
+        ):
+            if i + 1 < len(tokens) and tokens[i + 1] == "@":
+                break  # A direct path or URL reference.
+            specs.append(token)
+    return specs
+
+
+def _install_names(path: str, text: str) -> set[str]:
+    specs = []
+    lines = re.sub(r"\\\r?\n", " ", text).splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if path.startswith("Dockerfile"):
+            run = re.match(r"(?i)\s*RUN\s+", line)
+            if run:
+                specs.extend(_install_specs(line[run.end() :]))
+        elif path == "Makefile":
+            if line.startswith("\t"):
+                specs.extend(_install_specs(line.strip().lstrip("@+-").lstrip()))
+        elif run := re.match(r"\s*(?:-\s*)?run:\s+", line):
+            command = _strip_yaml_comment(line[run.end() :])
+            if command in {"|", "|-", "|+", ">", ">-", ">+"}:
+                indent = line.index("run:")
+                block = []
+                while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
+                    block.append(lines[i].strip())
+                    i += 1
+                command = (" " if command.startswith(">") else "\n").join(block).strip()
+            elif len(command) >= 2 and command[0] in "\"'" and command[-1] == command[0]:
+                command = command[1:-1].strip()
+            for step in command.splitlines():
+                if "<<" in step:
+                    break  # A here-document can contain examples rather than commands.
+                specs.extend(_install_specs(step))
+    return _names_from_requirements(specs)
+
+
+def _install_names_fs(root: Path) -> set[str]:
+    boundary = root.resolve()
+    names: set[str] = set()
+    for pattern in ("Dockerfile*", "Makefile", ".github/workflows/*.yml"):
+        for path in root.glob(pattern):
+            rel = path.relative_to(root).as_posix()
+            if _INSTALL_PATH.fullmatch(rel) and (text := _read_contained_text(path, boundary)):
+                names |= _install_names(rel, text)
+    return names
+
+
 _MANIFEST_PATTERNS = (
     "pyproject.toml",
     "hatch.toml",
@@ -795,6 +901,8 @@ def _manifest_files_with_reqs(
         for path in root.glob(pattern):
             with contextlib.suppress(OSError):
                 rel = path.relative_to(root).as_posix()
+                if (boundary is None or root == boundary) and _INSTALL_PATH.fullmatch(rel):
+                    continue  # Dockerfile.requirements.txt is a command file, not requirements.
                 text = decode_text(path.read_bytes())
                 texts[rel] = text
                 resolved = path.resolve()
@@ -910,7 +1018,7 @@ def _pixi_dependencies(table: object) -> set[str]:
 
 def declared_distributions(root: Path) -> set[str]:
     files, req_files = _manifest_files_with_reqs(root)
-    return _parse_manifests(files) | _local_declared_fs(req_files, root)
+    return _parse_manifests(files) | _local_declared_fs(req_files, root) | _install_names_fs(root)
 
 
 #: Manifests that a `-r` line can name but that are never a requirements file.
@@ -1064,16 +1172,23 @@ def declared_at(root: Path, rev: str) -> set[str]:
     found: dict[str, tuple[str, str]] = {}
     for raw in filter(None, _git(root, "ls-tree", "-r", "-z", "--name-only", rev).split(b"\0")):
         path = PurePosixPath(raw.decode("utf-8", "surrogateescape"))
+        if _INSTALL_PATH.fullmatch(str(path)):
+            found[f"{rev}:{path}"] = (".", str(path))
+            continue
         for pattern in _MANIFEST_PATTERNS:
             if path.match(pattern):
                 parent = path.parents[pattern.count("/")]
                 found[f"{rev}:{path}"] = (str(parent), path.relative_to(parent).as_posix())
                 break
     blobs = read_blobs(root, found)
+    installed: set[str] = set()
     for spec, (parent, name) in found.items():
         if (data := blobs.get(spec)) is not None:
-            groups.setdefault(parent, {})[name] = decode_text(data)
-    return set().union(*(_parse_manifests(files) for files in groups.values()))
+            if parent == "." and _INSTALL_PATH.fullmatch(name):
+                installed |= _install_names(name, decode_text(data))
+            else:
+                groups.setdefault(parent, {})[name] = decode_text(data)
+    return installed.union(*(_parse_manifests(files) for files in groups.values()))
 
 
 @dataclass
@@ -1096,10 +1211,13 @@ class DependencyOracle:
                 files, reqs = _manifest_files_with_reqs(self.root / d, boundary=self.root)
                 manifest_list.append(files)
                 req_files.extend(reqs)
-            return manifest_list, _local_declared_fs(req_files, self.root)
+            return manifest_list, _local_declared_fs(req_files, self.root) | _install_names_fs(self.root)
         # Match relative to each package root, including nested requirements/ files.
         selected: dict[str, tuple[str, str]] = {}
         for rel in self.staged_tree.blobs:
+            if _INSTALL_PATH.fullmatch(rel):
+                selected[rel] = (".", rel)
+                continue
             if not rel.endswith(
                 (
                     ".toml",
@@ -1129,7 +1247,11 @@ class DependencyOracle:
         staged_reqs: list[tuple[str, str]] = []
         pending: list[tuple[str, str, str]] = []
         visited: set[tuple[str, str]] = set()
+        installed: set[str] = set()
         for rel, text in loaded.items():
+            if _INSTALL_PATH.fullmatch(rel):
+                installed |= _install_names(rel, text)
+                continue
             parent, name = selected[rel]
             groups.setdefault(parent, {})[name] = text
             if name.endswith((".txt", ".in", ".lock")):
@@ -1168,7 +1290,7 @@ class DependencyOracle:
                     if PurePosixPath(inc_rel).name not in _NOT_REQUIREMENTS:
                         staged_reqs.append((inc_rel, loaded[inc_rel]))
                     pending.append((parent, inc_rel, loaded[inc_rel]))
-        return list(groups.values()), _local_declared_staged(staged_reqs, self.staged_tree)
+        return list(groups.values()), _local_declared_staged(staged_reqs, self.staged_tree) | installed
 
     @cached_property
     def _manifests(self) -> list[dict[str, str]]:

@@ -133,9 +133,43 @@ def _read_report(arg: str | None) -> str | None:
         raise UsageError(f"--report: cannot read {arg}: {exc}") from exc
 
 
+def _parse_outputs(values: list[str] | None, default_format: str) -> list[tuple[str, str, bool]]:
+    """`--output` values as (format, path, to_stdout) triples, in the order given.
+
+    A plain path keeps the old meaning: the report in `--format` written to
+    that file. `FORMAT=PATH` picks the format for that one output, and
+    `FORMAT=-` writes it to standard output, so one check can feed several
+    consumers (the GitHub Action needs SARIF, annotations, the log and a
+    markdown summary from a single run). A path whose prefix before `=` is
+    not a known format stays a plain path, as before.
+    """
+    from .report import FORMATS
+
+    outputs: list[tuple[str, str, bool]] = []
+    seen_files: set[str] = set()
+    for value in values or []:
+        fmt, sep, path = value.partition("=")
+        typed = bool(sep) and fmt in FORMATS
+        if not typed:
+            fmt, path = default_format, value
+        if not path:
+            raise UsageError(f"--output: missing file in {value!r}; use FORMAT=FILE or a plain FILE")
+        # Only a typed `FORMAT=-` means standard output; a plain `-` still
+        # names a file called `-`, as it always has.
+        to_stdout = typed and path == "-"
+        if not to_stdout:
+            key = os.path.normpath(path)
+            if key in seen_files:
+                raise UsageError(f"--output: {path} is given more than once")
+            seen_files.add(key)
+        outputs.append((fmt, path, to_stdout))
+    return outputs
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     from . import engine, report
 
+    outputs = _parse_outputs(args.output, args.format)
     root = _root(args.root)
     paths = [Path(p).as_posix() for p in args.paths] or None
     if paths is not None and args.root is None:
@@ -194,18 +228,33 @@ def cmd_check(args: argparse.Namespace) -> int:
         if type(exc).__name__ == "GitError":
             raise UsageError(str(exc)) from exc
         raise
-    if args.output:
-        text = report.render(result, args.format, color=False)
-        out = Path(args.output)
-        try:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(text, encoding="utf-8")
-        except OSError as exc:
-            raise UsageError(f"--output: cannot write {out}: {exc}") from exc
-        print(report.summary_line(result), file=sys.stderr)
+    if outputs:
+        rendered = [
+            (
+                path,
+                to_stdout,
+                report.render(result, fmt, color=fmt == "text" and to_stdout and _use_color(args, sys.stdout)),
+            )
+            for fmt, path, to_stdout in outputs
+        ]
+        for path, to_stdout, text in rendered:
+            if to_stdout:
+                continue
+            out = Path(path)
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(text, encoding="utf-8")
+            except OSError as exc:
+                raise UsageError(f"--output: cannot write {out}: {exc}") from exc
+        stdout_texts = [text for _path, to_stdout, text in rendered if to_stdout]
+        for text in stdout_texts:
+            sys.stdout.write(text)
+        if not stdout_texts:
+            print(report.summary_line(result), file=sys.stderr)
     else:
         text = report.render(result, args.format, color=args.format == "text" and _use_color(args, sys.stdout))
-        sys.stdout.write(text)
+        if not (args.quiet and args.format == "text" and not result.findings):
+            sys.stdout.write(text)
     return EXIT_FINDINGS if failed(result, fail_on) else EXIT_OK
 
 
@@ -229,9 +278,14 @@ def cmd_context(args: argparse.Namespace) -> int:
 
 
 def cmd_map(args: argparse.Namespace) -> int:
+    from .engine import _missing_paths
     from .repomap import load_contracts, render_map
 
     root = _root(args.root)
+    if args.focus:
+        missing = _missing_paths(root.resolve(), args.focus, set())
+        if missing:
+            raise UsageError("--focus: no such path: " + ", ".join(missing))
     _load_config(root, warn_unknown=False)
     index, _conv, _cfg = load_contracts(root)
     sys.stdout.write(render_map(index, args.task or "", budget_tokens=args.budget, focus=args.focus or None))
@@ -318,11 +372,16 @@ def _typescript_skip_note() -> str:
     return "TypeScript and JavaScript files were skipped: install wirecheck[typescript] to parse them."
 
 
+# The pages in docs/rules/ are not part of the installed package, so the command links to them.
+_RULE_PAGES = "https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules"
+_RULES_WITHOUT_PAGE = frozenset({"WC601", "WC602"})
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     from .report import rule_docs, rule_names
 
     names = rule_names()
-    if args.rule is None or args.list_rules:
+    if not args.rule or args.list_rules:
         from .config import DEFAULT_OFF, DEFAULT_SEVERITY
 
         width = max(map(len, names.values()), default=4)
@@ -337,18 +396,26 @@ def cmd_explain(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     docs = rule_docs()
-    key = args.rule.strip()
-    rid = key.upper()
-    if rid not in names and rid not in docs:
-        by_name = {v: k for k, v in names.items()}
-        rid = by_name.get(key.lower(), rid)
-    if rid not in names and rid not in docs:
-        known = ", ".join(sorted(names)) or "none"
-        raise UsageError(f"unknown rule {args.rule!r}; known rules: {known}")
-    title = f"{rid} {names.get(rid, '')}".strip()
-    print(title)
-    print("-" * len(title))
-    print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    by_name = {v: k for k, v in names.items()}
+    rids = []
+    for rule in args.rule:  # resolve them all first, so a typo prints nothing but the error
+        key = rule.strip()
+        rid = key.upper()
+        if rid not in names and rid not in docs:
+            rid = by_name.get(key.lower(), rid)
+        if rid not in names and rid not in docs:
+            known = ", ".join(sorted(names)) or "none"
+            raise UsageError(f"unknown rule {rule!r}; known rules: {known}")
+        rids.append(rid)
+    for i, rid in enumerate(rids):
+        if i:
+            print()
+        title = f"{rid} {names.get(rid, '')}".strip()
+        print(title)
+        print("-" * len(title))
+        print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+        if rid in names and rid not in _RULES_WITHOUT_PAGE:
+            print(f"{_RULE_PAGES}/{rid}.md")
     note = _typescript_skip_note()
     if note:
         print()
@@ -365,6 +432,9 @@ def cmd_trust(args: argparse.Namespace) -> int:
     print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
     stops, sessions, skipped = trust.read_logs(root, args.days)
     waiting = trust.waiting_here(root, _root(None))
+    if args.format == "json":
+        sys.stdout.write(trust.render_json(stops, sessions, len(waiting), skipped=skipped))
+        return EXIT_OK
     try:
         "█✓".encode(sys.stdout.encoding or "ascii")
         fill = "█"
@@ -383,7 +453,7 @@ def cmd_trend(args: argparse.Namespace) -> int:
     if not root.is_dir():
         raise UsageError(f"no Claude Code logs in {root}; use Claude Code for a while, then come back")
     print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
-    days, read, skipped = trend.read_logs(root)
+    days, read, skipped = trend.read_logs(root, args.days)
     sys.stdout.write(trend.render(days, read, skipped, color=_use_color(args, sys.stdout)))
     return EXIT_OK
 
@@ -502,7 +572,15 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--staged", action="store_true", help="check staged changes (for pre-commit)")
     c.add_argument("--files", nargs="+", metavar="FILE", help="no git: treat these files as entirely new")
     c.add_argument("--format", choices=FORMATS, default="text")
-    c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
+    c.add_argument("--quiet", "-q", action="store_true", help="print nothing when there are no findings")
+    c.add_argument(
+        "--output",
+        "-o",
+        action="append",
+        metavar="[FORMAT=]FILE",
+        help="write the report to FILE (repeatable; FORMAT= picks the format for that output, "
+        "FORMAT=- writes it to standard output, a plain FILE uses --format)",
+    )
     c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
     c.add_argument(
         "--select",
@@ -546,16 +624,23 @@ def build_parser() -> argparse.ArgumentParser:
     add_root(k)
     k.set_defaults(func=cmd_contracts)
 
-    e = sub.add_parser("explain", help="list rules or explain one, e.g. `wirecheck explain WC105`")
-    e.add_argument("rule", nargs="?", help="rule ID or name (omit to list all rules)")
+    e = sub.add_parser("explain", help="list rules or explain some, e.g. `wirecheck explain WC105 WC201`")
+    e.add_argument("rule", nargs="*", help="rule IDs or names (omit to list all rules)")
     e.add_argument("--list", dest="list_rules", action="store_true", help="list all rules and their defaults")
     e.set_defaults(func=cmd_explain)
 
     t = sub.add_parser("trust", help='can you trust "done"? answered from your Claude Code logs (the default command)')
     t.add_argument("--days", type=positive_int, default=30, help="how far back to look (default 30)")
+    t.add_argument("--format", choices=("text", "json"), default="text")
     t.set_defaults(func=cmd_trust, color=None)
 
     g = sub.add_parser("trend", help="has your agent changed? its habits by week and model, from the same logs")
+    g.add_argument(
+        "--days",
+        type=positive_int,
+        default=0,
+        help="how far back to look (default: all logs; compares the last 7 days with earlier, so small values leave nothing to compare)",
+    )
     g.set_defaults(func=cmd_trend, color=None)
 
     b = sub.add_parser("statusline", help="run as Claude Code's status line (reads its JSON on stdin)")

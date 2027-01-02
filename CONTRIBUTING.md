@@ -5,8 +5,15 @@ A false error blocks someone's agent and gets the tool uninstalled.
 
 ## Pick an issue
 1. Choose one from the [good first issues](https://github.com/NAMAN-VERMA-02/wirecheck/issues?q=is%3Aissue+state%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee) that nobody has yet.
-2. Comment on it. It gets assigned to you, so two people don't do the same work.
-3. Open a pull request with `Closes #NUMBER` in the text. A draft is welcome if you want an early look.
+2. Comment on it, then **wait until a maintainer assigns it to you**. A comment alone does not reserve the issue.
+3. Once it is assigned to you, open one pull request with `Closes #NUMBER` in the text. A draft is welcome if you want an early look.
+
+**The limits:**
+- You can hold at most 3 open issues at a time. Finish one before you ask for the next.
+- A pull request for an issue that is not assigned to you can be closed without a review, also when the code is good.
+- Opening many pull requests at once without assignment gets all of them closed. If it happens again, your later pull requests are not accepted.
+
+Found a problem that has no issue yet? Open the issue first and say that you want to fix it.
 
 On your first pull request GitHub holds the tests until a maintainer starts them. You don't need to do anything.
 
