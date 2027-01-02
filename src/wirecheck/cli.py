@@ -278,9 +278,14 @@ def cmd_context(args: argparse.Namespace) -> int:
 
 
 def cmd_map(args: argparse.Namespace) -> int:
+    from .engine import _missing_paths
     from .repomap import load_contracts, render_map
 
     root = _root(args.root)
+    if args.focus:
+        missing = _missing_paths(root.resolve(), args.focus, set())
+        if missing:
+            raise UsageError("--focus: no such path: " + ", ".join(missing))
     _load_config(root, warn_unknown=False)
     index, _conv, _cfg = load_contracts(root)
     sys.stdout.write(render_map(index, args.task or "", budget_tokens=args.budget, focus=args.focus or None))

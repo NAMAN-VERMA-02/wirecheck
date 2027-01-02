@@ -428,6 +428,9 @@ def render_markdown(result: Any, max_rows: int = 50) -> str:
             out.extend(["| Line | Verdict | Claim | Evidence |", "| --- | --- | --- | --- |"])
             for v in verdicts[:max_rows]:
                 out.append(f"| {v.claim.line} | {v.status} | {_md_cell(v.claim.text[:100])} | {_md_cell(v.evidence)} |")
+            if len(verdicts) > max_rows:
+                out.append("")
+                out.append(f"... and {len(verdicts) - max_rows} more (see the full report).")
             out.append("")
     if not findings:
         out.append(f"No findings. {summary_line(result).removeprefix('wirecheck: ')}")
