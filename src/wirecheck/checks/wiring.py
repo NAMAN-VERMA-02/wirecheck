@@ -116,18 +116,41 @@ def _missed_hub(ctx: CheckContext, m: Module):
 
 
 _KNOWN_ROUTER_CONSTRUCTORS = frozenset(
-    {"Flask", "FastAPI", "APIRouter", "Blueprint", "Sanic", "Quart", "Bottle", "Router"}
+    {"Flask", "FastAPI", "APIRouter", "Blueprint", "Sanic", "Quart", "Bottle", "Router", "Starlette"}
 )
+# These try their routes in order and take the first one that fits. Flask and others sort theirs.
+_FIRST_MATCH_PACKAGES = frozenset({"fastapi", "starlette"})
+_FIRST_MATCH_CONSTRUCTORS = frozenset({"FastAPI", "APIRouter", "Starlette", "Router"})
 _KNOWN_ROUTER_NAMES = frozenset({"app", "router", "bp", "blueprint", "api"})
 _HTTP_DECORATOR_METHODS = frozenset({"get", "post", "put", "delete", "patch", "options", "head", "route"})
+# FastAPI keywords that describe the operation or its response. They do not
+# change which request matches the route, so duplicates still count.
+_IGNORED_ROUTE_KEYWORDS = frozenset(
+    {
+        "tags",
+        "response_model",
+        "status_code",
+        "summary",
+        "description",
+        "name",
+        "dependencies",
+        "deprecated",
+        "include_in_schema",
+    }
+)
 
 
 def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str] | None:
     """Return normalized HTTP methods for a route decorator, or None if uncomparable."""
     import ast
 
+    methods: frozenset[str] | None = None
     for kw in keywords:
+        if kw.arg in _IGNORED_ROUTE_KEYWORDS:
+            continue
         if kw.arg != "methods":
+            # Anything else (Flask host/subdomain/defaults/websocket, an
+            # unknown keyword, **kwargs) may change matching: stay silent.
             return None
         if not isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
             return None
@@ -136,7 +159,11 @@ def _extract_route_methods(method: str, keywords: list[object]) -> frozenset[str
             if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
                 return None
             items.append(elt.value.upper())
-        return frozenset(items) if items else None
+        if not items:
+            return None
+        methods = frozenset(items)
+    if methods is not None:
+        return methods
     if method == "route":
         return frozenset({"GET"})
     return frozenset({method.upper()})
@@ -156,14 +183,78 @@ def _assigned_router_kind(node: object) -> str | None:
     return None
 
 
+def _takes_first_match(m: Module, node: object) -> bool:
+    """Whether `node` creates a FastAPI or Starlette router, going by the imports of `m`."""
+    if not isinstance(node, ast.Call) or any(kw.arg in (None, "route_class") for kw in node.keywords):
+        return False  # a custom route class can match in its own way
+    base, _, name = ast.unparse(node.func).rpartition(".")
+    for imp in m.imports:
+        if imp.module.split(".")[0] not in _FIRST_MATCH_PACKAGES:
+            continue
+        if base:
+            if name in _FIRST_MATCH_CONSTRUCTORS and base in (imp.alias, imp.module):
+                return True
+        elif name == imp.alias and imp.name in _FIRST_MATCH_CONSTRUCTORS:
+            return True
+    return False
+
+
+_PATH_PARAM_RE = re.compile(r"\{[a-zA-Z_][a-zA-Z0-9_]*(?::([a-zA-Z_][a-zA-Z0-9_]*))?\}")
+_PART_PARAM_RE = re.compile(r"\{:(\w+)\}")
+# What each parameter type of Starlette matches (starlette.convertors).
+_PARAM_TYPES = {
+    "str": r"[^/]+",
+    "int": r"[0-9]+",
+    "float": r"[0-9]+(\.[0-9]+)?",
+    "uuid": r"[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}",
+    "path": r".*",
+}
+
+
+def _path_parts(path: str) -> list[str]:
+    """The parts of a route path, with `{:type}` for each parameter: its name does not matter."""
+    return _PATH_PARAM_RE.sub(lambda p: f"{{:{p[1] or 'str'}}}", path).split("/")
+
+
+def _part_fits(earlier: str, later: str) -> bool:
+    """Whether the part `earlier` matches everything that the part `later` matches, as far as we can know."""
+    if earlier == later:
+        return True
+    later_types = set(_PART_PARAM_RE.findall(later))
+    if not later_types:
+        # re.split gives text, type, text, type, ..., text
+        pieces = _PART_PARAM_RE.split(earlier)
+        if any(t not in _PARAM_TYPES for t in pieces[1::2]):
+            return False  # a type that the project registered itself
+        regex = "".join(_PARAM_TYPES[p] if i % 2 else re.escape(p) for i, p in enumerate(pieces))
+        return re.fullmatch(regex, later) is not None
+    if earlier == "{:str}":
+        return later_types <= {"str", "int", "float", "uuid"}  # these never match a slash
+    return earlier == "{:float}" and later == "{:int}"
+
+
+def _path_fits(earlier: str, later: str) -> bool:
+    """Whether the route path `earlier` matches every URL that `later` matches."""
+    first, second = _path_parts(earlier), _path_parts(later)
+    if first[-1] == "{:path}":  # takes the rest of the URL, whatever it is
+        first.pop()
+        if len(second) <= len(first):
+            return False
+        second = second[: len(first)]
+    return len(first) == len(second) and all(map(_part_fits, first, second))
+
+
 def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) -> list[Finding]:
-    """Scan one module AST for duplicate route decorators."""
+    """Scan one module AST for duplicate route decorators, and for routes that an earlier one hides."""
     import ast
 
     assert isinstance(tree, ast.Module)
     seen: dict[tuple[tuple[str, ...], str, int, str], list[tuple[frozenset[str], int, str]]] = {}
     obj_gen: dict[tuple[tuple[str, ...], str], int] = {}
     known_routers: dict[tuple[tuple[str, ...], str], bool] = {}
+    first_match: dict[tuple[tuple[str, ...], str], bool] = {}
+    # Every route of an object so far, in order: (methods, path, line, handler).
+    ordered: dict[tuple[tuple[str, ...], str, int], list[tuple[frozenset[str], str, int, str]]] = {}
     yield_findings: list[Finding] = []
 
     def visit_stmts(stmts: list[ast.stmt], scope: tuple[str, ...], in_branch: bool) -> None:
@@ -177,6 +268,7 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
                         obj_gen[key] = obj_gen.get(key, 0) + 1
                         ctor = _assigned_router_kind(val) if val is not None else None
                         known_routers[key] = ctor in _KNOWN_ROUTER_CONSTRUCTORS
+                        first_match[key] = _takes_first_match(m, val)
             elif isinstance(stmt, (ast.If, ast.Try)):
                 if isinstance(stmt, ast.If):
                     visit_stmts(stmt.body, scope, True)
@@ -223,15 +315,57 @@ def _scan_module_duplicate_routes(ctx: CheckContext, m: Module, tree: object) ->
                                             )
                                         )
                                     break
+                            else:
+                                if first_match.get(obj_key):
+                                    earlier = ordered.get((scope, obj, gen), [])
+                                    hidden = _hidden_route(ctx, m, earlier, methods, dec, stmt.name)
+                                    if hidden is not None:
+                                        yield_findings.append(hidden)
                             entries.append((methods, dec.lineno, stmt.name))
+                            route = (methods, dec.args[0].value, dec.lineno, stmt.name)
+                            ordered.setdefault((scope, obj, gen), []).append(route)
                 visit_stmts(stmt.body, (*scope, f"fn:{stmt.name}:{stmt.lineno}"), False)
 
     visit_stmts(tree.body, (), False)
     return yield_findings
 
 
+def _hidden_route(
+    ctx: CheckContext,
+    m: Module,
+    earlier: list[tuple[frozenset[str], str, int, str]],
+    methods: frozenset[str],
+    dec: ast.Call,
+    handler: str,
+) -> Finding | None:
+    """The finding for a route that no request reaches, because one of the `earlier` routes takes them all."""
+    path = dec.args[0].value
+    for first_methods, first_path, first_line, first_handler in earlier:
+        if not (methods <= first_methods and _path_fits(first_path, path)):
+            continue
+        if not (ctx.is_new_line(m, dec.lineno) or ctx.is_new_line(m, first_line)):
+            return None
+        if first_methods <= methods and _path_fits(path, first_path):
+            hint = f"Both match the same requests: use a distinct path or method, or remove `{handler}` or `{first_handler}`."
+        else:
+            hint = (
+                f"Move `{handler}` above `{first_handler}` ({m.path}:{first_line}): the first route that fits is used."
+            )
+        return finding(
+            "WC303",
+            Severity.WARNING,
+            m,
+            dec.lineno,
+            f"route `@{ast.unparse(dec.func)}({path!r})` on `{handler}` is never reached: "
+            f"`{first_path}` on `{first_handler}` (line {first_line}) comes first and takes its requests",
+            hint,
+            f"{m.name}.{handler}",
+        )
+    return None
+
+
 def _duplicate_routes(ctx: CheckContext) -> Iterator[Finding]:
-    """WC303: a new route with the same method and path as another on the same object."""
+    """WC303: a new route that an earlier one on the same object duplicates or hides."""
     import ast
 
     for path in ctx.changes.changed_files:
@@ -427,7 +561,14 @@ def orphan_symbols(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
-_ENV_TEMPLATE_NAMES = (".env.example", ".env.sample", ".env.template")
+_ENV_TEMPLATE_NAMES = (
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    "env.example",
+    ".env.local.example",
+)
 _ENV_DECL_RE = re.compile(r"^\s*(?:#\s*)?(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _SYSTEM_ENV_VARS = frozenset(
     {

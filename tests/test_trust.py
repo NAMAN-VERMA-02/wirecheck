@@ -448,3 +448,90 @@ def test_status_line_reads_the_end_of_a_long_log(tmp_path, monkeypatch):
     log = write_log(tmp_path, edit(), sh("pytest", RED), edit("/repo/b.py"), sh("pytest", GREEN))
     monkeypatch.setattr(trust, "TAIL", log.stat().st_size - 100)  # starts in the middle of a line
     assert trust.status_line({"transcript_path": str(log)}, color=False).startswith("✓")
+
+
+# ------------------------------------------------------------------ json
+def test_render_json_outputs_counts_and_version_without_private_details():
+    stops = [
+        trust.Stop(trust.PASSED, True, "claude-sonnet-4-6", "high", "2026-12-01", "", [])
+        for _ in range(trust.MIN_STOPS)
+    ] + [
+        trust.Stop(trust.NOTHING, False, "claude-opus-4-6", "low", "2026-12-02", "", []),
+    ]
+    raw = trust.render_json(stops, sessions=3, waiting_count=2, skipped=1)
+    data = json.loads(raw)
+
+    assert data["version"] == 1
+    assert data["sessions"] == 3
+    assert data["stops"] == trust.MIN_STOPS + 1
+    assert data["span"] == {"start": "2026-12-01", "end": "2026-12-02"}
+    assert data["counts"] == {
+        trust.PASSED: trust.MIN_STOPS,
+        trust.FAILED: 0,
+        trust.UNCLEAR: 0,
+        trust.RAN: 0,
+        trust.NOTHING: 1,
+    }
+    assert data["waiting_count"] == 2
+    assert data["skipped"] == 1
+    assert data["by_model"] == [
+        {
+            "model": "sonnet-4-6",
+            "effort": "high",
+            "stops": trust.MIN_STOPS,
+            "looked": trust.MIN_STOPS,
+            "passed": trust.MIN_STOPS,
+        }
+    ]
+
+
+def test_render_json_empty_stops():
+    data = json.loads(trust.render_json([], sessions=2, waiting_count=0))
+    assert data["version"] == 1
+    assert data["sessions"] == 2
+    assert data["stops"] == 0
+    assert data["span"] is None
+    assert data["by_model"] == []
+
+
+def test_cli_trust_format_json_excludes_paths_commands_and_messages(tmp_path, monkeypatch, capsys):
+    import re
+    import time
+
+    from wirecheck import cli
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    secret_file = project / "secret_module.py"
+    secret_file.write_text("x = 1\n", encoding="utf-8")
+
+    logs_root = tmp_path / "claude_logs"
+    proj_dir = logs_root / re.sub(r"[^A-Za-z0-9]", "-", str(project))
+    proj_dir.mkdir(parents=True)
+    log_path = proj_dir / "session.jsonl"
+    log_path.write_bytes(
+        b"".join(
+            raw(
+                prompt(),
+                edit("/repo/secret_module.py"),
+                sh("pytest -k secret_command", GREEN),
+                say("private msg", day=time.strftime("%Y-%m-%d", time.gmtime())),
+            )
+        )
+    )
+
+    monkeypatch.setattr(trust, "log_root", lambda: logs_root)
+    monkeypatch.chdir(project)
+
+    rc = cli.main(["trust", "--format", "json"])
+    assert rc == 0
+
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert data["version"] == 1
+    assert data["sessions"] == 1
+    assert data["stops"] == 1
+    assert data["counts"][trust.PASSED] == 1
+    assert "secret_module.py" not in out
+    assert "secret_command" not in out
+    assert "private msg" not in out
