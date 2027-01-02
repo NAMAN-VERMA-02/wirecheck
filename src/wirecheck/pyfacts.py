@@ -1478,6 +1478,32 @@ def property_value(node: FunctionNode) -> str:
     return ""
 
 
+def _returns_self(node: FunctionNode) -> bool:
+    """Whether an undecorated sync method always returns its first parameter directly."""
+    if isinstance(node, ast.AsyncFunctionDef) or node.decorator_list:
+        return False
+    pos = node.args.posonlyargs + node.args.args
+    if not pos or not _always_leaves(node.body):
+        return False
+    me = pos[0].arg
+    returns = []
+    for sub in _walk_own(node.body):
+        if isinstance(sub, ast.Return):
+            returns.append(sub)
+        elif (
+            (isinstance(sub, ast.Name) and sub.id == me and not isinstance(sub.ctx, ast.Load))
+            or (isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub.name == me)
+            or (
+                isinstance(sub, (ast.Import, ast.ImportFrom))
+                and any((a.asname or a.name).split(".")[0] == me for a in sub.names)
+            )
+            or (isinstance(sub, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and sub.name == me)
+            or (isinstance(sub, ast.MatchMapping) and sub.rest == me)
+        ):
+            return False
+    return bool(returns) and all(isinstance(r.value, ast.Name) and r.value.id == me for r in returns)
+
+
 def class_info(node: ast.ClassDef) -> ClassInfo:
     """Collect every member a class visibly defines, and whether that list can be trusted."""
     info = ClassInfo(
@@ -1543,6 +1569,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             elif not is_prop_accessor:
                 # Any non-setter/deleter definition (async property, wrapped property, plain method) drops the type.
                 prop_returns.pop(stmt.name, None)
+            if stmt.name == "__enter__":
+                info.enter_returns_self = _returns_self(stmt)
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
@@ -1550,6 +1578,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                     if isinstance(n, ast.Name):
                         info.class_attrs.add(n.id)
                         prop_returns.pop(n.id, None)
+                        if n.id == "__enter__":
+                            info.enter_returns_self = False
                         if n.id == "__slots__":
                             info.instance_attrs.update(_string_elts(stmt.value))
             # `x = attr.ib()` is a field even without an annotation
@@ -1565,6 +1595,8 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             name = stmt.target.id
             info.class_attrs.add(name)
             prop_returns.pop(name, None)
+            if name == "__enter__":
+                info.enter_returns_self = False
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann in ("ClassVar", "typing.ClassVar"):
                 pass
@@ -1578,21 +1610,31 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
             prop_returns.pop(stmt.name, None)
+            if stmt.name == "__enter__":
+                info.enter_returns_self = False
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for alias in stmt.names:
                 bound_name = (alias.asname or alias.name).split(".")[0]
                 info.class_attrs.add(bound_name)
                 prop_returns.pop(bound_name, None)
+                if bound_name == "__enter__":
+                    info.enter_returns_self = False
         else:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
                     prop_returns.pop(n.id, None)
+                    if n.id == "__enter__":
+                        info.enter_returns_self = False
                 elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
                     prop_returns.pop(n.name, None)
+                    if n.name == "__enter__":
+                        info.enter_returns_self = False
                 elif isinstance(n, ast.ClassDef):
                     prop_returns.pop(n.name, None)
+                    if n.name == "__enter__":
+                        info.enter_returns_self = False
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
@@ -1786,10 +1828,23 @@ def local_types(
             for n in ast.walk(node.target):
                 if isinstance(n, ast.Name):
                     bind(n.id, loop_types.get(id(n), ""))
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            for n in ast.walk(node.optional_vars):
-                if isinstance(n, ast.Name):
-                    bind(n.id, "")
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if item.optional_vars is None:
+                    continue
+                if isinstance(item.optional_vars, ast.Name):
+                    typ = value_type(item.context_expr, param_types)
+                    bind(item.optional_vars.id, f"@enter:{typ}" if typ and not typ.startswith("@enter:") else "")
+                else:
+                    for n in ast.walk(item.optional_vars):
+                        if isinstance(n, ast.Name):
+                            bind(n.id, "")
+        elif isinstance(node, ast.AsyncWith):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    for n in ast.walk(item.optional_vars):
+                        if isinstance(n, ast.Name):
+                            bind(n.id, "")
         elif isinstance(node, ast.NamedExpr):
             bind(node.target.id, constructor_type(node.value))
         elif isinstance(node, (ast.AugAssign,)) and isinstance(node.target, ast.Name):

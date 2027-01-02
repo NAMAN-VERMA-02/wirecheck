@@ -3337,6 +3337,156 @@ def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
     assert not findings_for(repo.check(), "WC105")
 
 
+# WC105: `with Thing() as x:` ----------------------------------------------------------
+def test_wc105_with_as_self_flags_typo(repo):
+    repo.write(
+        {
+            "app/session.py": (
+                "class Session:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n\n"
+                "    def send(self):\n"
+                "        return 1\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\n"
+                "def run():\n"
+                "    with Session() as s:\n"
+                "        s.sendd()\n"
+            ),
+        }
+    )
+    for use_cache in (False, True):
+        (f,) = findings_for(repo.check(use_cache=use_cache), "WC105")
+        assert (f.path, f.line, f.symbol) == ("app/use.py", 6, "app.session.Session.sendd")
+        assert "`send()`" in f.hint
+
+
+def test_wc105_with_as_self_valid_call_silent(repo):
+    repo.write(
+        {
+            "app/session.py": (
+                "class Session:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n\n"
+                "    def send(self):\n"
+                "        return 1\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\n"
+                "def run():\n"
+                "    with Session() as s:\n"
+                "        s.send()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "session_source",
+    [
+        (
+            "class Conn:\n    pass\n\n\n"
+            "class Session:\n"
+            "    def __enter__(self):\n"
+            "        return Conn()\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        (
+            "class Session:\n"
+            "    def __enter__(self):\n"
+            "        if False:\n"
+            "            return self\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        (
+            "from ext import ExternalBase\n\n\n"
+            "class Session(ExternalBase):\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        (
+            "from ext import ExternalMixin\n\n\n"
+            "class Base:\n"
+            "    def __enter__(self):\n"
+            "        return self\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n\n"
+            "class Session(ExternalMixin, Base):\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        (
+            "class Base:\n"
+            "    def __enter__(self):\n"
+            "        return self\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n\n"
+            "class Session(Base):\n"
+            "    def __enter__(self):\n"
+            "        return object()\n\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+    ],
+    ids=["returns-other", "may-fall-through", "external-base", "external-base-before-project-base", "override"],
+)
+def test_wc105_with_as_silent_when_enter_type_unknown(repo, session_source):
+    repo.write(
+        {
+            "app/session.py": session_source,
+            "app/use.py": (
+                "from app.session import Session\n\n\n"
+                "def run():\n"
+                "    with Session() as s:\n"
+                "        s.sendd()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_with_as_inherited_enter_returning_self(repo):
+    repo.write(
+        {
+            "app/base.py": (
+                "class BaseContext:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n"
+            ),
+            "app/session.py": (
+                "from app.base import BaseContext\n\n\n"
+                "class Session(BaseContext):\n"
+                "    def send(self):\n"
+                "        return 1\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\n"
+                "def run():\n"
+                "    with Session() as s:\n"
+                "        s.send()\n"
+                "        s.sendd()\n"
+            ),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert (f.path, f.line, f.symbol) == ("app/use.py", 7, "app.session.Session.sendd")
+    assert "`send()`" in f.hint
+
+
 @pytest.mark.parametrize(
     "export", ['__all__ = ["save_all"]', '__all__ = ("save_all",)', '__all__ = []\n__all__ += ["save_all"]']
 )
