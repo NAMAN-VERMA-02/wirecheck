@@ -175,9 +175,7 @@ def test_read_logs_filters_by_days(tmp_path):
     os.utime(tmp_path / "old_mtime.jsonl", (old_ts, old_ts))
 
     (tmp_path / "old_content.jsonl").write_bytes(b"\n".join(session(edit(), day=old_day)))
-    (tmp_path / "mixed.jsonl").write_bytes(
-        b"\n".join(session(edit(), day=old_day) + session(edit(), day=today))
-    )
+    (tmp_path / "mixed.jsonl").write_bytes(b"\n".join(session(edit(), day=old_day) + session(edit(), day=today)))
 
     all_days, all_sessions, _ = trend.read_logs(tmp_path)
     assert (all_sessions, trend._total(all_days.values())["stops"]) == (3, 4)
