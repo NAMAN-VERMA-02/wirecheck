@@ -3679,6 +3679,46 @@ def test_wc202_function_value_swaps(tmp_path, before, after, caller, expected):
             "def LIMIT():\n    return 5\n",
             "from app.limits import LIMIT\ntry:\n    x = LIMIT + 1\nexcept TypeError:\n    x = 0\n",
         ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT\nx = LIMIT() if callable(LIMIT) else LIMIT\n",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "LIMIT = 5\n",
+            "from app.limits import LIMIT\ntry:\n    x = LIMIT()\nexcept TypeError:\n    x = LIMIT\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ntry:\n    x = LIMIT + 1\nexcept (TypeError, ValueError):\n    x = 1\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "import pytest\nfrom app.limits import LIMIT\nwith pytest.raises(TypeError):\n    LIMIT + 1\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\nx = [LIMIT + 1 for LIMIT in range(3)]\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "def LIMIT():\n    return 5\n",
+            "from app.limits import LIMIT\ns = 'limit: %s' % LIMIT\n",
+        ),
+        (
+            "LIMIT = 5\n",
+            "if True:\n    def LIMIT():\n        return 5\nelse:\n    LIMIT = 5\n",
+            "from app.limits import LIMIT\nx = LIMIT + 1\n",
+        ),
+        (
+            "def LIMIT():\n    return 5\n",
+            "if True:\n    def LIMIT():\n        return 5\nelse:\n    LIMIT = 5\n",
+            "from app.limits import LIMIT\nx = LIMIT()\n",
+        ),
     ],
     ids=[
         "replaced-with-lambda",
@@ -3689,6 +3729,14 @@ def test_wc202_function_value_swaps(tmp_path, before, after, caller, expected):
         "passed-as-argument",
         "shadowed-param",
         "caught-type-error",
+        "callable-guard",
+        "call-caught-type-error",
+        "tuple-except-type-error",
+        "pytest-raises-type-error",
+        "comprehension-shadowing",
+        "percent-format-string",
+        "conditional-branch-value-to-func",
+        "conditional-branch-func-to-value",
     ],
 )
 def test_wc202_function_value_swap_near_misses_stay_silent(tmp_path, before, after, caller):

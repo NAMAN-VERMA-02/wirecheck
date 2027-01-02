@@ -1917,9 +1917,123 @@ def _plain_literal_bindings(source: str | None) -> set[str]:
     return {name for name, is_lit in literals.items() if is_lit and counts[name] == 1}
 
 
+def _handlers_catch_type_error(handlers: list[ast.ExceptHandler]) -> bool:
+    """True when any handler catches TypeError, Exception, or BaseException (single or tuple)."""
+    caught = {"TypeError", "Exception", "BaseException"}
+    for h in handlers:
+        t = h.type
+        if isinstance(t, ast.Name) and t.id in caught:
+            return True
+        if isinstance(t, ast.Tuple) and any(isinstance(elt, ast.Name) and elt.id in caught for elt in t.elts):
+            return True
+    return False
+
+
+def _with_expects_type_error(items: list[ast.withitem]) -> bool:
+    """True for `with pytest.raises(TypeError)` / `assertRaises(TypeError)` style guards."""
+    caught = {"TypeError", "Exception", "BaseException"}
+    for item in items:
+        expr = item.context_expr
+        if not isinstance(expr, ast.Call):
+            continue
+        name = _dotted(expr.func) or ""
+        if name.rsplit(".", 1)[-1] not in {"raises", "assertRaises", "assertRaisesRegex"}:
+            continue
+        for arg in expr.args[:1]:
+            if isinstance(arg, ast.Name) and arg.id in caught:
+                return True
+            if isinstance(arg, ast.Tuple) and any(isinstance(e, ast.Name) and e.id in caught for e in arg.elts):
+                return True
+    return False
+
+
+def _callable_guard_name(test: ast.expr) -> str | None:
+    """Return dotted callee name when `test` is `callable(X)`."""
+    if (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name)
+        and test.func.id == "callable"
+        and len(test.args) == 1
+    ):
+        return _dotted(test.args[0])
+    return None
+
+
+def _guarded_call_lines(source: str | None) -> set[tuple[int, str]]:
+    """Call `(line, callee)` guarded by `callable(callee)` or `try ... except TypeError`."""
+    if source is None:
+        return set()
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except SyntaxError:
+        return set()
+    guarded: set[tuple[int, str]] = set()
+
+    def walk(node: ast.AST, in_try: bool, callable_ok: frozenset[str]) -> None:
+        if isinstance(node, (ast.Try, ast.TryStar)) and _handlers_catch_type_error(node.handlers):
+            for stmt in node.body:
+                walk(stmt, True, callable_ok)
+            for other in (*node.handlers, *node.orelse, *node.finalbody):
+                walk(other, in_try, callable_ok)
+            return
+        if isinstance(node, ast.IfExp):
+            guard = _callable_guard_name(node.test)
+            walk(node.test, in_try, callable_ok)
+            walk(node.body, in_try, callable_ok | ({guard} if guard else frozenset()))
+            walk(node.orelse, in_try, callable_ok)
+            return
+        if isinstance(node, ast.If):
+            guard = _callable_guard_name(node.test)
+            walk(node.test, in_try, callable_ok)
+            for stmt in node.body:
+                walk(stmt, in_try, callable_ok | ({guard} if guard else frozenset()))
+            for stmt in node.orelse:
+                walk(stmt, in_try, callable_ok)
+            return
+        if isinstance(node, ast.Call):
+            callee = _dotted(node.func)
+            if callee and (in_try or callee in callable_ok):
+                guarded.add((node.lineno, callee))
+        for child in ast.iter_child_nodes(node):
+            walk(child, in_try, callable_ok)
+
+    walk(tree, False, frozenset())
+    return guarded
+
+
+def _conditionally_defined_names(source: str | None) -> set[str]:
+    """Top-level names defined inside `if`/`try`/`match` branches where either branch may run."""
+    if source is None:
+        return set()
+    try:
+        tree = ast.parse(source.removeprefix("\ufeff"))
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.If, ast.Try, ast.TryStar, ast.Match)):
+            for sub in ast.walk(stmt):
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(sub.name)
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    names.add(sub.id)
+    return names
+
+
+def _comp_target_names(target: ast.AST) -> set[str]:
+    return {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)}
+
+
 def _non_call_value_use(node: ast.AST, parent: ast.AST | None) -> str | None:
     """Short label when `node` is used as a value that fails or breaks for a function."""
     if isinstance(parent, ast.BinOp) and (parent.left is node or parent.right is node):
+        if (
+            isinstance(parent.op, ast.Mod)
+            and parent.right is node
+            and isinstance(parent.left, ast.Constant)
+            and isinstance(parent.left.value, str)
+        ):
+            return None
         return "arithmetic/binary operator"
     if isinstance(parent, ast.UnaryOp) and parent.operand is node and not isinstance(parent.op, ast.Not):
         return "unary operator"
@@ -1951,13 +2065,33 @@ def _visit_value_uses(
     reported: set[tuple[int, str]],
 ) -> Iterator[Finding]:
     idx = ctx.index
-    if isinstance(node, (ast.Try, ast.TryStar)) and any(
-        isinstance(h.type, ast.Name) and h.type.id in {"TypeError", "Exception", "BaseException"} for h in node.handlers
-    ):
+    if isinstance(node, (ast.Try, ast.TryStar)) and _handlers_catch_type_error(node.handlers):
         for stmt in node.body:
             yield from _visit_value_uses(ctx, m, stmt, node, local_bound, True, to_func, names, reported)
         for other in (*node.handlers, *node.orelse, *node.finalbody):
             yield from _visit_value_uses(ctx, m, other, node, local_bound, tried, to_func, names, reported)
+        return
+
+    if isinstance(node, (ast.With, ast.AsyncWith)) and _with_expects_type_error(node.items):
+        for item in node.items:
+            yield from _visit_value_uses(ctx, m, item, node, local_bound, tried, to_func, names, reported)
+        for stmt in node.body:
+            yield from _visit_value_uses(ctx, m, stmt, node, local_bound, True, to_func, names, reported)
+        return
+
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        comp_bound = set(local_bound)
+        for gen in node.generators:
+            yield from _visit_value_uses(ctx, m, gen.iter, gen, frozenset(comp_bound), tried, to_func, names, reported)
+            comp_bound |= _comp_target_names(gen.target)
+            for cond in gen.ifs:
+                yield from _visit_value_uses(ctx, m, cond, gen, frozenset(comp_bound), tried, to_func, names, reported)
+        frozen = frozenset(comp_bound)
+        if isinstance(node, ast.DictComp):
+            yield from _visit_value_uses(ctx, m, node.key, node, frozen, tried, to_func, names, reported)
+            yield from _visit_value_uses(ctx, m, node.value, node, frozen, tried, to_func, names, reported)
+        else:
+            yield from _visit_value_uses(ctx, m, node.elt, node, frozen, tried, to_func, names, reported)
         return
 
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -2025,8 +2159,10 @@ def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
             continue
         new_literals: set[str] | None = None
         old_literals: set[str] | None = None
+        new_source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        conditional = _conditionally_defined_names(new_source)
         for qual, sym in m.symbols.items():
-            if "." in qual or sym.name in idx.foreign_attr_stores:
+            if "." in qual or sym.name in idx.foreign_attr_stores or sym.name in conditional:
                 continue
             old = base.symbols.get(qual)
             if old is None:
@@ -2039,7 +2175,7 @@ def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
                 and sym.name not in m.module_lambdas
             ):
                 if new_literals is None:
-                    new_literals = _plain_literal_bindings(_read_text(ctx, m.path, encoding="utf-8-sig"))
+                    new_literals = _plain_literal_bindings(new_source)
                 if sym.name in new_literals:
                     to_value[fq] = sym
             elif old.kind in ("constant", "variable") and sym.kind == "function" and not sym.decorators:
@@ -2052,11 +2188,16 @@ def _function_value_swaps(ctx: CheckContext) -> Iterator[Finding]:
         for m in idx.every_module():
             if m.language != "python" or m.parse_error or m.has_star_import:
                 continue
+            guarded: set[tuple[int, str]] | None = None
             for nc in m.name_calls:
                 if nc.call.expects_error or ctx.is_new_line(m, nc.call.line):
                     continue
                 ref = idx.resolve_dotted(m, nc.callee)
                 if ref is not None and ref.fq in to_value:
+                    if guarded is None:
+                        guarded = _guarded_call_lines(_read_text(ctx, m.path, encoding="utf-8-sig"))
+                    if (nc.call.line, nc.callee) in guarded:
+                        continue
                     sym = to_value[ref.fq]
                     yield finding(
                         "WC202",
