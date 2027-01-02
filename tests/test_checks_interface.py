@@ -1125,6 +1125,49 @@ def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
     assert findings_for(repo.check(), "WC201") == []
 
 
+@pytest.mark.parametrize(
+    ("stmt", "expected"),
+    [
+        ('raise "the cart is empty"', "'the cart is empty'"),
+        ('raise f"bad {x}"', "f'bad {x}'"),
+        ("raise 42", "42"),
+        ('raise b"err"', "b'err'"),
+        ("raise None", "None"),
+        ("raise True", "True"),
+    ],
+)
+def test_wc201_raise_literal(repo, stmt, expected):
+    repo.write({"app/m.py": f"def f(x):\n    {stmt}\n"})
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("app/m.py", 2, "raise")
+    assert f"`raise` uses literal `{expected}`" in hit.message
+    assert "BaseException" in hit.hint
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "try:\n        x()\n    except ValueError:\n        raise",
+        'raise ValueError("msg")',
+        'raise ValueError("msg") from None',
+        "raise err",
+        "raise make_err()",
+        "class CustomError(Exception):\n        pass\n    raise CustomError",
+    ],
+    ids=["bare-reraise", "value-error", "from-none", "variable", "call", "subclass"],
+)
+def test_wc201_raise_literal_near_misses_stay_silent(repo, body):
+    repo.write({"app/m.py": f"def f(x, err, make_err):\n    {body}\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_leaves_an_existing_raise_literal_alone(repo):
+    existing = 'def f():\n    raise "old"\n'
+    repo.write({"app/m.py": existing}).commit()
+    repo.write({"app/m.py": existing + "\nflag = True\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
 # WC202 ------------------------------------------------------------------------------
 _STORE = """\
 from abc import ABC as AbstractBase, abstractmethod as abstract
@@ -3312,3 +3355,82 @@ def test_wc202_generator_result_used_in_a_way_that_may_work_is_silent(tmp_path, 
 )
 def test_wc202_unclear_or_unchanged_generator_is_silent(tmp_path, before, after):
     assert not _generator_findings(tmp_path, "from app.load import load\nlen(load())\n", before, after)
+
+
+def _for_loop_findings(tmp_path, caller: str, defs: str | None = None) -> list:
+    if defs is None:
+        defs = (
+            "async def rows():\n    yield 1\n\n\n"
+            "def load():\n    return [1]\n\n\n"
+            "def pair():\n    return (1, 2)\n\n\n"
+            "def mapping():\n    return {'a': 1}\n\n\n"
+            "def text():\n    return 'abc'\n"
+        )
+    r = Repo(tmp_path / "for-loops")
+    r.write({"app/__init__.py": "", "app/data.py": defs, "app/use.py": ""})
+    r.commit("base")
+    r.write({"app/use.py": caller})
+    return findings_for(r.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    ("caller", "expected"),
+    [
+        ("from app.data import rows\nasync def f():\n    for r in rows():\n        print(r)\n", "async for"),
+        ("from app.data import rows\nasync def f():\n    return [r for r in rows()]\n", "async for"),
+        ("from app.data import load\nasync def f():\n    async for x in load():\n        print(x)\n", "use `for`"),
+        ("from app.data import pair\nasync def f():\n    return [x async for x in pair()]\n", "use `for`"),
+        (
+            "from app.data import mapping\nasync def f():\n    async for k in mapping():\n        print(k)\n",
+            "use `for`",
+        ),
+        ("from app.data import text\nasync def f():\n    async for ch in text():\n        print(ch)\n", "use `for`"),
+    ],
+)
+def test_wc201_for_and_async_for_mismatch(tmp_path, caller, expected):
+    (f,) = _for_loop_findings(tmp_path, caller)
+    assert f.path == "app/use.py"
+    assert expected in f.message
+    assert "app/data.py:" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("defs", "caller"),
+    [
+        (None, "from app.data import rows\nasync def f():\n    async for r in rows():\n        print(r)\n"),
+        (None, "from app.data import load\nasync def f():\n    for x in load():\n        print(x)\n"),
+        (None, "from app.data import rows\nasync def f():\n    return [r async for r in rows()]\n"),
+        (
+            "def wrap(fn):\n    return fn\n\n\n@wrap\nasync def rows():\n    yield 1\n",
+            "from app.data import rows\nfor r in rows():\n    print(r)\n",
+        ),
+        (
+            "def wrap(fn):\n    return fn\n\n\n@wrap\ndef load():\n    return [1]\n",
+            "from app.data import load\nasync def f():\n    async for x in load():\n        print(x)\n",
+        ),
+        (
+            "def load(src):\n    return src\n",
+            "from app.data import load\nasync def f(src):\n    async for x in load(src):\n        print(x)\n",
+        ),
+        (
+            "async def rows():\n    yield 1\n",
+            "from app.data import rows\ndef f(rows):\n    for r in rows():\n        print(r)\n",
+        ),
+        (
+            "async def rows():\n    yield 1\n",
+            "from app.data import rows\ntry:\n    for r in rows():\n        pass\nexcept TypeError:\n    pass\n",
+        ),
+    ],
+    ids=[
+        "correct-async-for",
+        "correct-for",
+        "correct-async-comp",
+        "decorated-async-gen",
+        "decorated-sync-fn",
+        "unknown-return",
+        "shadowed-param",
+        "caught-type-error",
+    ],
+)
+def test_wc201_for_and_async_for_near_misses_stay_silent(tmp_path, defs, caller):
+    assert not _for_loop_findings(tmp_path, caller, defs)

@@ -1,7 +1,7 @@
 ---
 name: False positive
 about: wirecheck flagged correct code
-labels: false-positive
+labels: bug
 ---
 
 **Rule id** (e.g. WC105):

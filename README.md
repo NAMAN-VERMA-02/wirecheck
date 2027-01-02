@@ -169,7 +169,7 @@ Other claims ("added tests", "created `retry.py`", "no breaking changes") are ch
 | Where | How |
 | --- | --- |
 | **Claude Code, Gemini CLI, Cursor** | `wirecheck install claude`, `gemini` or `cursor`: a fast check after every edit, and a full one before the agent stops, also of what it has committed. Cursor is asked to fix the errors only once. |
-| **Codex and other MCP clients** | `wirecheck mcp`: four tools (check, context, contracts, lookup) |
+| **Codex and other MCP clients** | `wirecheck mcp`: five tools (check, context, contracts, lookup, explain) |
 | **Git** | `wirecheck install git`, or the pre-commit framework (below): checks what you commit |
 | **Pull requests** | the GitHub Action (below): marks the lines and uploads SARIF |
 | **By hand** | `wirecheck check` with common selection and output options such as `--staged`, `--base origin/main`, `--select WC101,WC102`, `--ignore WC304`, or `--format json\|sarif\|github\|gitlab\|junit\|markdown` |
@@ -370,7 +370,7 @@ The brackets take rule ids and names, such as `ignore[unknown-member]`.
 ## 🤝 Contributing
 
 Small, clear issues are waiting: [good first issues](https://github.com/NAMAN-VERMA-02/wirecheck/issues?q=is%3Aissue+state%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee).
-Comment on one and it is yours. [CONTRIBUTING.md](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/CONTRIBUTING.md) has the setup.
+Comment on one and wait until it is assigned to you, then open a pull request. [CONTRIBUTING.md](https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/CONTRIBUTING.md) has the setup.
 
 Did wirecheck flag correct code? [Tell us](https://github.com/NAMAN-VERMA-02/wirecheck/issues/new?template=false_positive.md),
 that helps the most. Anything else you liked or missed: [feedback](https://github.com/NAMAN-VERMA-02/wirecheck/discussions/60).
