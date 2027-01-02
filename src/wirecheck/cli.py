@@ -205,7 +205,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(report.summary_line(result), file=sys.stderr)
     else:
         text = report.render(result, args.format, color=args.format == "text" and _use_color(args, sys.stdout))
-        sys.stdout.write(text)
+        if not (args.quiet and args.format == "text" and not result.findings):
+            sys.stdout.write(text)
     return EXIT_FINDINGS if failed(result, fail_on) else EXIT_OK
 
 
@@ -365,6 +366,9 @@ def cmd_trust(args: argparse.Namespace) -> int:
     print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
     stops, sessions, skipped = trust.read_logs(root, args.days)
     waiting = trust.waiting_here(root, _root(None))
+    if args.format == "json":
+        sys.stdout.write(trust.render_json(stops, sessions, len(waiting), skipped=skipped))
+        return EXIT_OK
     try:
         "█✓".encode(sys.stdout.encoding or "ascii")
         fill = "█"
@@ -383,7 +387,7 @@ def cmd_trend(args: argparse.Namespace) -> int:
     if not root.is_dir():
         raise UsageError(f"no Claude Code logs in {root}; use Claude Code for a while, then come back")
     print("wirecheck: reading your Claude Code logs, on this machine only ...", file=sys.stderr)
-    days, read, skipped = trend.read_logs(root)
+    days, read, skipped = trend.read_logs(root, args.days)
     sys.stdout.write(trend.render(days, read, skipped, color=_use_color(args, sys.stdout)))
     return EXIT_OK
 
@@ -502,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--staged", action="store_true", help="check staged changes (for pre-commit)")
     c.add_argument("--files", nargs="+", metavar="FILE", help="no git: treat these files as entirely new")
     c.add_argument("--format", choices=FORMATS, default="text")
+    c.add_argument("--quiet", "-q", action="store_true", help="print nothing when there are no findings")
     c.add_argument("--output", "-o", metavar="FILE", help="write the report to FILE")
     c.add_argument("--fail-on", choices=FAIL_ON_CHOICES, help="lowest severity that fails (default: config)")
     c.add_argument(
@@ -553,9 +558,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("trust", help='can you trust "done"? answered from your Claude Code logs (the default command)')
     t.add_argument("--days", type=positive_int, default=30, help="how far back to look (default 30)")
+    t.add_argument("--format", choices=("text", "json"), default="text")
     t.set_defaults(func=cmd_trust, color=None)
 
     g = sub.add_parser("trend", help="has your agent changed? its habits by week and model, from the same logs")
+    g.add_argument(
+        "--days",
+        type=positive_int,
+        default=0,
+        help="how far back to look (default: all logs; compares the last 7 days with earlier, so small values leave nothing to compare)",
+    )
     g.set_defaults(func=cmd_trend, color=None)
 
     b = sub.add_parser("statusline", help="run as Claude Code's status line (reads its JSON on stdin)")

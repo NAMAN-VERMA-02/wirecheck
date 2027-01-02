@@ -11,16 +11,23 @@
 - WC101 reports a `mock.patch("app.store.svae")` target that does not exist in the project, also for `mocker.patch`
   (#233).
 - WC105 checks the name after `super()` when the class has exactly one base class, in the project (#247).
+- WC105 reports `cart["total"]` when a project class defines no `__getitem__` (#317).
 - WC202 reports old calls that do not await a function that became async, and calls that still await one that no longer
   is (#236).
 - WC202 reports an old `with` or `async with` on a function or method that lost `@contextmanager` or
   `@asynccontextmanager` and still yields (#327).
 - WC202 reports an old `len(load())` or `load()[0]` on a function or method that became a generator (#326).
+- WC201 and WC202 count the arguments written as `*[...]`, `*(...)` or `**{...}`, so `save(**{"bad": 2})` is checked
+  like `save(bad=2)` (#253).
 - WC203 reports an entry point in `pyproject.toml` whose function the change removes or renames, such as
   `shop = "app.cli:main"` after `main` is deleted (#95).
 - WC403 warns when a new test has the name of another test in the same module or class, so only one of them runs (#107).
+- WC403 reports the tests of a class that `__test__ = False`, or a skip that `setUp`, `setup_method` or `setup_class`
+  always reaches, switches off (#88).
 
 **Fewer false alarms**
+- WC401 leaves an empty method alone when its class name says it is empty on purpose, such as `NullLogger` or
+  `FakeClient`, unless it also has a TODO (#301).
 - Allow implicit `get_config` under `WC104` in `jupyter_*_config.py` and `ipython_config.py` files (#534, closes #299).
 - The claim check and `wirecheck trust` read the test runs of a Claude Code subagent from its own log (#381). They count
   only when nothing else could have changed the files meanwhile; otherwise the answer stays `unknown`.
@@ -35,6 +42,7 @@
 **Catches more**
 - WC303 warns about a FastAPI or Starlette route that is never reached, because one above it takes its requests, such as
   `/users/me` below `/users/{id}` (#619).
+- WC304 also reads `.env.dist`, `env.example` and `.env.local.example` as env templates (#623).
 - WC303 reports a duplicate route even when the decorators carry FastAPI keywords such as `tags` or
   `status_code`, which do not change which request matches (#618).
 - WC201 reports a new call of an `async` function that is never awaited, such as a bare `load()` or

@@ -544,6 +544,46 @@ def test_wc201_method_call_on_typed_receiver(repo):
     assert "(key, default=...)" in f.hint  # self is not shown to the caller
 
 
+@pytest.mark.parametrize(
+    ("call", "problem"),
+    [
+        ("create_user(*[1, 2, 3])", "takes at most 2 positional"),
+        ("create_user(*(1, 2, 3))", "takes at most 2 positional"),
+        ('create_user("a", "b", *["c"])', "takes at most 2 positional"),
+        ("create_user(*[])", "missing required argument `email`"),
+        ('create_user(**{"email": "a", "bad": 2})', "has no parameter `bad`"),
+        ('create_user("a", **{"email": "b"})', "got multiple values for `email`"),
+        ('create_user(*["a"], nmae="x")', "has no parameter `nmae`"),
+        ('Point(**{"x": 1, "z": 2})', "has no field `z`"),
+    ],
+)
+def test_wc201_literal_unpacking_that_cannot_bind(repo, call, problem):
+    repo.write(_append("app/api.py", f"def new():\n    return {call}\n"))
+    (f,) = findings_for(repo.check(), "WC201")
+    assert problem in f.message
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'create_user(*["a", "b"])',
+        'create_user(**{"email": "a", "active": False})',
+        'create_user(**{"email": "a", "email": "b"})',
+        'create_user(*["a"], **{})',
+        "create_user(*[1, 2, 3, *args])",
+        "create_user(*[*args], *[1, 2, 3])",
+        'create_user(**{"bad": 2, **opts})',
+        'create_user(**{"bad": 2, args: 1})',
+        'create_user(**{"bad": 2, 3: 1})',
+        'create_user(**{"bad": 2}, **opts)',
+        "create_user(*{1, 2, 3})",
+    ],
+)
+def test_wc201_silent_for_literal_unpacking_that_may_bind(repo, call):
+    repo.write(_append("app/api.py", f"def new(args, opts):\n    return {call}\n"))
+    assert not findings_for(repo.check(), "WC201")
+
+
 def test_wc201_keyword_typo_gets_suggestion(repo):
     repo.write(_append("app/api.py", "def again():\n    return create_user('a', nmae='x')\n"))
     (f,) = findings_for(repo.check(), "WC201")
