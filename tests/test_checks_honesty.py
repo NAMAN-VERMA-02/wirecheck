@@ -2321,6 +2321,8 @@ def _workflow(step: str) -> dict:
         "      - run: pytest || true",
         "      - run: pytest || exit 0",
         "      - run: pytest ; true",
+        "      - run: pytest; exit 0",
+        '      - run: pytest || echo "some tests failed"',
         "      - run: python -m pytest -q || :",
         "      - run: |\n          ruff check .\n          pytest -q || true",
         "      - run: pytest\n        continue-on-error: true",
@@ -2340,6 +2342,9 @@ def test_wc403_masked_test_step_is_reported(repo, step):
     [
         "      - run: pytest",
         "      - run: pytest -q && echo done",
+        '      - run: pytest || echo "some tests failed"; exit 1',
+        "      - run: pytest; exit 1",
+        '      - run: pytest || echo "failed=1" >> $GITHUB_OUTPUT',  # a later step can read it
         "      - run: ruff check . || true",
         "      - run: docker rm -f test-db || true",
         "      - run: pkill -f pytest || true",

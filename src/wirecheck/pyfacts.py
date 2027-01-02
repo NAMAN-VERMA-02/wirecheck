@@ -282,6 +282,60 @@ def annotation_type(node: ast.expr | None) -> str:
     return ""
 
 
+# `x: list[Cart]` says that a `for` loop over `x` gives carts. A `dict` gives its keys, so it is not here.
+_BUILTIN_CONTAINERS = ("list", "set", "tuple")
+_TYPING_CONTAINERS = {
+    "typing": ("List", "Set", "Tuple", "Iterable", "Sequence"),
+    "collections.abc": ("Iterable", "Sequence"),
+}
+
+
+def item_containers(tree: ast.Module, shadowed: set[str]) -> set[str]:
+    """How this module writes the containers of `item_type`. A project's own `Sequence` is not one."""
+    found = set(_BUILTIN_CONTAINERS) - shadowed
+    other: set[str] = set()  # names that something else binds
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            members = _TYPING_CONTAINERS.get(node.module or "", ()) if not node.level else ()
+            for alias in node.names:
+                (found if alias.name in members else other).add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _TYPING_CONTAINERS:
+                    prefix = alias.asname or alias.name
+                    found |= {f"{prefix}.{member}" for member in _TYPING_CONTAINERS[alias.name]}
+        elif isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            other.add(node.name)
+    return found - other
+
+
+def _pattern_and_handler_names(node: ast.AST) -> str | None:
+    """A name that is bound without an `ast.Name` node: by a `match` pattern or by `except ... as`."""
+    if isinstance(node, ast.MatchAs | ast.MatchStar | ast.ExceptHandler):
+        return node.name
+    return node.rest if isinstance(node, ast.MatchMapping) else None
+
+
+def item_type(node: ast.expr | None, containers: set[str]) -> str:
+    """The class of every item of an annotated container, or "" when it is not one known class."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return item_type(ast.parse(node.value, mode="eval").body, containers)
+        except SyntaxError:
+            return ""
+    if not isinstance(node, ast.Subscript) or dotted(node.value) not in containers:
+        return ""
+    inner = node.slice
+    if dotted(node.value).rsplit(".", 1)[-1].lower() == "tuple":
+        # Only `tuple[X, ...]` has one item type. `tuple[X]` and `tuple[X, Y]` stay unknown.
+        if not (isinstance(inner, ast.Tuple) and len(inner.elts) == 2):
+            return ""
+        inner, rest = inner.elts
+        if not (isinstance(rest, ast.Constant) and rest.value is Ellipsis):
+            return ""
+    return annotation_type(inner)
+
+
 def constructor_type(value: ast.expr | None) -> str:
     """`Foo(...)` or `pkg.Foo(...)` → "Foo"/"pkg.Foo" when it looks like a class call.
 
@@ -524,6 +578,55 @@ def returns_only_none(node: FunctionNode) -> bool:
         for sub in _walk_own(node.body)
         if isinstance(sub, ast.Return)
     )
+
+
+_EXIT_NAMES = ("exit", "_exit", "abort", "fail", "die")
+
+
+def _always_leaves(body: list[ast.stmt]) -> bool:
+    """No way through `body` reaches its end: each one returns, raises or loops for ever."""
+    match body[-1] if body else None:
+        case ast.Return() | ast.Raise():
+            return True
+        case ast.If(body=then, orelse=other):
+            return _always_leaves(then) and _always_leaves(other)
+        case ast.Try(body=tried, handlers=handlers, orelse=other, finalbody=final):
+            if final and _always_leaves(final):
+                return True
+            return _always_leaves(other or tried) and all(_always_leaves(h.body) for h in handlers)
+        case ast.Match(cases=cases):
+            last = cases[-1]
+            complete = isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None and last.guard is None
+            return complete and all(_always_leaves(c.body) for c in cases)
+        case ast.While(test=ast.Constant(value=test), body=loop) if test:
+            return not any(isinstance(n, ast.Break) for n in _walk_own(loop))
+    return False
+
+
+def _may_end_the_program(body: list[ast.stmt]) -> bool:
+    """The last step calls something like `sys.exit`, so the function may never give a result."""
+    match body[-1] if body else None:
+        case ast.Expr(value=ast.Call(func=func)):
+            name = dotted(func).rsplit(".", 1)[-1]
+            return name in _EXIT_NAMES or name.lstrip("_").startswith("raise")
+        case ast.If(body=then, orelse=other):
+            return _may_end_the_program(then) or _may_end_the_program(other)
+    return False
+
+
+def return_kind(node: FunctionNode) -> str:
+    """`Symbol.return_kind` of a plain function; async functions, generators and placeholders are ""."""
+    if isinstance(node, ast.AsyncFunctionDef) or stub_kind(node) or is_generator(node):
+        return ""
+    returns = [sub for sub in _walk_own(node.body) if isinstance(sub, ast.Return)]
+    given = [sub.value is not None and not _is_none(sub.value) for sub in returns]
+    if given and all(given):
+        return "value" if _always_leaves(node.body) else ""
+    if any(given) or (not returns and _always_leaves(node.body)) or _may_end_the_program(node.body):
+        return ""
+    if node.returns is not None and dotted(node.returns).rsplit(".", 1)[-1] in ("NoReturn", "Never"):
+        return ""
+    return "none"
 
 
 def none_result_uses(tree: ast.Module) -> dict[int, list[tuple[str, int]]]:
@@ -1621,12 +1724,18 @@ def _collect_self_stores(
                 declared.setdefault(t.attr, set()).add(annotation_type(sub.annotation))
 
 
-def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str = "") -> dict[str, str]:
+def local_types(
+    func: FunctionNode | None,
+    body: list[ast.stmt],
+    self_type: str = "",
+    containers: set[str] = frozenset(),
+    rebound: set[str] = frozenset(),
+) -> dict[str, str]:
     """Receiver types for names bound in one scope. "" marks a name whose type is unknown.
 
-    A name gets a type only when every binding in the scope agrees: an annotation, or
-    an assignment from a class call. Anything else (loops, tuple unpacking, other calls)
-    makes it unknown, so the checks stay silent about it.
+    A name gets a type only when every binding in the scope agrees: an annotation, an
+    assignment from a class call, or a `for` loop over an annotated container. Anything
+    else (other loops, tuple unpacking, other calls) makes it unknown, so the checks stay silent about it.
     """
     seen: dict[str, set[str]] = {}
 
@@ -1634,6 +1743,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         seen.setdefault(name, set()).add(typ)
 
     param_types: dict[str, str] = {}
+    item_types: dict[str, str] = {}  # name of an annotated container -> class of its items
     if func is not None:
         params = func.args.posonlyargs + func.args.args
         decos = {dotted(d) for d in func.decorator_list}
@@ -1643,9 +1753,24 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
             else:
                 param_types[a.arg] = annotation_type(a.annotation)
                 bind(a.arg, param_types[a.arg])
+                item_types[a.arg] = item_type(a.annotation, containers)
         for extra in (func.args.vararg, func.args.kwarg):
             if extra is not None:
                 bind(extra.arg, "")
+    # A container keeps its item type only when nothing in the scope binds its name again.
+    stores = Counter(n.id for n in _walk_own(body) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load))
+    stores.update(filter(None, map(_pattern_and_handler_names, _walk_own(body))))
+    item_types = {name: typ for name, typ in item_types.items() if not stores[name]}
+    for node in _walk_own(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and stores[node.target.id] == 1:
+            item_types[node.target.id] = item_type(node.annotation, containers)
+    # `global` / `nonlocal` lets another function put a different container under the name.
+    item_types = {name: typ for name, typ in item_types.items() if typ and name not in rebound}
+    loop_types = {
+        id(node.target): item_types.get(node.iter.id, "")
+        for node in _walk_own(body)
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and isinstance(node.iter, ast.Name)
+    }
     for node in _walk_own(body):
         if isinstance(node, ast.Assign):
             # A bare alias (`x = dep`) stays unknown: `dep` may be rebound before it.
@@ -1662,7 +1787,7 @@ def local_types(func: FunctionNode | None, body: list[ast.stmt], self_type: str 
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             for n in ast.walk(node.target):
                 if isinstance(n, ast.Name):
-                    bind(n.id, "")
+                    bind(n.id, loop_types.get(id(n), ""))
         elif isinstance(node, ast.withitem) and node.optional_vars is not None:
             for n in ast.walk(node.optional_vars):
                 if isinstance(n, ast.Name):
@@ -1945,6 +2070,8 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
                 continue
             if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
                 out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+                out.add((recv, "__iter__"))  # and what `for x in y` sees
+                out.add((recv, "__len__"))  # and what `len(x)` sees
             if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
@@ -2419,6 +2546,11 @@ def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
         if create is not None and not (isinstance(create, ast.Constant) and not create.value):
             return None  # create=True or unknown
     target = given.get("target")
+    if setattr_call and isinstance(target, ast.Constant) and isinstance(target.value, str):
+        # `monkeypatch.setattr("app.store.svae", fake)`: the whole dotted name is one string,
+        # like `mock.patch("app.store.svae")`. `raising=False` was handled above.
+        dotted_target = _monkeypatch_target(node)
+        return PatchTarget(dotted_target, target.lineno, is_setattr=True) if dotted_target else None
     if setattr_call or object_call:
         receiver = dotted(target)
         attr = given.get("name" if setattr_call else "attribute")

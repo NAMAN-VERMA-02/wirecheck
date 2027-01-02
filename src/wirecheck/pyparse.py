@@ -481,6 +481,7 @@ class _Collector(ast.NodeVisitor):
         # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
         self.shadowed = shadowed or set()
         self.rebound = rebound or set()
+        self.containers: set[str] = set()  # names that mean a container with one item type
         self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
         self.func_depth = 0
@@ -651,6 +652,9 @@ class _Collector(ast.NodeVisitor):
             previous = self.mod.symbols.get(qual)
             if previous is not None and previous.kind in ("function", "method") and previous.call_result != result:
                 result = ""  # `if ...: async def load() / else: def load()`: either one may be the one that runs
+            kind = pyfacts.return_kind(node)
+            if previous is not None and previous.kind in ("function", "method") and previous.return_kind != kind:
+                kind = ""
 
             self.mod.symbols[qual] = Symbol(
                 name=node.name,
@@ -674,6 +678,7 @@ class _Collector(ast.NodeVisitor):
                 constant_return=constant,
                 property_value=pyfacts.property_value(node) if self.class_stack else "",
                 call_result=result,
+                return_kind=kind,
                 returns_only_none=(qual not in self.mod.symbols and pyfacts.returns_only_none(node)),
                 returns_plain_value=(
                     qual not in self.mod.symbols and not self.type_checking_depth and pyfacts.returns_plain_value(node)
@@ -710,7 +715,7 @@ class _Collector(ast.NodeVisitor):
         self_type = ""
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
-        self.envs.append(pyfacts.local_types(node, node.body, self_type))
+        self.envs.append(pyfacts.local_types(node, node.body, self_type, self.containers, self.rebound))
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
@@ -894,6 +899,7 @@ class _Collector(ast.NodeVisitor):
                 if t.id in self.mod.symbols:
                     self.mod.symbols[t.id].is_generator = False  # `f = wrap(f)`
                     self.mod.symbols[t.id].call_result = ""
+                    self.mod.symbols[t.id].return_kind = ""
                 self.mod.symbols.setdefault(
                     t.id,
                     Symbol(
@@ -1137,6 +1143,16 @@ class _Collector(ast.NodeVisitor):
         else:
             self.visit(node.target)
             self.visit(node.iter)
+        if (
+            isinstance(node, ast.For)  # `async for` needs `__aiter__`, which is a separate question
+            and (typ := self._receiver_type(node.iter))
+            and not self.attr_error_depth
+            and not self.call_error_depth
+            and not self.try_depth
+            and not self._guarded(node.iter, "__iter__")
+            and not self._guarded(node.iter, "__getitem__")
+        ):
+            self.mod.iter_uses.append(MemberAccess(_receiver_text(node.iter) or "?", typ, "__iter__", node.lineno))
         before_body_guards = set(self.guarded_paths)
         for stmt in node.body:
             self.visit(stmt)
@@ -1402,7 +1418,8 @@ class _Collector(ast.NodeVisitor):
             and not self.store_error_depth
             and not self._guarded(node.value, node.attr)
         ):
-            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno))
+            guarded = bool(self.try_depth or self.version_depth or self.type_checking_depth or self.env_depth)
+            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno, guarded))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 
@@ -1491,6 +1508,20 @@ class _Collector(ast.NodeVisitor):
         func = node.func
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "__all__":
             self.mod.dunder_all_partial = True
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "len"
+            and len(node.args) == 1
+            and not node.keywords
+            and "len" not in self.mod.bound_names
+            and not any("len" in env for env in self.envs)
+            and (typ := self._receiver_type(node.args[0]))
+            and not self.attr_error_depth
+            and not self.call_error_depth
+            and not self.try_depth
+            and not self._guarded(node.args[0], "__len__")
+        ):
+            self.mod.len_uses.append(MemberAccess(_receiver_text(node.args[0]) or "?", typ, "__len__", node.lineno))
         site = pyfacts.call_site(node)
         site.result_use = self.result_uses.get(id(node), "")
         site.sequence_use = self.sequence_uses.get(id(node), "")
@@ -1701,10 +1732,11 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
             mod.parse_error_line = exc.lineno or 0
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
+    collector.containers = pyfacts.item_containers(tree, collector.shadowed)
     collector.source_lines = re.split(r"\r\n|\r|\n", source)
     collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
-    collector.envs.append(pyfacts.local_types(None, tree.body))
+    collector.envs.append(pyfacts.local_types(None, tree.body, "", collector.containers, collector.rebound))
     collector.guards.append(pyfacts.guarded_members([n for n in tree.body if not isinstance(n, _SCOPES)]))
     collector._docstring_markers(tree)
     for stmt in tree.body:

@@ -27,6 +27,38 @@ FORMATS = ("text", "json", "sarif", "github", "markdown", "gitlab", "junit")
 JSON_SCHEMA_VERSION = 1
 TOOL_NAME = "wirecheck"
 INFORMATION_URI = "https://github.com/Naman-verma-02/wirecheck"
+RULE_DOCS_BASE_URI = "https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules"
+RULE_DOC_PAGES = frozenset(
+    {
+        "WC100",
+        "WC101",
+        "WC102",
+        "WC103",
+        "WC104",
+        "WC105",
+        "WC201",
+        "WC202",
+        "WC203",
+        "WC301",
+        "WC302",
+        "WC303",
+        "WC304",
+        "WC305",
+        "WC306",
+        "WC307",
+        "WC401",
+        "WC402",
+        "WC403",
+        "WC404",
+        "WC501",
+        "WC502",
+        "WC503",
+        "WC504",
+        "WC505",
+        "WC506",
+        "WC507",
+    }
+)
 SARIF_SCHEMA = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
 
 _SEVERITY_ORDER = (Severity.ERROR, Severity.WARNING, Severity.INFO)
@@ -206,6 +238,12 @@ def _first_sentence(text: str) -> str:
     return text[:200]
 
 
+def rule_help_uri(rule_id: str) -> str | None:
+    if rule_id in RULE_DOC_PAGES:
+        return f"{RULE_DOCS_BASE_URI}/{rule_id}.md"
+    return None
+
+
 def to_sarif_obj(result: Any) -> dict:
     names = rule_names()
     docs = rule_docs()
@@ -223,6 +261,8 @@ def to_sarif_obj(result: Any) -> dict:
             "shortDescription": {"text": _first_sentence(doc) if doc else name.replace("-", " ")},
             "help": {"text": doc or f"{rid} {name}: run `wirecheck explain {rid}` for details."},
         }
+        if help_uri := rule_help_uri(rid):
+            rule["helpUri"] = help_uri
         if doc:
             rule["fullDescription"] = {"text": doc}
         rules.append(rule)

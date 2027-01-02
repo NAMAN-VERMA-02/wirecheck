@@ -116,6 +116,48 @@ def test_wc301_new_function_nobody_calls(repo):
     assert "send_invoice" in f.message and f.severity.value == "warning"
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_wc301_wc305_silent_for_names_used_in_templates(repo, staged):
+    repo.write({"app/core.py": dedent(BASE["app/core.py"]) + "\n\nclass Cart:\n    pass\n"})
+    repo.commit("base cart")
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"])
+            + "\n\ndef format_price(amount):\n    return f'${amount}'\n"
+            + "\n\ndef is_ready():\n    return True\n"
+            + "\n\nclass Cart:\n    def display_label(self):\n        return 'cart'\n",
+            "app/templates/cart.html": "<p>{{ cart.display_label }} {{ format_price(cart.total) }}</p>\n",
+            "app/templates/nested/status.j2": "{% if is_ready() %}ok{% endif %}\n",
+        }
+    )
+    if staged:
+        repo.git("add", "-A")
+        repo.delete("app/templates/cart.html", "app/templates/nested/status.j2")
+    found = [f for f in repo.check(staged=staged).findings if f.rule in ("WC301", "WC305")]
+    assert not found
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        ("app/templates/cart.html", "<p>format_price display_label</p>\n"),
+        ("app/static/cart.html", "<p>{{ format_price(cart.display_label) }}</p>\n"),
+    ],
+)
+def test_wc301_wc305_template_near_misses_still_reported(repo, rel_path, content):
+    repo.write(
+        {
+            "app/core.py": dedent(BASE["app/core.py"])
+            + "\n\ndef format_price(amount):\n    return f'${amount}'\n"
+            + "\n\nclass Cart:\n    def display_label(self):\n        return 'cart'\n",
+            rel_path: content,
+        }
+    )
+    findings = repo.check().findings
+    assert any(f.rule == "WC301" and "format_price" in f.message for f in findings)
+    assert any(f.rule == "WC305" and "display_label" in f.message for f in findings)
+
+
 def test_wc301_only_tests_use_it_is_info(repo):
     repo.write(
         {
@@ -215,6 +257,34 @@ def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
     )
     (finding,) = findings_for(repo.check(), "WC302")
     assert "`unused`" in finding.message
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"alembic/env.py": "VALUE = 1", "alembic/script.py.mako": ""},
+        {"migrations/env.py": "VALUE = 1", "migrations/versions/.gitkeep": ""},
+        {"db/env.py": "import alembic"},
+        {"db/env.py": "from alembic.config import Config"},
+    ],
+)
+def test_wc302_skips_alembic_env(repo, files):
+    repo.write(files)
+    assert not findings_for(repo.check(), "WC302")
+
+
+def test_wc302_still_reports_unused_modules_near_alembic(repo):
+    repo.write(
+        {
+            "config/env.py": "VALUE = 1",
+            "db/env.py": "import alembic_helpers",
+            "db/versions": "",
+            "alembic/script.py.mako": "",
+            "alembic/helper.py": "import alembic",
+        }
+    )
+    reported = {f.path for f in findings_for(repo.check(), "WC302")}
+    assert reported == {"config/env.py", "db/env.py", "alembic/helper.py"}
 
 
 def test_wc302_silent_for_a_pyw_script(repo):
@@ -1068,3 +1138,80 @@ def test_wc302_module_used_by_a_pyw_script_is_wired(tmp_path):
     repo = Repo(tmp_path).write({"app/__init__.py": ""}).commit()
     repo.write({"app/lib.py": "def start():\n    return 1\n", "app/gui.pyw": "from app.lib import start\nstart()\n"})
     assert not findings_for(repo.check(), "WC302")
+
+
+# WC303: the same route in two files ---------------------------------------------------
+
+
+def shop_route(path="/cart", method="get", source="from app.server import app", name="show_cart"):
+    return f"{source}\n\n\n@app.{method}({path!r})\ndef {name}():\n    return {name!r}\n"
+
+
+SHARED_APP = {
+    "app/server.py": "from fastapi import FastAPI\n\napp = FastAPI()\n",
+    "app/cart.py": shop_route(name="cart"),
+}
+
+
+@pytest.mark.parametrize("source", ["from app.server import app", "from .server import app"])
+def test_wc303_duplicate_route_in_another_file(repo, source):
+    repo.write(SHARED_APP).commit("routes")
+    repo.write({"app/shop.py": shop_route(source=source)})
+    (f,) = findings_for(repo.check(), "WC303")
+    assert (f.path, f.line) == ("app/shop.py", 4)
+    for part in ("show_cart", "`cart`", "app/cart.py:4", "app.server", "order of the imports"):
+        assert part in f.message
+
+
+def test_wc303_duplicate_route_in_two_new_files_is_reported_once(repo):
+    repo.write({**SHARED_APP, "app/shop.py": shop_route()})
+    (f,) = findings_for(repo.check(), "WC303")
+    assert f.path == "app/shop.py" and "app/cart.py:4" in f.message
+
+
+def test_wc303_silent_for_root_routes_on_two_routers(repo):
+    module = "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n@router.get('/')\ndef index(): ...\n"
+    repo.write({"app/cart.py": module, "app/shop.py": module})
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_silent_for_routers_imported_from_different_modules(repo):
+    router = "from fastapi import APIRouter\n\napp = APIRouter()\n"
+    repo.write(
+        {
+            "app/cart_router.py": router,
+            "app/shop_router.py": router,
+            "app/cart.py": shop_route(source="from app.cart_router import app"),
+            "app/shop.py": shop_route(source="from app.shop_router import app"),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
+@pytest.mark.parametrize(
+    "shop",
+    [
+        shop_route(path="/basket"),
+        shop_route(method="post"),
+        shop_route() + "\n\napp = None\n",  # the name is something else here
+        shop_route(source="from app.server import app\nfrom fastapi import FastAPI\n\napp = FastAPI()"),
+        "def build():\n    " + shop_route().replace("\n", "\n    "),  # registered only when called
+    ],
+)
+def test_wc303_silent_for_near_misses_across_files(repo, shop):
+    repo.write(SHARED_APP).commit("routes")
+    repo.write({"app/shop.py": shop})
+    assert not findings_for(repo.check(), "WC303")
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        "from app.factory import make\n\napp = make()\n",  # may be a new object or anything else
+        "from fastapi import FastAPI\n\napp = FastAPI()\napp = FastAPI()\n",
+    ],
+)
+def test_wc303_silent_when_the_imported_object_is_not_one_known_router(repo, server):
+    repo.write({**SHARED_APP, "app/server.py": server, "app/factory.py": "def make(): ...\n"})
+    repo.write({"app/shop.py": shop_route()})
+    assert not findings_for(repo.check(), "WC303")
