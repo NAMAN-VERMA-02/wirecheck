@@ -680,6 +680,30 @@ def test_wc102_setuptools_dynamic_dependencies_are_declared(tmp_path, folder, st
     assert f.symbol == "third_fake_pkg"
 
 
+@pytest.mark.parametrize(
+    "import_statement",
+    [
+        "import mathutils",
+        "import nuke",
+        "import FreeCAD",
+        "import qgis.core",
+        "import arcpy",
+        "import sublime",
+        "import vim",
+        "import xbmcgui",
+    ],
+)
+def test_wc102_silent_for_host_supplied_modules(tmp_path, import_statement):
+    repo = _python_project(tmp_path).write({"app/api.py": f"{import_statement}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_reports_near_miss_for_host_supplied_module(tmp_path):
+    repo = _python_project(tmp_path).write({"app/api.py": "import qgis_helper\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "qgis_helper" in f.message
+
+
 def test_wc102_warns_for_dev_dependency_imported_by_application_code(tmp_path):
     repo = (
         Repo(tmp_path)
@@ -1939,3 +1963,39 @@ def test_tox_toml_ignores_replacements_and_unrelated_tables(tmp_path):
     )
     assert "unrelated" not in declared_distributions(tmp_path)
     assert "wrong-shape" not in declared_distributions(tmp_path)
+
+
+def test_django_import_aliases_are_declared(tmp_path, capsys):
+    write(
+        tmp_path,
+        {
+            "requirements.txt": """
+                djangorestframework-simplejwt
+                django-oauth-toolkit
+                django-rest-swagger
+            """,
+            "example.py": """
+                import oauth2_provider
+                import rest_framework_simplejwt
+                import rest_framework_swagger
+                import wirecheck_fake_pkg
+            """,
+        },
+    )
+    cli.main(["check", "--root", str(tmp_path), "--files", "example.py", "--format", "json"])
+    output = json.loads(capsys.readouterr().out)
+    findings = [f for f in output["findings"] if f["rule"] == "WC102"]
+    assert len(findings) == 1 and "wirecheck_fake_pkg" in findings[0]["message"]
+
+
+def test_django_import_alias_with_other_spelling_stays_silent(tmp_path, capsys):
+    write(
+        tmp_path,
+        {
+            "requirements.txt": "Django_OAuth_Toolkit>=2.0\n",
+            "example.py": "from oauth2_provider.models import Application\n",
+        },
+    )
+    cli.main(["check", "--root", str(tmp_path), "--files", "example.py", "--format", "json"])
+    output = json.loads(capsys.readouterr().out)
+    assert not [f for f in output["findings"] if f["rule"] == "WC102"]

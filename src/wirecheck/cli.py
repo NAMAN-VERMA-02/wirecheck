@@ -278,9 +278,14 @@ def cmd_context(args: argparse.Namespace) -> int:
 
 
 def cmd_map(args: argparse.Namespace) -> int:
+    from .engine import _missing_paths
     from .repomap import load_contracts, render_map
 
     root = _root(args.root)
+    if args.focus:
+        missing = _missing_paths(root.resolve(), args.focus, set())
+        if missing:
+            raise UsageError("--focus: no such path: " + ", ".join(missing))
     _load_config(root, warn_unknown=False)
     index, _conv, _cfg = load_contracts(root)
     sys.stdout.write(render_map(index, args.task or "", budget_tokens=args.budget, focus=args.focus or None))
@@ -367,11 +372,16 @@ def _typescript_skip_note() -> str:
     return "TypeScript and JavaScript files were skipped: install wirecheck[typescript] to parse them."
 
 
+# The pages in docs/rules/ are not part of the installed package, so the command links to them.
+_RULE_PAGES = "https://github.com/NAMAN-VERMA-02/wirecheck/blob/main/docs/rules"
+_RULES_WITHOUT_PAGE = frozenset({"WC601", "WC602"})
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     from .report import rule_docs, rule_names
 
     names = rule_names()
-    if args.rule is None or args.list_rules:
+    if not args.rule or args.list_rules:
         from .config import DEFAULT_OFF, DEFAULT_SEVERITY
 
         width = max(map(len, names.values()), default=4)
@@ -386,18 +396,26 @@ def cmd_explain(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     docs = rule_docs()
-    key = args.rule.strip()
-    rid = key.upper()
-    if rid not in names and rid not in docs:
-        by_name = {v: k for k, v in names.items()}
-        rid = by_name.get(key.lower(), rid)
-    if rid not in names and rid not in docs:
-        known = ", ".join(sorted(names)) or "none"
-        raise UsageError(f"unknown rule {args.rule!r}; known rules: {known}")
-    title = f"{rid} {names.get(rid, '')}".strip()
-    print(title)
-    print("-" * len(title))
-    print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+    by_name = {v: k for k, v in names.items()}
+    rids = []
+    for rule in args.rule:  # resolve them all first, so a typo prints nothing but the error
+        key = rule.strip()
+        rid = key.upper()
+        if rid not in names and rid not in docs:
+            rid = by_name.get(key.lower(), rid)
+        if rid not in names and rid not in docs:
+            known = ", ".join(sorted(names)) or "none"
+            raise UsageError(f"unknown rule {rule!r}; known rules: {known}")
+        rids.append(rid)
+    for i, rid in enumerate(rids):
+        if i:
+            print()
+        title = f"{rid} {names.get(rid, '')}".strip()
+        print(title)
+        print("-" * len(title))
+        print(docs.get(rid, "No detailed explanation is available for this rule yet."))
+        if rid in names and rid not in _RULES_WITHOUT_PAGE:
+            print(f"{_RULE_PAGES}/{rid}.md")
     note = _typescript_skip_note()
     if note:
         print()
@@ -606,8 +624,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_root(k)
     k.set_defaults(func=cmd_contracts)
 
-    e = sub.add_parser("explain", help="list rules or explain one, e.g. `wirecheck explain WC105`")
-    e.add_argument("rule", nargs="?", help="rule ID or name (omit to list all rules)")
+    e = sub.add_parser("explain", help="list rules or explain some, e.g. `wirecheck explain WC105 WC201`")
+    e.add_argument("rule", nargs="*", help="rule IDs or names (omit to list all rules)")
     e.add_argument("--list", dest="list_rules", action="store_true", help="list all rules and their defaults")
     e.set_defaults(func=cmd_explain)
 
