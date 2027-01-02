@@ -3675,3 +3675,91 @@ def test_wc201_uncalled_method_that_a_test_patches_is_silent(tmp_path, target):
     repo = Repo(tmp_path).write({"cart.py": _CART}).commit()
     repo.write({"tests/test_cart.py": test})
     assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "fixture_path",
+    ["tests/test_cart.py", "tests/conftest.py", "conftest.py"],
+)
+def test_wc201_fixture_typo(repo, fixture_path):
+    test_path = "tests/test_cart.py"
+    fixture = 'import pytest\n\n@pytest.fixture(name="cart")\ndef make_cart():\n    return 3\n'
+    repo.write({fixture_path: fixture}).commit()
+    prefix = fixture if fixture_path == test_path else ""
+    repo.write({test_path: prefix + "\ndef test_total(crat):\n    assert crat == 3\n"})
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert hit.path == test_path
+    assert "crat" in hit.message
+    assert "cart" in hit.hint
+    assert f"{fixture_path}:4" in hit.hint
+
+
+@pytest.mark.parametrize(
+    "test",
+    [
+        "def test_total(cart):\n    assert cart == 3\n",
+        "def test_total(db):\n    assert db\n",
+        "def test_total(tmp_path):\n    assert tmp_path\n",
+        '@pytest.mark.parametrize("crat", [3])\ndef test_total(crat):\n    assert crat == 3\n',
+        '@patch("app.cart")\ndef test_total(crat):\n    assert crat\n',
+        "@given(crat=integers())\ndef test_total(crat):\n    assert crat\n",
+        "def test_total(crat=3):\n    assert crat\n",
+    ],
+)
+def test_wc201_fixture_near_miss(repo, test):
+    repo.write({"tests/conftest.py": "import pytest\n\n@pytest.fixture\ndef cart():\n    return 3\n"}).commit()
+    repo.write(
+        {
+            "tests/test_cart.py": "import pytest\nfrom unittest.mock import patch\nfrom hypothesis import given\nfrom hypothesis.strategies import integers\n\n"
+            + test
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_fixture_sibling_not_visible(repo):
+    repo.write({"tests/other/conftest.py": "import pytest\n@pytest.fixture\ndef cart():\n    return 3\n"}).commit()
+    repo.write({"tests/test_cart.py": "def test_total(crat):\n    assert crat\n"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_fixture_ambiguous_or_external(repo):
+    repo.write(
+        {
+            "tests/conftest.py": "import pytest\n@pytest.fixture\ndef carts(): ...\n@pytest.fixture\ndef cartz(): ...\n",
+        }
+    ).commit()
+    repo.write({"tests/test_cart.py": "def test_total(cartx):\n    assert cartx\n"})
+    assert not findings_for(repo.check(), "WC201")
+    repo.write(
+        {
+            "tests/conftest.py": 'import pytest\npytest_plugins = ["external"]\n@pytest.fixture\ndef cart(): ...\n',
+            "tests/test_cart.py": "def test_total(crat):\n    assert crat\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_fixture_typo_with_parametrize(repo):
+    repo.write({"tests/conftest.py": "from pytest import fixture as fx\n@fx\ndef cart(): ...\n"}).commit()
+    repo.write(
+        {
+            "tests/test_cart.py": 'import pytest as pt\n@pt.mark.parametrize("value", [3])\ndef test_total(value, crat):\n    assert crat == value\n'
+        }
+    )
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert "`crat`" in hit.message
+    assert "tests/conftest.py:3" in hit.hint
+
+
+def test_wc201_fixture_relative_import_stays_silent(repo):
+    repo.write(
+        {
+            "tests/conftest.py": "import pytest\n@pytest.fixture\ndef cart(): ...\n",
+            "tests/helpers.py": "import pytest\n@pytest.fixture\ndef crat(): ...\n",
+            "tests/__init__.py": "",
+        }
+    ).commit()
+    repo.write({"tests/test_cart.py": "from .helpers import crat\n\ndef test_total(crat):\n    assert crat\n"})
+    assert not findings_for(repo.check(), "WC201")
