@@ -66,6 +66,51 @@ def _append(path: str, text: str) -> dict:
 
 # WC201 ------------------------------------------------------------------------------
 @pytest.mark.parametrize(
+    ("imports", "decorator"),
+    [("import pytest", "pytest.fixture"), ("from pytest import fixture", "fixture(scope='module')")],
+)
+def test_wc201_direct_fixture_call(repo, imports, decorator):
+    repo.write(
+        {
+            "test_cart.py": f"""\
+        {imports}
+
+        @{decorator}
+        def cart():
+            return lambda: 3
+
+        def test_total():
+            assert cart() == 3
+
+        def test_with_fixture(cart):
+            assert cart() == 3
+    """
+        }
+    )
+
+    (hit,) = findings_for(repo.check(), "WC201")
+    assert (hit.path, hit.line, hit.symbol) == ("test_cart.py", 8, "test_cart.cart")
+    assert "fixture" in hit.message
+    assert "test_cart.py:4" in hit.hint
+
+
+def test_wc201_unrelated_fixture_decorator(repo):
+    repo.write(
+        {
+            "test_cart.py": """
+        from other import fixture
+
+        @fixture
+        def cart(): ...
+
+        cart()
+    """
+        }
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
     ("parameters", "arguments", "problem", "signature"),
     [
         ("n", "1, 2", "takes at most 1", "f(n)"),
