@@ -1402,6 +1402,23 @@ def test_wc403_raises_shadowed_builtin_name_stays_silent(repo):
     assert not findings_for(repo.check(), "WC403")
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        ("ValueError, match='empty'", "ValueError", "message = str(e.value)\n    assert 'empty' in message"),
+        ("ValueError, match='empty'", "ValueError", "check_error(e)"),
+        ("ValueError, match='empty'", "ValueError, check=is_empty", "pass"),
+        ("ValueError", "Exception", "assert type(e.value) is ValueError"),
+        ("ValueError", "Exception, match='empty'", "pass"),
+    ],
+)
+def test_wc403_raises_that_checks_the_error_in_another_way_is_silent(repo, before, after, use):
+    test = "import pytest\n\ndef test_a():\n    with pytest.raises({}) as e:\n        parse('x')\n    {}\n"
+    repo.write({"tests/test_a.py": test.format(before, "pass")}).commit()
+    repo.write({"tests/test_a.py": test.format(after, use)})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_skip_moves_out_of_or_into_an_if(repo):
     inside = _charge_with("    if sys.platform == 'win32':\n        pytest.skip('posix only')")
     always = _charge_with("    pytest.skip('posix only')")

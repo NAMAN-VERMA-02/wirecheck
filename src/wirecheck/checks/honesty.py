@@ -1956,7 +1956,7 @@ def _raises_signature(
     has_match = kind == "assertRaisesRegex"
     if kind == "raises":
         for kw in call.keywords:
-            if kw.arg == "match":
+            if kw.arg in ("match", "check") and not has_match:
                 has_match = not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
     if not has_match and bound_var and var_checked:
         has_match = True
@@ -1964,20 +1964,8 @@ def _raises_signature(
 
 
 def _node_checks_exc_var(node: ast.FunctionDef | ast.AsyncFunctionDef, var_name: str) -> bool:
-    """True when the test asserts on `var_name` (or calls `var_name.match(...)`)."""
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Assert):
-            if any(isinstance(n, ast.Name) and n.id == var_name for n in ast.walk(sub.test)):
-                return True
-        elif (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Attribute)
-            and sub.func.attr == "match"
-            and isinstance(sub.func.value, ast.Name)
-            and sub.func.value.id == var_name
-        ):
-            return True
-    return False
+    """True when the test uses the caught error again: an assert, `e.match(...)`, a helper or a variable."""
+    return any(isinstance(n, ast.Name) and n.id == var_name and isinstance(n.ctx, ast.Load) for n in ast.walk(node))
 
 
 def _shadowed_exception_names(tree: ast.Module) -> set[str]:
@@ -2068,6 +2056,8 @@ def _widened_raises(ctx: CheckContext, m: Module, base: Module) -> Iterator[Find
             label = "pytest.raises" if new_kind == "raises" else new_kind
             old_cls = None if old_exc in shadowed else _builtin_exc(old_exc)
             new_cls = None if new_exc in shadowed else _builtin_exc(new_exc)
+            if new_match and not old_match:
+                continue  # a wider class, but now the message or the error itself is checked
             if old_cls is not None and new_cls is not None and old_cls is not new_cls and issubclass(old_cls, new_cls):
                 yield finding(
                     "WC403",
