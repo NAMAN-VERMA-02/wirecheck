@@ -3542,3 +3542,64 @@ def test_wc403_raises_narrowed_or_updated_match_stays_silent(repo):
     repo.write({path: before}).commit()
     repo.write({path: after})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_match_replaced_by_assert_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = "import pytest\ndef test_msg():\n    with pytest.raises(ValueError, match='empty'):\n        int('x')\n"
+    after = (
+        "import pytest\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError) as e:\n"
+        "        int('x')\n"
+        "    assert 'empty' in str(e.value)\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_reordered_blocks_stay_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_two():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "    with pytest.raises(Exception):\n"
+        "        1 / 0\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_two():\n"
+        "    with pytest.raises(Exception):\n"
+        "        1 / 0\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_shadowed_builtin_name_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "class ConnectionError(Exception):\n"
+        "    pass\n"
+        "def test_conn():\n"
+        "    with pytest.raises(ConnectionError):\n"
+        "        raise ConnectionError()\n"
+    )
+    after = (
+        "import pytest\n"
+        "class ConnectionError(Exception):\n"
+        "    pass\n"
+        "def test_conn():\n"
+        "    with pytest.raises(OSError):\n"
+        "        raise OSError()\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")

@@ -1741,7 +1741,9 @@ def _raises_call_kind(call: ast.Call) -> str | None:
     return None
 
 
-def _raises_signature(call: ast.Call) -> tuple[int, str, str, bool] | None:
+def _raises_signature(
+    call: ast.Call, bound_var: str | None = None, var_checked: bool = False
+) -> tuple[int, str, str, bool] | None:
     kind = _raises_call_kind(call)
     if kind is None or not call.args:
         return None
@@ -1753,14 +1755,53 @@ def _raises_signature(call: ast.Call) -> tuple[int, str, str, bool] | None:
         for kw in call.keywords:
             if kw.arg == "match":
                 has_match = not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+    if not has_match and bound_var and var_checked:
+        has_match = True
     return (call.lineno, kind, exc_node.id, has_match)
 
 
-def _extract_test_raises(source: str) -> dict[str, list[tuple[int, str, str, bool]]]:
+def _node_checks_exc_var(node: ast.FunctionDef | ast.AsyncFunctionDef, var_name: str) -> bool:
+    """True when the test asserts on `var_name` (or calls `var_name.match(...)`)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Assert):
+            if any(isinstance(n, ast.Name) and n.id == var_name for n in ast.walk(sub.test)):
+                return True
+        elif (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "match"
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == var_name
+        ):
+            return True
+    return False
+
+
+def _shadowed_exception_names(tree: ast.Module) -> set[str]:
+    """Exception-like names defined or imported in the file (not the Python builtins)."""
+    shadowed: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                shadowed.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "builtins":
+                continue
+            for alias in node.names:
+                if alias.name != "*":
+                    shadowed.add(alias.asname or alias.name)
+    return shadowed
+
+
+def _extract_test_raises(source: str) -> tuple[dict[str, list[tuple[int, str, str, bool]]], set[str]]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return {}
+        return {}, set()
+    shadowed = _shadowed_exception_names(tree)
     result: dict[str, list[tuple[int, str, str, bool]]] = {}
 
     def walk_body(nodes: list[ast.stmt], prefix: str) -> None:
@@ -1769,16 +1810,25 @@ def _extract_test_raises(source: str) -> dict[str, list[tuple[int, str, str, boo
                 walk_body(node.body, f"{prefix}{node.name}.")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qual = f"{prefix}{node.name}"
+                with_vars: dict[int, str] = {}
+                for sub in ast.walk(node):
+                    if isinstance(sub, (ast.With, ast.AsyncWith)):
+                        for item in sub.items:
+                            if isinstance(item.context_expr, ast.Call) and isinstance(item.optional_vars, ast.Name):
+                                with_vars[id(item.context_expr)] = item.optional_vars.id
                 found = []
                 for child in ast.walk(node):
-                    if isinstance(child, ast.Call) and (sig := _raises_signature(child)) is not None:
-                        found.append(sig)
+                    if isinstance(child, ast.Call):
+                        bound_var = with_vars.get(id(child))
+                        checked = bound_var is not None and _node_checks_exc_var(node, bound_var)
+                        if (sig := _raises_signature(child, bound_var, checked)) is not None:
+                            found.append(sig)
                 if found:
                     found.sort(key=lambda item: item[0])
                     result[qual] = found
 
     walk_body(tree.body, "")
-    return result
+    return result, shadowed
 
 
 def _widened_raises(ctx: CheckContext, m: Module, base: Module) -> Iterator[Finding]:
@@ -1787,20 +1837,34 @@ def _widened_raises(ctx: CheckContext, m: Module, base: Module) -> Iterator[Find
     old_src = _read_text(ctx, base.path, base=True)
     if not new_src or not old_src:
         return
-    old_map = _extract_test_raises(old_src)
-    new_map = _extract_test_raises(new_src)
+    old_map, old_shadowed = _extract_test_raises(old_src)
+    new_map, new_shadowed = _extract_test_raises(new_src)
+    shadowed = old_shadowed | new_shadowed
     for qual, old_calls in old_map.items():
         new_calls = new_map.get(qual)
         if not new_calls or len(old_calls) != len(new_calls):
             continue
+        # Remove exact (exc, has_match) pairs first so reordered blocks stay silent.
+        unmatched_old: list[tuple[int, str, str, bool]] = []
+        remaining_new = list(new_calls)
+        for old_item in old_calls:
+            _, _, old_exc, old_match = old_item
+            idx_match = next(
+                (i for i, n in enumerate(remaining_new) if n[2] == old_exc and n[3] == old_match),
+                None,
+            )
+            if idx_match is not None:
+                remaining_new.pop(idx_match)
+            else:
+                unmatched_old.append(old_item)
         for (_, old_kind, old_exc, old_match), (line_no, new_kind, new_exc, new_match) in zip(
-            old_calls, new_calls, strict=True
+            unmatched_old, remaining_new, strict=True
         ):
             if _is_suppressed_wc403(new_src, line_no):
                 continue
             label = "pytest.raises" if new_kind == "raises" else new_kind
-            old_cls = _builtin_exc(old_exc)
-            new_cls = _builtin_exc(new_exc)
+            old_cls = None if old_exc in shadowed else _builtin_exc(old_exc)
+            new_cls = None if new_exc in shadowed else _builtin_exc(new_exc)
             if old_cls is not None and new_cls is not None and old_cls is not new_cls and issubclass(old_cls, new_cls):
                 yield finding(
                     "WC403",
