@@ -258,6 +258,22 @@ def _has_docstring(node: ast.AST) -> bool:
     return ast.get_docstring(node, clean=False) is not None  # type: ignore[arg-type]
 
 
+_ON_PURPOSE_RE = re.compile(
+    r"(?<!not )(?<!not a )\b(intentionally (left )?(empty|blank)|nothing to do|no-op|does nothing)\b", re.IGNORECASE
+)
+
+
+def _says_empty(node: ast.FunctionDef | ast.AsyncFunctionDef, lines: list[str]) -> bool:
+    """A `pass`, `...` or docstring-only body with a docstring or comment that says it is meant to be empty."""
+    if pyfacts.stub_kind(node) not in ("pass", "ellipsis", "docstring"):
+        return False
+    if _ON_PURPOSE_RE.search(ast.get_docstring(node) or ""):
+        return True
+    # From the `def` line, so that a comment above `pass` counts too.
+    comments = (line.partition("#")[2] for line in lines[node.lineno - 1 : node.end_lineno])
+    return any(_ON_PURPOSE_RE.search(comment) for comment in comments)
+
+
 def _ignored_rules(bracket: str | None) -> set[str]:
     """Rule ids for the ids and names in the bracket of an ignore comment. Unknown ones silence nothing."""
     if bracket is None:
@@ -450,6 +466,7 @@ class _Scope:
 class _Collector(ast.NodeVisitor):
     def __init__(self, mod: Module, shadowed: set[str] | None = None, rebound: set[str] | None = None) -> None:
         self.mod = mod
+        self.source_lines: list[str] = []
         # A module that defines its own `list` / `str` / ... and a name some scope declares
         # `global` or `nonlocal`: neither leaves the builtin type of a name certain.
         self.shadowed = shadowed or set()
@@ -515,19 +532,27 @@ class _Collector(ast.NodeVisitor):
                 return env[name]
         return ""
 
-    def _receiver_type(self, node: ast.expr) -> str:
+    def _receiver_type_and_source(self, node: ast.expr) -> tuple[str, str]:
         if isinstance(node, ast.Name):
-            return self._lookup(node.id)
+            return self._lookup(node.id), ""
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owner = self._lookup(node.value.id)
             if owner.startswith("@class:"):
-                info = self.mod.classes.get(owner[7:])
+                owner_name = owner[7:]
+                info = self.mod.classes.get(owner_name)
                 if info is not None:
-                    return info.attr_types.get(node.attr, "")
+                    if node.attr in info.attr_types:
+                        return info.attr_types[node.attr], ""
+                    prop_type = info.property_types.get(node.attr, "")
+                    if prop_type:
+                        return prop_type, f"{owner_name}.{node.attr}"
         # Directly in a method of a top-level class: the classes further in are not indexed.
         if self.func_depth == 1 and len(self.class_stack) == 1 and pyfacts.is_super_call(node):
-            return f"@super:{self.class_stack[0]}"
-        return ""
+            return f"@super:{self.class_stack[0]}", ""
+        return "", ""
+
+    def _receiver_type(self, node: ast.expr) -> str:
+        return self._receiver_type_and_source(node)[0]
 
     def _shadowed_imports(self) -> set[str]:
         """Names bound locally or reassigned at module level, hiding top-level imports."""
@@ -630,6 +655,7 @@ class _Collector(ast.NodeVisitor):
                 arg_count=_arg_count(node),
                 has_docstring=_has_docstring(node),
                 annotated=_is_annotated(node),
+                says_empty=_says_empty(node, self.source_lines),
                 body_hash=digest,
                 body_size=size,
                 params=pyfacts.param_spec(node.args),
@@ -1295,15 +1321,30 @@ class _Collector(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         use = self._value_reads.pop(id(node), None)
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
-            typ = self._receiver_type(node.value)
+            typ, via_prop = self._receiver_type_and_source(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_receiver_text(node.value) or "?", typ, node.attr, node.lineno, value_use=use)
+                    MemberAccess(
+                        _receiver_text(node.value) or "?",
+                        typ,
+                        node.attr,
+                        node.lineno,
+                        value_use=use,
+                        via_property=via_prop,
+                    )
                 )
         elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
-            typ = self._receiver_type(node.value)
+            typ, via_prop = self._receiver_type_and_source(node.value)
             if typ and not self._guarded(node.value, node.attr):
-                self.mod.member_stores.append(MemberAccess(_dotted(node.value) or "?", typ, node.attr, node.lineno))
+                self.mod.member_stores.append(
+                    MemberAccess(
+                        _dotted(node.value) or "?",
+                        typ,
+                        node.attr,
+                        node.lineno,
+                        via_property=via_prop,
+                    )
+                )
         self.mod.referenced_names.add(node.attr)
         if isinstance(node.ctx, (ast.Store, ast.Del)) and not (
             isinstance(node.value, ast.Name) and self._lookup(node.value.id).startswith("@class:")
@@ -1405,11 +1446,18 @@ class _Collector(ast.NodeVisitor):
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
-        if isinstance(func, ast.Attribute) and (typ := self._receiver_type(func.value)):
+        if isinstance(func, ast.Attribute) and (typ := (pair := self._receiver_type_and_source(func.value))[0]):
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):
                 self.mod.member_accesses.append(
-                    MemberAccess(_receiver_text(func.value) or "?", typ, func.attr, node.lineno, site)
+                    MemberAccess(
+                        _receiver_text(func.value) or "?",
+                        typ,
+                        func.attr,
+                        node.lineno,
+                        site,
+                        via_property=pair[1],
+                    )
                 )
         elif isinstance(func, (ast.Name, ast.Attribute)) and (callee := pyfacts.dotted(func)):
             first = node.args[0] if node.args else None
@@ -1601,6 +1649,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         return mod
     collector = _Collector(mod, pyfacts.shadowed_builtin_names(tree), pyfacts.rebound_names(tree))
     collector.containers = pyfacts.item_containers(tree, collector.shadowed)
+    collector.source_lines = re.split(r"\r\n|\r|\n", source)
     collector.result_uses, collector.sequence_uses = pyfacts.result_uses(tree)
     collector.none_uses = pyfacts.none_result_uses(tree)
     collector.envs.append(pyfacts.local_types(None, tree.body, "", collector.containers, collector.rebound))
