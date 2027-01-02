@@ -510,10 +510,63 @@ def _bad_for_loops(ctx: CheckContext) -> Iterator[Finding]:
         yield from _visit_for_loops(ctx, m, tree, frozenset(), False)
 
 
+def _is_fastapi_depends(ctx: CheckContext, m: Module, name: str) -> bool:
+    """`Depends` or `Security` of FastAPI, as `m` imports it."""
+    root, _, attr = name.partition(".")
+    imp = ctx.index._import_binding(m, root)
+    if imp is None or (imp.module or "").split(".")[0] != "fastapi":
+        return False
+    return (attr or imp.name) in ("Depends", "Security") and bool(attr) == (imp.name is None)
+
+
+def _depends_called_functions(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `Depends(get_db())` calls `get_db()` once at import; pass `get_db` itself."""
+    idx = ctx.index
+    for m in ctx.changed_modules():
+        if m.language != "python" or m.path in ctx.notebooks:
+            continue
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or not ("Depends" in source or "Security" in source):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        local = {n.arg for n in ast.walk(tree) if isinstance(n, ast.arg)}
+        local |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args or not isinstance(node.args[0], ast.Call):
+                continue
+            outer, inner = dotted(node.func), dotted(node.args[0].func)
+            if not inner or not ctx.is_new_line(m, node.lineno) or not _is_fastapi_depends(ctx, m, outer):
+                continue
+            if inner.split(".")[0] in local:
+                continue  # may be another object than the function of that name
+            # A call that gives something callable is right, such as `require_role("admin")`, a class with
+            # `__call__` or anything from a package. Only a plain value or a generator never is.
+            ref = idx.resolve_dotted(m, inner)
+            mod = idx.modules.get(ref.module) if ref is not None and ref.kind == "function" else None
+            sym = mod.symbols.get(ref.qual) if mod is not None and ref is not None else None
+            if sym is None or sym.decorators or sym.name in idx.foreign_attr_stores:
+                continue
+            if not (sym.returns_only_none or sym.returns_plain_value or sym.is_generator):
+                continue
+            yield finding(
+                "WC201",
+                Severity.ERROR,
+                m,
+                node.lineno,
+                f"`{outer}({inner}())` calls `{inner}()` once at import; pass `{inner}` itself",
+                f"FastAPI calls the dependency itself per request. Write `{outer}({inner})`.",
+                inner,
+            )
+
+
 def bad_calls(ctx: CheckContext) -> Iterator[Finding]:
     """WC201: calls to modules, calls with incompatible arguments, `await` on a plain function,
     or `for`/`async for` on the wrong kind of function."""
     yield from _none_result_misuses(ctx)
+    yield from _depends_called_functions(ctx)
     yield from _unawaited_calls(ctx)
     yield from methods_without_self(ctx)
     yield from _bad_for_loops(ctx)
