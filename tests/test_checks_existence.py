@@ -3087,3 +3087,27 @@ def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
         }
     )
     assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["list[int]", "dict[str, int]", "set[int]", "tuple[int, ...]"],
+)
+def test_wc105_builtin_generic_parameter(repo, annotation):
+    repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.push(1)\n")})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "rows.push" in f.message
+
+
+@pytest.mark.parametrize(
+    "annotation, method",
+    [
+        ("list[int]", "append"),
+        ("dict[str, int]", "get"),
+        ("set[int]", "add"),
+        ("tuple[int, ...]", "count"),
+    ],
+)
+def test_wc105_builtin_generic_parameter_valid_method(repo, annotation, method):
+    repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.{method}(1)\n")})
+    assert not findings_for(repo.check(), "WC105")
