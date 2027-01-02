@@ -763,6 +763,31 @@ def test_wc402_give_up_phrases(repo):
     assert len(found) == 2 and all(f.severity.value == "warning" for f in found)
 
 
+def test_wc402_elided_code_markers_reported_and_near_miss_silent(repo):
+    repo.write(
+        _pay(
+            """
+            def refund(order):
+                # ... rest of the function
+                return order
+
+            def cancel(order):
+                # remaining methods omitted
+                return order
+
+            def ship(order):
+                # [Previous code remains the same]
+                return order
+
+            def notify(order):
+                # the remaining methods are in base.py
+                return order
+            """
+        )
+    )
+    assert len(findings_for(repo.check(), "WC402")) == 3
+
+
 def test_wc402_bare_todo_is_info_and_old_markers_are_ignored(repo):
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"])}).commit("note")
     repo.write({"app/pay.py": "# TODO: old note\n" + dedent(BASE["app/pay.py"]) + "\n# TODO: add currency\n"})
