@@ -2484,6 +2484,19 @@ def _verify_format(claim: Claim, runs: list[CheckRun] | None) -> Verdict:
     return Verdict(claim, "unbacked", f"`{claim.target}` did not run cleanly after the last edit")
 
 
+def _says_file_is_new(claim: Claim) -> bool:
+    """ "Created `x.py`" or "Added the file `x.py`", but not "Added `x.py` to the list" or "Created `x.py` tests"."""
+    return bool(
+        re.search(
+            r"\b(?:created?\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:file\s+)?"
+            r"|add(?:ed)?\s+(?:an?\s+|the\s+)?(?:new\s+)?file\s+)"
+            rf"[`'\"]?{re.escape(claim.target)}[`'\"]?(?!\s+(?!(?:and|as|with|from|for|by|in|to|that|which|so)\b)\w)",
+            claim.text,
+            re.IGNORECASE,
+        )
+    )
+
+
 def verify(claim: Claim, ev: Evidence) -> Verdict:
     files = ev.files
     if claim.kind == "coverage":
@@ -2576,21 +2589,22 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
                 return Verdict(claim, "backed", gone[0].old_path or gone[0].path)
             if hit:
                 return Verdict(claim, "unbacked", f"`{hit[0].path}` is changed but not removed")
-        elif claim.verb == "add":
+        elif claim.verb == "add" and _says_file_is_new(claim):
             added = [f for f in hit if f.status == "added"]
             if added:
                 return Verdict(claim, "backed", added[0].path)
             if ev.truncated:
                 return Verdict(claim, "unknown", "some patches are missing")
             if hit:
+                if any(f.status == "renamed" for f in hit):
+                    # git calls a new file a rename when it looks like one that was deleted.
+                    return Verdict(claim, "unknown", f"git reports `{hit[0].path}` as renamed")
                 if any(f.overwritten for f in hit):
                     return Verdict(
                         claim, "unknown", f"`{hit[0].path}` was overwritten; whether it existed before is unknown"
                     )
                 if hit[0].status == "removed":
                     return Verdict(claim, "unbacked", f"`{hit[0].path}` is removed, not added")
-                if hit[0].status == "renamed":
-                    return Verdict(claim, "unbacked", f"`{hit[0].path}` is renamed, not added")
                 return Verdict(claim, "unbacked", f"`{hit[0].path}` is modified, not added")
         elif hit:
             return Verdict(claim, "backed", hit[0].path)

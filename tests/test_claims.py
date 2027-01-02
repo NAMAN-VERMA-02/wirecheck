@@ -762,7 +762,12 @@ def test_created_file_must_be_added_not_modified_or_removed():
     assert [v.status for v in verdicts] == ["backed"]
     assert findings == []
 
-    for diff in (modified, removed, renamed):
+    # git calls a new file a rename when it looks like one that was deleted
+    verdicts, findings = C.check_report("Created file `foo.py`.", ev(renamed))
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+    for diff in (modified, removed):
         verdicts, findings = C.check_report("Created file `foo.py`.", ev(diff))
         assert [v.status for v in verdicts] == ["unbacked"]
         assert [f.rule for f in findings] == ["WC601"]
@@ -2910,3 +2915,17 @@ def test_a_coverage_report_in_another_format_is_unknown(tmp_path, command, outpu
     *_, coverage = C.read_task(t)
     (v,) = C.check_report("Test coverage is now 95%.", C.Evidence(coverage_reports=coverage))[0]
     assert v.status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Added `foo.py` to the allowlist.",
+        "Added `foo.py` validation.",
+        "Created `foo.py` tests.",
+        "Created `new.py` and updated `foo.py`.",
+        "Added `new.py`, `foo.py` now uses it.",
+    ],
+)
+def test_adding_something_to_a_file_does_not_say_the_file_is_new(message):
+    assert bad(message, ev(C.FileDiff("foo.py", status="modified"), C.FileDiff("new.py", status="added"))) == []
