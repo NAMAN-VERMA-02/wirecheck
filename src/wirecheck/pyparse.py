@@ -544,11 +544,7 @@ class _Collector(ast.NodeVisitor):
 
     def _receiver_type_and_source(self, node: ast.expr) -> tuple[str, str]:
         if isinstance(node, ast.Name):
-            typ = self._lookup(node.id)
-            imported = any(imp.name and imp.alias == node.id and not imp.is_star for imp in self.mod.imports)
-            if not typ and imported and node.id not in self._shadowed_imports():
-                return f"@import:{node.id}", ""
-            return typ, ""
+            return self._lookup(node.id), ""
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owner = self._lookup(node.value.id)
             if owner.startswith("@class:"):
@@ -567,6 +563,16 @@ class _Collector(ast.NodeVisitor):
 
     def _receiver_type(self, node: ast.expr) -> str:
         return self._receiver_type_and_source(node)[0]
+
+    def _imported_receiver(self, node: ast.expr) -> str:
+        if (
+            isinstance(node, ast.Name)
+            and not self._lookup(node.id)
+            and node.id not in self._shadowed_imports()
+            and any(imp.name and imp.alias == node.id and not imp.is_star for imp in self.mod.imports)
+        ):
+            return f"@import:{node.id}"
+        return ""
 
     def _shadowed_imports(self) -> set[str]:
         """Names bound locally or reassigned at module level, hiding top-level imports."""
@@ -1372,6 +1378,8 @@ class _Collector(ast.NodeVisitor):
         use = self._value_reads.pop(id(node), None)
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
             typ, via_prop = self._receiver_type_and_source(node.value)
+            if not typ:
+                typ = self._imported_receiver(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(
                     MemberAccess(
@@ -1385,6 +1393,8 @@ class _Collector(ast.NodeVisitor):
                 )
         elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
             typ, via_prop = self._receiver_type_and_source(node.value)
+            if not typ:
+                typ = self._imported_receiver(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_stores.append(
                     MemberAccess(
@@ -1524,6 +1534,18 @@ class _Collector(ast.NodeVisitor):
                     arg_type = self._receiver_type(first)
             self.mod.name_calls.append(NameCall(callee, site, arg_type))
             self.call_scopes.append(self.scope)
+            if isinstance(func, ast.Attribute) and (imp_typ := self._imported_receiver(func.value)):
+                self._handled.add(id(func))
+                if not self._guarded(func.value, func.attr):
+                    self.mod.member_accesses.append(
+                        MemberAccess(
+                            _receiver_text(func.value) or "?",
+                            imp_typ,
+                            func.attr,
+                            node.lineno,
+                            site,
+                        )
+                    )
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
