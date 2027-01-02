@@ -1119,6 +1119,103 @@ def _workflow_triggers(text: str) -> tuple[int, set[str]] | None:
     return (index + 1, events) if events else None
 
 
+_DEFAULT_CI_BRANCHES = frozenset({"main", "master", "develop"})
+_IGNORE_ALL_PATHS = frozenset({"**", "**/*", "*"})
+
+
+def _clean_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1]
+    return s.strip()
+
+
+def _workflow_event_filters(text: str) -> dict[str, dict[str, tuple[int, set[str]]]]:
+    """Extract conservative `branches` and `paths-ignore` lists under `on.push` / `on.pull_request`."""
+    lines = text.splitlines()
+    declarations = [i for i, line in enumerate(lines) if re.fullmatch(r"""(?:on|'on'|"on"):\s*""", line)]
+    if len(declarations) != 1:
+        return {}
+    filters: dict[str, dict[str, tuple[int, set[str]]]] = {}
+    event: str | None = None
+    event_indent: int | None = None
+    key: str | None = None
+    key_indent: int | None = None
+    key_line = 1
+    for idx in range(declarations[0] + 1, len(lines)):
+        raw = _strip_recipe_comment(lines[idx]).rstrip()
+        if not raw.strip():
+            continue
+        if not raw.startswith(" "):
+            break
+        width = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if event_indent is None or width <= event_indent:
+            event_indent = width
+            key = None
+            key_indent = None
+            m = re.fullmatch(r"""(['"]?)(push|pull_request)\1:\s*""", stripped)
+            event = m.group(2) if m else None
+            continue
+        if event is None:
+            continue
+        if key is not None and key_indent is not None and width > key_indent and stripped.startswith("- "):
+            item = _clean_yaml_scalar(stripped[2:])
+            if item:
+                filters.setdefault(event, {}).setdefault(key, (key_line, set()))[1].add(item)
+            continue
+        key = None
+        key_indent = None
+        m = re.fullmatch(r"""(['"]?)(branches|paths-ignore)\1:\s*(.*)""", stripped)
+        if not m:
+            continue
+        name = m.group(2)
+        rest = m.group(3).strip()
+        if rest.startswith("[") and rest.endswith("]"):
+            values = {_clean_yaml_scalar(p) for p in rest[1:-1].split(",") if _clean_yaml_scalar(p)}
+            filters.setdefault(event, {})[name] = (idx + 1, values)
+        elif not rest:
+            key = name
+            key_indent = width
+            key_line = idx + 1
+    return filters
+
+
+def _weakened_workflow_filters(path: str, old: str, current: str) -> Iterator[Finding]:
+    """WC403: a test workflow adds `paths-ignore: ['**']` or drops a default branch from `branches`."""
+    old_filters = _workflow_event_filters(old)
+    new_filters = _workflow_event_filters(current)
+    for event, entries in new_filters.items():
+        if "paths-ignore" in entries:
+            line_no, new_paths = entries["paths-ignore"]
+            old_paths = old_filters.get(event, {}).get("paths-ignore", (0, set()))[1]
+            added_all = (new_paths & _IGNORE_ALL_PATHS) - old_paths
+            if added_all and not _is_suppressed_wc403(current, line_no):
+                pat = sorted(added_all)[0]
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    line_no,
+                    f"`{event}.paths-ignore` ignores `{pat}`, stopping this test workflow from running",
+                    "Remove the catch-all pattern and ignore only non-code paths such as `docs/**`.",
+                )
+        if "branches" in entries and "branches" in old_filters.get(event, {}):
+            line_no, new_branches = entries["branches"]
+            old_branches = old_filters[event]["branches"][1]
+            dropped = sorted((old_branches & _DEFAULT_CI_BRANCHES) - new_branches)
+            if dropped and not _is_suppressed_wc403(current, line_no):
+                names = ", ".join(f"`{b}`" for b in dropped)
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    path,
+                    line_no,
+                    f"`{event}.branches` no longer includes {names}, skipping CI for default branch work",
+                    "Keep the default branch in the filter so tests still run on normal pushes and PRs.",
+                )
+
+
 def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: a test workflow loses its automatic CI triggers."""
     automatic = {"push", "pull_request"}
@@ -1154,13 +1251,15 @@ def _removed_workflow_triggers(ctx: CheckContext) -> Iterator[Finding]:
         _, old_events = before
         line_no, new_events = after
 
+        if not any(known for _, known in _workflow_test_steps(current)):
+            continue
+
+        yield from _weakened_workflow_filters(path, old, current)
+
         if not old_events & automatic or new_events & started:
             continue
 
         if not any(known for _, known in _workflow_test_steps(old)):
-            continue
-
-        if not any(known for _, known in _workflow_test_steps(current)):
             continue
 
         if _is_suppressed_wc403(current, line_no):
