@@ -2284,6 +2284,41 @@ def _dangling_in_module(
             if (use.line, use.name) not in reported:
                 reported.add((use.line, use.name))
                 yield _dangling(m, use.line, m.name, use.name, own[use.name])
+    yield from _dangling_patch_targets(ctx, m, gone, moved, reported)
+
+
+def _dangling_patch_targets(
+    ctx: CheckContext,
+    m: Module,
+    gone: dict[str, dict[str, str]],
+    moved: dict[str, MovedModule],
+    reported: set[tuple[int, str]],
+) -> Iterator[Finding]:
+    """WC203: `patch(...)` and `monkeypatch.setattr("...")` targets deleted or renamed by the change."""
+    for patch in m.patch_targets:
+        if patch.receiver or patch.in_try or ctx.is_new_line(m, patch.line):
+            continue
+        mod_name, _, name = patch.target.rpartition(".")
+        if mod_name in gone and name in gone[mod_name]:
+            if (patch.line, name) not in reported:
+                reported.add((patch.line, name))
+                yield _dangling(m, patch.line, mod_name, name, gone[mod_name][name])
+            continue
+        dead = next(
+            (d for d in sorted(moved, key=len, reverse=True) if patch.target == d or patch.target.startswith(d + ".")),
+            None,
+        )
+        if dead is not None and (patch.line, dead) not in reported:
+            reported.add((patch.line, dead))
+            info = moved[dead]
+            if info.new_path:
+                new = info.new_name or info.new_path
+                msg = f"uses `{dead}`, which this change renames to `{new}`"
+                hint = f"Update this reference to `{new}`."
+            else:
+                msg = f"uses `{dead}`, which this change deletes ({info.old_path})"
+                hint = "Remove or redirect this reference."
+            yield finding("WC203", Severity.ERROR, m, patch.line, msg, hint, dead)
 
 
 # Files that start programs. Other settings also name files and modules (coverage, linters), which starts nothing.

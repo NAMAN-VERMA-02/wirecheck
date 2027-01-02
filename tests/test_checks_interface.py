@@ -2710,6 +2710,94 @@ def test_wc203_deleted_method_silent_when_inherited_or_unknown_type(tmp_path, ol
     assert not findings_for(repo.check(), "WC203")
 
 
+# WC203: mock.patch / monkeypatch.setattr targets --------------------------------------
+PATCH_STORE = "def load():\n    return 1\n\n\ndef save(value):\n    return value\n"
+PATCH_STORE_WITHOUT_SAVE = "def load():\n    return 1\n"
+
+
+@pytest.mark.parametrize(
+    "test_source",
+    [
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n",
+        "import unittest.mock\n\n\ndef test_a():\n    with unittest.mock.patch('app.store.save'):\n        pass\n",
+        "from unittest.mock import patch\n\n\n@patch('app.store.save')\ndef test_a(mock_save):\n    pass\n",
+        "def test_a(monkeypatch):\n    monkeypatch.setattr('app.store.save', lambda v: v)\n",
+    ],
+    ids=["mock-patch", "unittest-mock-patch", "direct-patch", "monkeypatch-setattr"],
+)
+def test_wc203_patch_of_deleted_function(tmp_path, test_source):
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
+    )
+    repo.write({"app/store.py": PATCH_STORE_WITHOUT_SAVE})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store.save"
+    assert f.message == "uses `app.store.save`, which this change removes"
+    assert f.severity.value == "error"
+
+
+def test_wc203_patch_of_renamed_function(tmp_path):
+    test_source = "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
+    )
+    repo.write({"app/store.py": PATCH_STORE.replace("def save(", "def persist(")})
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store.save"
+    assert "renamed to `persist`" in f.message and "`persist`" in f.hint
+
+
+def test_wc203_patch_of_deleted_module(tmp_path):
+    test_source = "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
+    )
+    repo.delete("app/store.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store"
+    assert "deletes" in f.message
+
+
+def test_wc203_patch_of_renamed_module(tmp_path):
+    test_source = "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save'):\n        pass\n"
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
+    )
+    repo.git("mv", "app/store.py", "app/storage.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.path == "tests/test_store.py" and f.symbol == "app.store"
+    assert "renames to `app.storage`" in f.message and "`app.storage`" in f.hint
+
+
+@pytest.mark.parametrize(
+    "test_source",
+    [
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.save', create=True):\n        pass\n",
+        "def test_a(monkeypatch):\n    monkeypatch.setattr('app.store.save', lambda v: v, raising=False)\n",
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('json.loads'):\n        pass\n",
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('requests.get'):\n        pass\n",
+        "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('app.store.load'):\n        pass\n",
+    ],
+    ids=["create-true", "raising-false", "stdlib", "third-party", "not-deleted"],
+)
+def test_wc203_patch_near_misses_stay_silent(tmp_path, test_source):
+    repo = (
+        Repo(tmp_path)
+        .write({"app/__init__.py": "", "app/store.py": PATCH_STORE, "tests/test_store.py": test_source})
+        .commit()
+    )
+    repo.write({"app/store.py": PATCH_STORE_WITHOUT_SAVE})
+    assert not findings_for(repo.check(), "WC203")
+
+
 @pytest.mark.parametrize(
     "call, problem",
     [
