@@ -157,6 +157,7 @@ def test_name_calls_record_argument_shape():
             users.create_user("a@b.c", role="admin")
             helper(*items)
             helper(**{"a": 1})
+            helper(**items)
         """
     )
     calls = {(c.callee, c.call.line): c.call for c in m.name_calls}
@@ -165,7 +166,8 @@ def test_name_calls_record_argument_shape():
     second = calls[("users.create_user", 6)]
     assert second.kwnames == ["role"]
     assert not calls[("helper", 7)].checkable
-    assert not calls[("helper", 8)].checkable
+    assert calls[("helper", 8)].kwnames == ["a"] and calls[("helper", 8)].checkable
+    assert not calls[("helper", 9)].checkable
 
 
 # A14 local receiver types ----------------------------------------------------------

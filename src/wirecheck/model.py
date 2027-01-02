@@ -83,6 +83,7 @@ class Symbol:
     signature: str = ""
     arg_count: int = 0
     has_docstring: bool = False
+    says_empty: bool = False  # an empty body whose docstring or comment says that is on purpose
     annotated: bool = False
     body_hash: str = ""  # structural hash of the body, names normalised
     body_size: int = 0  # number of AST statements in the body
@@ -134,6 +135,7 @@ class ClassInfo:
     kw_only: list[str] = field(default_factory=list)  # fields that are keyword-only in `__init__`
     kw_only_unknown: bool = False  # some field may be keyword-only in a way we cannot tell
     attr_types: dict[str, str] = field(default_factory=dict)  # attribute -> dotted type as written
+    property_types: dict[str, str] = field(default_factory=dict)  # @property/@cached_property -> return type as written
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
     read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
@@ -182,7 +184,8 @@ class MemberAccess:
     attr: str
     line: int
     call: CallSite | None = None
-    value_use: tuple[str, int, int] | None = None  # (operation/result, first/last line of consuming expression)
+    value_use: tuple[str, int, int] | None = None  # ("operation", "result" or the test, e.g. "if"; first/last line)
+    via_property: str = ""  # "Class.prop" when receiver type came from a property getter
 
 
 @dataclass
@@ -207,6 +210,7 @@ class ImportRef:
     type_checking: bool = False  # inside `if TYPE_CHECKING:`
     in_function: bool = False  # a lazy import inside a function body
     version_checked: bool = False  # only reached after the code looked at the Python version
+    env_checked: bool = False  # guarded by Python version, sys.platform, or os.name (not find_spec)
     in_main: bool = False  # inside if __name__ == '__main__'
 
 
@@ -329,6 +333,7 @@ class Module:
     name_calls: list[NameCall] = field(default_factory=list)
     member_accesses: list[MemberAccess] = field(default_factory=list)
     member_stores: list[MemberAccess] = field(default_factory=list)  # `receiver.attr = ...`, `+=` included
+    subscript_uses: list[MemberAccess] = field(default_factory=list)  # `x[k]` -> attr is the needed `__getitem__`
     markers: list[Marker] = field(default_factory=list)
     foreign_attr_stores: set[str] = field(default_factory=set)  # `obj.x = ...` where obj is not self/cls
     nameerror_guarded: set[tuple[str, int]] = field(

@@ -320,12 +320,27 @@ def value_type(value: ast.expr | None, names: dict[str, str]) -> str:
 
 
 def call_site(node: ast.Call) -> CallSite:
+    # `*[a, b]` and `**{"k": v}` can be read, so they count like arguments written out.
+    args: list[ast.expr] = []
+    for arg in node.args:
+        literal = isinstance(arg, ast.Starred) and isinstance(arg.value, (ast.List, ast.Tuple))
+        args += arg.value.elts if literal else [arg]
+    kwnames: list[str] = []
+    kwstar = False
+    for keyword in node.keywords:
+        if keyword.arg:
+            kwnames.append(keyword.arg)
+            continue
+        keys = keyword.value.keys if isinstance(keyword.value, ast.Dict) else [None]
+        names = [k.value for k in keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        kwnames += names
+        kwstar = kwstar or len(names) < len(keys)
     return CallSite(
         line=node.lineno,
-        nargs=sum(1 for a in node.args if not isinstance(a, ast.Starred)),
-        kwnames=[k.arg for k in node.keywords if k.arg],
-        star=any(isinstance(a, ast.Starred) for a in node.args),
-        kwstar=any(k.arg is None for k in node.keywords),
+        nargs=sum(1 for a in args if not isinstance(a, ast.Starred)),
+        kwnames=kwnames,
+        star=any(isinstance(a, ast.Starred) for a in args),
+        kwstar=kwstar,
         end_line=node.end_lineno or node.lineno,
     )
 
@@ -1382,6 +1397,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
     after_kw_only_marker = False
     candidates: dict[str, set[str]] = {}  # attribute -> types of the values assigned to it
     declared: dict[str, set[str]] = {}  # attribute -> annotated types (class body or `self.x: T`)
+    prop_returns: dict[str, set[str]] = {}  # property getter -> annotated return types
 
     for stmt in node.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1407,12 +1423,30 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
                 info.read_only.add(stmt.name)
             elif not decos & {f"{stmt.name}.getter", f"{stmt.name}.deleter"}:
                 info.read_only.discard(stmt.name)  # a setter, or a new definition of the name
+            is_prop_getter = (
+                not isinstance(stmt, ast.AsyncFunctionDef)
+                and len(stmt.decorator_list) == 1
+                and (
+                    decos <= {"property", "cached_property", "functools.cached_property"}
+                    or decos == {f"{stmt.name}.getter"}
+                )
+            )
+            is_prop_accessor = len(stmt.decorator_list) == 1 and decos <= {
+                f"{stmt.name}.setter",
+                f"{stmt.name}.deleter",
+            }
+            if is_prop_getter:
+                prop_returns.setdefault(stmt.name, set()).add(annotation_type(stmt.returns))
+            elif not is_prop_accessor:
+                # Any non-setter/deleter definition (async property, wrapped property, plain method) drops the type.
+                prop_returns.pop(stmt.name, None)
             _collect_self_stores(stmt, info, candidates, declared)
         elif isinstance(stmt, ast.Assign):
             for t in stmt.targets:
                 for n in ast.walk(t):
                     if isinstance(n, ast.Name):
                         info.class_attrs.add(n.id)
+                        prop_returns.pop(n.id, None)
                         if n.id == "__slots__":
                             info.instance_attrs.update(_string_elts(stmt.value))
             # `x = attr.ib()` is a field even without an annotation
@@ -1427,6 +1461,7 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             name = stmt.target.id
             info.class_attrs.add(name)
+            prop_returns.pop(name, None)
             ann = dotted(stmt.annotation.value) if isinstance(stmt.annotation, ast.Subscript) else ""
             if ann in ("ClassVar", "typing.ClassVar"):
                 pass
@@ -1439,18 +1474,28 @@ def class_info(node: ast.ClassDef) -> ClassInfo:
             declared.setdefault(name, set()).add(annotation_type(stmt.annotation))
         elif isinstance(stmt, ast.ClassDef):
             info.class_attrs.add(stmt.name)
+            prop_returns.pop(stmt.name, None)
         elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
             for alias in stmt.names:
-                info.class_attrs.add((alias.asname or alias.name).split(".")[0])
+                bound_name = (alias.asname or alias.name).split(".")[0]
+                info.class_attrs.add(bound_name)
+                prop_returns.pop(bound_name, None)
         else:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
                     info.class_attrs.add(n.id)
+                    prop_returns.pop(n.id, None)
                 elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     info.read_only.discard(n.name)  # under `if` or `try`, this may be the setter
+                    prop_returns.pop(n.name, None)
+                elif isinstance(n, ast.ClassDef):
+                    prop_returns.pop(n.name, None)
     if "__getattr__" in info.methods or "__getattribute__" in info.methods:
         info.dynamic = True
     info.attr_types = attribute_types(declared, candidates)
+    info.property_types = {
+        name: next(iter(types)) for name, types in prop_returns.items() if len(types) == 1 and next(iter(types))
+    }
     return info
 
 
@@ -1894,7 +1939,11 @@ def guarded_members(nodes: list[ast.stmt]) -> set[tuple[str, str]]:
     out: set[tuple[str, str]] = set()
     for nodes_root in nodes:
         for node in ast.walk(nodes_root):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or len(node.args) < 2:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "isinstance" and node.args and (recv := dotted(node.args[0])):
+                out.add((recv, "__getitem__"))  # `isinstance(x, dict)` narrows what `x[k]` sees
+            if len(node.args) < 2:
                 continue
             if node.func.id == "hasattr" or (node.func.id == "getattr" and len(node.args) >= 3):
                 attr = node.args[1]
@@ -2460,6 +2509,44 @@ def pytestmark_skips(body: list[ast.stmt]) -> list[str]:
             if name.rsplit(".", 1)[-1] in SKIP_NAMES:
                 out.append(f"pytestmark: {name}")
     return out
+
+
+SWITCHED_OFF = "__test__ = False"
+SKIPPING_SETUPS = ("setup_method", "setup_class", "setUp", "setUpClass")
+
+
+def class_switch_offs(node: ast.ClassDef) -> list[str]:
+    """Ways to skip every test of a class from its own body: `__test__ = False`, or a setup that always skips."""
+    marks = []
+    collected = True
+    setups = SKIPPING_SETUPS if node.bases else SKIPPING_SETUPS[:2]  # `setUp` only runs in a `TestCase`
+    for stmt in node.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if stmt.value is not None and any(isinstance(t, ast.Name) and t.id == "__test__" for t in targets):
+                collected = not (isinstance(stmt.value, ast.Constant) and stmt.value.value is False)
+        elif (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name in setups
+            and (skip := _always_skips(stmt.body))
+        ):
+            marks.append(f"{stmt.name}: {skip}")
+    return marks if collected else [SWITCHED_OFF, *marks]
+
+
+def _always_skips(body: list[ast.stmt]) -> str:
+    """The skip that a function reaches on every run, or "". Only its own top level, where no condition decides."""
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            name = dotted(stmt.value.func)
+            if name in ("pytest.skip", "self.skipTest", "cls.skipTest"):
+                return name
+        elif isinstance(stmt, ast.Raise):
+            name = dotted(stmt.exc.func if isinstance(stmt.exc, ast.Call) else stmt.exc)
+            return name if name in ("unittest.SkipTest", "SkipTest", "pytest.skip.Exception") else ""
+        elif not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Import, ast.ImportFrom)):
+            return ""  # an `if`, a loop, `with`, `try` or `return` may leave before the skip
+    return ""
 
 
 def _module_skip_callee(stmt: ast.stmt) -> str:

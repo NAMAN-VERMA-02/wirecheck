@@ -5,6 +5,7 @@ from textwrap import dedent
 import pytest
 
 from helpers_repo import Repo, findings_for
+from wirecheck.model import Severity
 
 BASE = {
     "app/__init__.py": "",
@@ -203,6 +204,19 @@ def test_wc302_new_module_never_imported(repo):
     assert not findings_for(repo.check(), "WC301")  # reported once, at module level
 
 
+def test_wc302_skips_locustfile_but_not_an_unused_neighbor(repo):
+    locustfile = "from locust import HttpUser\n\nclass WebsiteUser(HttpUser):\n    pass\n"
+    repo.write(
+        {
+            "locustfile.py": locustfile,
+            "load/locustfile.py": locustfile,
+            "unused.py": "def run(): pass\n",
+        }
+    )
+    (finding,) = findings_for(repo.check(), "WC302")
+    assert "`unused`" in finding.message
+
+
 def test_wc302_silent_for_a_pyw_script(repo):
     # A .pyw file is a Windows GUI script, not an importable module: it must be
     # checked like Python code but never flagged as an unwired module.
@@ -263,6 +277,21 @@ def test_wc302_silent_when_imported_or_entry_point(repo):
         }
     )
     assert not findings_for(repo.check(), "WC302")
+
+
+@pytest.mark.parametrize("path", ["wsgi.py", "asgi.py", "settings.py", "urls.py"])
+def test_wc302_silent_for_top_level_entry_files(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "Project\n"}).commit()
+    repo.write({path: "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC302")
+
+
+@pytest.mark.parametrize("path", ["my_wsgi.py", "helper.py"])
+def test_wc302_still_reports_unimported_top_level_module(tmp_path, path):
+    repo = Repo(tmp_path).write({"README.md": "Project\n"}).commit()
+    repo.write({path: "VALUE = 1\n"})
+    (f,) = findings_for(repo.check(), "WC302")
+    assert f.path == path
 
 
 @pytest.mark.parametrize("statement", ["import two", "from two import f"])
@@ -492,7 +521,10 @@ def test_wc304_silent_when_partner_changed_or_history_short(tmp_path):
     assert not findings_for(short.check(), "WC304")
 
 
-@pytest.mark.parametrize("template_name", [".env.example", ".env.sample", ".env.template"])
+@pytest.mark.parametrize(
+    "template_name",
+    [".env.example", ".env.sample", ".env.template", ".env.dist", "env.example", ".env.local.example"],
+)
 def test_wc304_new_env_var_missing_from_env_template(tmp_path, template_name):
     repo = (
         Repo(tmp_path)
@@ -639,6 +671,23 @@ def test_wc304_silent_when_env_read_moved_across_files(tmp_path):
     assert not findings_for(repo.check(), "WC304")
 
 
+@pytest.mark.parametrize("private_name", [".env", ".env.local", "env"])
+def test_wc304_private_env_files_are_not_templates(tmp_path, private_name):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                private_name: "DATABASE_URL=postgres://localhost/app\n",
+                "app/__init__.py": "",
+                "app/billing.py": "import os\n\ndef db_url():\n    return os.environ['DATABASE_URL']\n",
+            }
+        )
+        .commit()
+    )
+    repo.write({"app/billing.py": "import os\n\ndef stripe_key():\n    return os.environ['STRIPE_KEY']\n"})
+    assert not findings_for(repo.check(), "WC304")
+
+
 def test_wc304_silent_without_env_template_file(repo):
     repo.write({"app/core.py": "import os\n\nKEY = os.environ['STRIPE_KEY']\n"})
     assert not findings_for(repo.check(), "WC304")
@@ -760,6 +809,67 @@ def test_wc303_duplicate_route_same_method_and_path(repo):
     assert "show_cart" in f.message and "cart" in f.message
 
 
+def test_wc303_duplicate_route_with_fastapi_keywords(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/cart", tags=["shop"])
+                def cart():
+                    return "cart"
+
+                @app.get("/cart", tags=["api"], status_code=200, summary="Show cart")
+                def show_cart():
+                    return "show_cart"
+            """),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "show_cart" in f.message and "cart" in f.message
+
+
+def test_wc303_silent_for_flask_matching_keywords(repo):
+    repo.write(
+        {
+            "app/main.py": dedent(BASE["app/main.py"])
+            + dedent("""
+                @app.get("/a", subdomain="one")
+                def a_one():
+                    return "one"
+
+                @app.get("/a", subdomain="two")
+                def a_two():
+                    return "two"
+
+                @app.get("/b", defaults={"page": 1})
+                def b_one():
+                    return "one"
+
+                @app.get("/b", defaults={"page": 2})
+                def b_two():
+                    return "two"
+
+                @app.get("/c", websocket=True)
+                def c_one():
+                    return "one"
+
+                @app.get("/c", websocket=True)
+                def c_two():
+                    return "two"
+
+                @app.get("/d", **options)
+                def d_one():
+                    return "one"
+
+                @app.get("/d", **options)
+                def d_two():
+                    return "two"
+            """),
+        }
+    )
+    assert not findings_for(repo.check(), "WC303")
+
+
 def test_wc303_silent_for_different_methods_or_non_string_path(repo):
     repo.write(
         {
@@ -792,6 +902,151 @@ def test_wc303_old_duplicate_route_stays_silent_when_the_function_line_changes(r
     routes = '@app.get("/cart")\ndef cart(): ...\n\n\n@app.get("/cart")\ndef show_cart(): ...\n'
     repo.write({"app/web.py": "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n" + routes}).commit("old duplicate")
     repo.write({"app/web.py": (repo.root / "app/web.py").read_text().replace("def show_cart()", "def show_cart(q)")})
+    assert not findings_for(repo.check(), "WC303")
+
+
+# WC303: a route that an earlier one hides ---------------------------------------------
+
+
+def two_routes(first, second, setup="from fastapi import FastAPI\n\napp = FastAPI()"):
+    """A module where `user` comes before `me`; each route is `get /path`."""
+    code = setup + "\n"
+    for route, name in ((first, "user"), (second, "me")):
+        method, path = route.split(" ", 1)
+        code += f"\n\n@app.{method}({path!r})\ndef {name}():\n    return {name!r}\n"
+    return code
+
+
+def test_wc303_fixed_path_below_a_path_with_a_parameter(repo):
+    repo.write({"app/web.py": two_routes("get /users/{id}", "get /users/me")})
+    (f,) = findings_for(repo.check(), "WC303")
+    assert (f.path, f.line, f.severity) == ("app/web.py", 11, Severity.WARNING)
+    for part in ("'/users/me'", "`me`", "`/users/{id}`", "`user` (line 6)"):
+        assert part in f.message
+    assert "Move `me` above `user` (app/web.py:6)" in f.hint
+
+
+HIDDEN_ROUTES = [
+    ("get /users/{id}/posts", "get /users/me/posts"),
+    ("get /{kind}/{id}", "get /users/me"),
+    ("get /{kind}/{id}", "get /users/{name}"),
+    ("get /users/{id}", "get /users/{id:int}"),
+    ("get /users/{id}", "get /users/user-{id}"),
+    ("get /users/{id:int}", "get /users/42"),
+    ("get /prices/{price:float}", "get /prices/{price:int}"),
+    ("get /files/{name}.json", "get /files/index.json"),
+    ("get /files/{rest:path}", "get /files/a/b"),
+    ("get /files/{rest:path}", "get /files/"),
+    ("get /{rest:path}", "get /files/{rest:path}"),
+]
+
+
+def test_wc303_reports_hidden_routes(repo):
+    repo.write({f"app/web{i}.py": two_routes(*pair) for i, pair in enumerate(HIDDEN_ROUTES)})
+    found = {f.path: f for f in findings_for(repo.check(), "WC303")}
+    for i, pair in enumerate(HIDDEN_ROUTES):
+        f = found.get(f"app/web{i}.py")
+        assert f is not None and "never reached" in f.message and "Move `me` above `user`" in f.hint, pair
+
+
+def test_wc303_does_not_suggest_to_move_a_route_that_matches_the_same(repo):
+    repo.write({"app/web.py": two_routes("get /users/{id}", "get /users/{name}")})
+    (f,) = findings_for(repo.check(), "WC303")
+    assert "Move" not in f.hint and "distinct path" in f.hint
+
+
+REACHED_ROUTES = [
+    ("get /users/me", "get /users/{id}"),  # the right order
+    ("get /users/{id}", "post /users/me"),
+    ("get /users/{id:int}", "get /users/me"),
+    ("get /users/{id:uuid}", "get /users/me"),
+    ("get /users/{id:int}", "get /users/{name}"),
+    ("get /users/{id:int}", "get /users/{price:float}"),
+    ("get /users/{id}", "get /users/"),
+    ("get /users/{id}", "get /users/me/"),
+    ("get /users/{id}", "get /users/me/posts"),
+    ("get /users/{id}", "get /users/{rest:path}"),
+    ("get /users/{id}", "get /posts/me"),
+    ("get /files/{name}.json", "get /files/index.xml"),
+    ("get /files/{name}.json", "get /files/indexxjson"),
+    ("get /files/{rest:path}", "get /files"),
+    ("get /{rest:path}/edit", "get /users/me"),
+    ("get /users/{id:slug}", "get /users/me"),  # a type of the project itself
+    ("get /users/{id}", "get /users/{id:slug}"),
+]
+
+
+def test_wc303_silent_when_the_later_route_is_reached(repo):
+    repo.write({f"app/web{i}.py": two_routes(*pair) for i, pair in enumerate(REACHED_ROUTES)})
+    found = {f.path for f in findings_for(repo.check(), "WC303")}
+    assert not [pair for i, pair in enumerate(REACHED_ROUTES) if f"app/web{i}.py" in found]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "from fastapi import APIRouter as Router\n\napp = Router(prefix='/api')",
+        "import fastapi\n\napp = fastapi.FastAPI()",
+        "import fastapi.routing\n\napp = fastapi.routing.APIRouter()",
+        "from starlette.applications import Starlette\n\napp = Starlette()",
+    ],
+)
+def test_wc303_hidden_route_on_each_kind_of_router(repo, setup):
+    repo.write({"app/web.py": two_routes("route /users/{id}", "route /users/me", setup)})
+    assert len(findings_for(repo.check(), "WC303")) == 1
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "from flask import Flask\n\napp = Flask(__name__)",
+        "from app.router import APIRouter\n\napp = APIRouter()",  # the project's own class
+        "from app.server import app",
+        "from fastapi import APIRouter\nfrom app.routes import Custom\n\napp = APIRouter(route_class=Custom)",
+    ],
+)
+def test_wc303_hidden_route_silent_for_other_routers(repo, setup):
+    repo.write({"app/web.py": two_routes("get /users/{id}", "get /users/me", setup)})
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_hidden_route_silent_for_flask_paths(repo):
+    setup = "from flask import Flask\n\napp = Flask(__name__)"
+    repo.write({"app/web.py": two_routes("get /users/<id>", "get /users/me", setup)})
+    assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_hidden_route_needs_every_method(repo):
+    code = two_routes("route /users/{id}", "route /users/me")
+    first, second = "'/users/{id}'", "'/users/me'"
+    wide = code.replace(second, second + ", methods=['GET', 'POST']")
+    repo.write({"app/web.py": wide})
+    assert not findings_for(repo.check(), "WC303")  # POST still reaches `me`
+    repo.write({"app/web.py": wide.replace(first, first + ", methods=['POST', 'GET', 'PUT']")})
+    assert len(findings_for(repo.check(), "WC303")) == 1
+
+
+def test_wc303_hidden_route_silent_on_another_object_or_in_a_branch(repo):
+    first, second = two_routes("get /users/{id}", "get /users/me").split("\n\n\n@app.get('/users/me')")
+    second = "@app.get('/users/me')" + second
+    setup, user = first.split("\n\n\n")
+    branch = f"{setup}\n\nif DEBUG:\n" + "\n".join(f"    {line}" for line in user.splitlines())
+    for code in (f"{first}\n\napp = FastAPI()\n\n\n{second}", f"{branch}\n\n\n{second}"):
+        repo.write({"app/web.py": code})
+        assert not findings_for(repo.check(), "WC303")
+
+
+def test_wc303_hidden_route_is_reported_when_either_route_is_new(repo):
+    code = two_routes("get /users/{id}", "get /users/me")
+    for old in ("user", "me"):
+        path = "/users/{id}" if old == "user" else "/users/me"
+        base = f"from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get({path!r})\ndef {old}():\n    return {old!r}\n"
+        repo.write({"app/web.py": base}).commit(old)
+        repo.write({"app/web.py": code})
+        (f,) = findings_for(repo.check(), "WC303")
+        assert f.line == 11
+    repo.commit("both")
+    repo.write({"app/web.py": code.replace("return 'me'", "return 'myself'")})
     assert not findings_for(repo.check(), "WC303")
 
 

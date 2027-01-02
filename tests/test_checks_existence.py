@@ -909,6 +909,44 @@ def test_wc102_reports_find_spec_near_misses(repo, code):
 
 
 @pytest.mark.parametrize(
+    "code",
+    [
+        "import sys\nif sys.version_info >= (3, 14):\n    import annotationlib_fake\nelse:\n    annotationlib_fake = None\n",
+        'import sys\nif sys.platform == "win32":\n    import win_only_fake\n',
+        'import os\nif os.name == "nt":\n    import nt_only_fake\n',
+        "import sys\nif sys.version_info < (3, 14):\n    raise ImportError\nimport py314_only_fake\n",
+    ],
+)
+def test_wc102_silent_for_version_and_platform_guards(repo, code):
+    repo.write({"app/api.py": code})
+    assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (
+            "import sys\nif sys.version_info >= (3, 14):\n    import annotationlib_fake\n"
+            "else:\n    annotationlib_fake = None\nimport always_missing_fake\n",
+            "always_missing_fake",
+        ),
+        (
+            "import sys\nif sys.version_info >= (3, 14):\n    import no_fallback_fake\n",
+            "no_fallback_fake",
+        ),
+        (
+            'class Obj:\n    name = "nt"\nobj = Obj()\nif obj.name == "nt":\n    import not_platform_fake\n',
+            "not_platform_fake",
+        ),
+    ],
+)
+def test_wc102_reports_import_outside_version_guard_or_unrelated_name(repo, code, expected):
+    repo.write({"app/api.py": code})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert f.symbol == expected
+
+
+@pytest.mark.parametrize(
     "module, version, hint",
     [
         ("imp", "3.12", "importlib"),
@@ -2095,6 +2133,36 @@ def test_wc104_reports_snakemake_without_snakefile_or_smk(repo, marker):
     assert f.symbol == "snakemake"
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "jupyter_notebook_config.py",
+        "jupyter_server_config.py",
+        "config/jupyter_lab_config.py",
+        "ipython_config.py",
+        "config/ipython_config.py",
+    ],
+)
+def test_wc104_silent_for_get_config_in_jupyter_and_ipython_config(repo, path):
+    repo.write({path: "c = get_config()\nc.NotebookApp.port = 8888\n"})
+    assert not findings_for(repo.check(), "WC104")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/config.py",
+        "jupyter_config.py",
+        "my_jupyter_notebook_config.py",
+        "custom_ipython_config.py",
+    ],
+)
+def test_wc104_reports_get_config_in_other_files(repo, path):
+    repo.write({path: "c = get_config()\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert f.symbol == "get_config"
+
+
 def test_wc105_silent_about_a_name_a_nested_function_rebinds(repo):
     repo.write(
         {
@@ -2294,6 +2362,93 @@ def test_wc105_with_on_a_class_that_is_not_a_context_manager(repo, body, missing
 )
 def test_wc105_with_near_misses_stay_silent(repo, body):
     repo.write({"app/carts.py": dedent(_CARTS) + "\n\n" + body})
+    assert not findings_for(repo.check(), "WC105")
+
+
+_GETITEM_BOX = "class Box:\n    def run(self):\n        pass\n"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'def f(b: Box):\n    return b["total"]\n',
+        'def f():\n    b = Box()\n    return b["total"]\n',
+        "class Sub(Box):\n    pass\n\n\ndef f(s: Sub):\n    return s[0]\n",
+    ],
+)
+def test_wc105_indexing_a_class_without_getitem(repo, code):
+    repo.write({"app/box.py": f"{_GETITEM_BOX}\n\n{code}"})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__getitem__" in f.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'class Box:\n    def __getitem__(self, key):\n        return 0\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'class Base:\n    def __getitem__(self, key):\n        return 0\n\n\nclass Box(Base):\n    pass\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'class Sub(Box):\n    def __getitem__(self, key):\n        return 0\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'class Box(dict):\n    pass\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        f"{_GETITEM_BOX}\n\ndef f(b: list):\n    return b[0]\n",
+        f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    if isinstance(b, dict):\n        return b["total"]\n',
+        f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    return b["total"] if hasattr(b, "__getitem__") else 0\n',
+        f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    try:\n        return b["total"]\n    except TypeError:\n        return 0\n',
+        f'{_GETITEM_BOX}\n\nBox.__getitem__ = lambda self, key: 0\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        f'{_GETITEM_BOX}\n\nsetattr(Box, "__getitem__", lambda self, key: 0)\n\n\ndef f(b: Box):\n    return b["total"]\n',
+        'from typing import Protocol\n\n\nclass Box(Protocol):\n    x: int\n\n\ndef f(b: Box):\n    return b["total"]\n',
+    ],
+)
+def test_wc105_indexing_a_subscriptable_class_is_silent(repo, code):
+    repo.write({"app/box.py": code})
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_class_getitem_does_not_make_instances_indexable(repo):
+    repo.write(
+        {
+            "app/box.py": "class Box:\n    def __class_getitem__(cls, item):\n        return cls\n"
+            "\n\ndef f(b: Box):\n    Box[int]\n    return b[0]\n"
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "__getitem__" in f.message
+
+
+def test_wc105_indexing_is_silent_when_a_project_decorator_may_add_getitem(repo):
+    repo.write(
+        {
+            "app/box.py": "def indexable(cls):\n    cls.__getitem__ = lambda self, key: 0\n    return cls\n"
+            "\n\n@indexable\nclass Box:\n    pass\n"
+            '\n\ndef f(b: Box):\n    return b["total"]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_indexing_is_silent_when_a_decorator_rebuilds_the_class(repo):
+    repo.write(
+        {
+            "app/box.py": "def indexable(cls):\n"
+            '    return type(cls.__name__, (cls,), {"__getitem__": lambda self, key: 0})\n'
+            "\n\n@indexable\nclass Box:\n    pass\n"
+            '\n\ndef f(b: Box):\n    return b["total"]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_indexing_is_silent_when_new_returns_another_type(repo):
+    repo.write(
+        {
+            "app/box.py": 'class Box:\n    def __new__(cls):\n        return {"a": 1}\n'
+            '\n\ndef f(b: Box):\n    return b["total"]\n'
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_indexing_a_value_that_is_assigned_is_not_judged(repo):
+    repo.write({"app/box.py": f'{_GETITEM_BOX}\n\ndef f(b: Box):\n    b["total"] = 1\n'})
     assert not findings_for(repo.check(), "WC105")
 
 
@@ -2797,4 +2952,182 @@ def test_wc105_imported_module_object_catches_missing_method(repo):
 )
 def test_wc105_imported_module_object_silent_when_reassigned(repo, shared, pay):
     repo.write({"app/shared.py": shared, "app/pay.py": pay})
+
+
+def test_wc105_imported_module_object_silent_when_another_module_sets_it(repo):
+    repo.write(
+        {
+            "app/shared.py": "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "app/boot.py": "from app import shared\n\nshared.cart = object()\n",
+            "app/pay.py": "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "decorator_import, decorator",
+    [
+        ("from functools import cached_property\n", "@cached_property"),
+        ("", "@property"),
+    ],
+)
+def test_wc105_uses_annotated_property_return_type(repo, decorator_import, decorator):
+    repo.write(
+        {
+            "app/shop.py": (
+                f"{decorator_import}"
+                "class Cart:\n"
+                "    def total(self) -> int:\n"
+                "        return 0\n\n"
+                "class Order:\n"
+                f"    {decorator}\n"
+                "    def cart(self) -> Cart:\n"
+                "        return Cart()\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`self.cart.totl`" in f.message
+    assert "`total()`" in f.hint
+
+
+def test_wc105_property_with_setter_keeps_getter_return_type(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Cart:\n"
+                "    def total(self) -> int:\n"
+                "        return 0\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def cart(self) -> Cart:\n"
+                "        return Cart()\n\n"
+                "    @cart.setter\n"
+                "    def cart(self, value):\n"
+                "        pass\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`self.cart.totl`" in f.message
+
+
+def test_wc105_property_silent_when_subclass_overrides_property(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Cart:\n"
+                "    def total(self) -> int:\n"
+                "        return 0\n\n"
+                "class SpecialCart:\n"
+                "    def totl(self) -> int:\n"
+                "        return 1\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def cart(self) -> Cart:\n"
+                "        return Cart()\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            ),
+            "app/special.py": (
+                "from app.shop import Order, SpecialCart\n\n"
+                "class SpecialOrder(Order):\n"
+                "    @property\n"
+                "    def cart(self) -> SpecialCart:\n"
+                "        return SpecialCart()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_when_unannotated(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "from functools import cached_property\n\n"
+                "class Order:\n"
+                "    @cached_property\n"
+                "    def cart(self):\n"
+                "        return object()\n\n"
+                "    def pay(self):\n"
+                "        return self.cart.totl()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_for_async_getter(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    async def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                "    def use(self):\n"
+                "        return self.it.send(None)\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_property_silent_with_extra_decorator(repo):
+    repo.write(
+        {
+            "app/shop.py": (
+                "def wrap(fn):\n"
+                "    return fn\n\n"
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    @wrap\n"
+                "    def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                "    def use(self):\n"
+                "        return self.it.other()\n"
+            )
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "    it = 'text'\n",
+        "    it: str = 'text'\n",
+        "    if True:\n        it = 'text'\n",
+    ],
+    ids=["assign", "ann-assign", "conditional-assign"],
+)
+def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
+    repo.write(
+        {
+            "app/shop.py": (
+                "class Item:\n"
+                "    def name(self):\n"
+                "        return 'x'\n\n"
+                "class Order:\n"
+                "    @property\n"
+                "    def it(self) -> Item:\n"
+                "        return Item()\n\n"
+                f"{rebind}\n"
+                "    def use(self):\n"
+                "        return self.it.upper()\n"
+            )
+        }
+    )
     assert not findings_for(repo.check(), "WC105")
