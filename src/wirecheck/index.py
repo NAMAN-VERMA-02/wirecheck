@@ -639,6 +639,30 @@ class ProjectIndex:
         if type_expr.startswith("@class:"):
             fq = f"{mod.name}.{type_expr[7:]}"
             return fq if self.class_info(fq) else None
+        if type_expr.startswith("@import:"):
+            name = type_expr[8:]
+            imp = self._import_binding(mod, name)
+            if imp is None or imp.name is None or imp.is_star or imp.name in self.foreign_attr_stores:
+                return None  # `shared.cart = ...` in any module may put another object there
+            target_mod = self.modules.get(imp.module)
+            if target_mod is None:
+                return None
+            owner_type = target_mod.module_types.get(imp.name)
+            if owner_type:
+                return self.resolve_type(target_mod, owner_type)
+            if imp.name in target_mod.top_bound:
+                return None
+            ref = self.resolve_export(imp.module, imp.name)
+            if ref is None or ref.kind != "value":
+                return None
+            owner_mod = self.modules.get(ref.module)
+            if owner_mod is None:
+                return None
+            sym_name = ref.fq.rsplit(".", 1)[-1]
+            owner_type = owner_mod.module_types.get(sym_name)
+            if not owner_type:
+                return None
+            return self.resolve_type(owner_mod, owner_type)
         ref = self.resolve_dotted(mod, type_expr)
         return ref.fq if ref is not None and ref.kind == "class" else None
 
@@ -1052,7 +1076,7 @@ def _module_from_dict(d: dict) -> Module:
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["module_lambdas"] = {name: _spec(spec) for name, spec in d["module_lambdas"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(*a))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
     d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
@@ -1105,7 +1129,7 @@ def _plain(value):
     thousands of small dicts with the same keys, where a row is one list.
     """
     if isinstance(value, AttrRef):
-        return [value.base, value.attr, value.line]
+        return [value.base, value.attr, value.line, value.guarded]
     if isinstance(value, NameUse):
         return [value.name, value.line]
     if isinstance(value, CallSite):

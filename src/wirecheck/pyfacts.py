@@ -264,6 +264,8 @@ def annotation_type(node: ast.expr | None) -> str:
         return "" if name in ("None", "Any", "typing.Any", "object") else name
     if isinstance(node, ast.Subscript):
         head = dotted(node.value)
+        if head in ("list", "dict", "set", "tuple"):
+            return head
         if head in ("Optional", "typing.Optional"):
             return annotation_type(node.slice)
         if head in ("Annotated", "typing.Annotated", "typing_extensions.Annotated") and isinstance(

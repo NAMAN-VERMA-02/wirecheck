@@ -680,6 +680,30 @@ def test_wc102_setuptools_dynamic_dependencies_are_declared(tmp_path, folder, st
     assert f.symbol == "third_fake_pkg"
 
 
+@pytest.mark.parametrize(
+    "import_statement",
+    [
+        "import mathutils",
+        "import nuke",
+        "import FreeCAD",
+        "import qgis.core",
+        "import arcpy",
+        "import sublime",
+        "import vim",
+        "import xbmcgui",
+    ],
+)
+def test_wc102_silent_for_host_supplied_modules(tmp_path, import_statement):
+    repo = _python_project(tmp_path).write({"app/api.py": f"{import_statement}\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
+def test_wc102_reports_near_miss_for_host_supplied_module(tmp_path):
+    repo = _python_project(tmp_path).write({"app/api.py": "import qgis_helper\n"})
+    (f,) = findings_for(repo.check(), "WC102")
+    assert "qgis_helper" in f.message
+
+
 def test_wc102_warns_for_dev_dependency_imported_by_application_code(tmp_path):
     repo = (
         Repo(tmp_path)

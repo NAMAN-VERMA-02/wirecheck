@@ -70,6 +70,45 @@ _NEWER_STDLIB_NAMES = {
     ("enum", "StrEnum"): ((3, 11), ""),
 }
 
+# Only the aliases exported before 3.10, not later additions to collections.abc.
+_REMOVED_STDLIB_NAMES = {
+    ("collections", name): ("3.10", f"collections.abc.{name}")
+    for name in [
+        "Awaitable",
+        "Coroutine",
+        "AsyncIterable",
+        "AsyncIterator",
+        "AsyncGenerator",
+        "Hashable",
+        "Iterable",
+        "Iterator",
+        "Generator",
+        "Reversible",
+        "Sized",
+        "Container",
+        "Callable",
+        "Collection",
+        "Set",
+        "MutableSet",
+        "Mapping",
+        "MutableMapping",
+        "MappingView",
+        "KeysView",
+        "ItemsView",
+        "ValuesView",
+        "Sequence",
+        "MutableSequence",
+        "ByteString",
+    ]
+}
+_REMOVED_STDLIB_NAMES.update(
+    {
+        ("inspect", "getargspec"): ("3.11", "inspect.getfullargspec"),
+        ("asyncio", "coroutine"): ("3.11", "async def"),
+    }
+)
+
+
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
     "aifc": ("3.13", ""),
@@ -113,11 +152,19 @@ _HOST_SUPPLIED_MODULES = frozenset(
     {
         "bpy",  # Blender
         "bmesh",  # Blender
+        "mathutils",  # Blender
         "gdb",  # GDB
         "lldb",  # LLDB
         "idaapi",  # IDA Pro
         "idc",  # IDA Pro
         "maya",  # Autodesk Maya
+        "nuke",  # Nuke
+        "FreeCAD",  # FreeCAD
+        "qgis",  # QGIS
+        "arcpy",  # ArcGIS
+        "sublime",  # Sublime Text
+        "vim",  # Vim
+        "xbmcgui",  # Kodi
         "hou",  # SideFX Houdini
         "unreal",  # Unreal Engine
         "machine",  # MicroPython
@@ -1235,6 +1282,47 @@ def _too_new_for_project(
     )
 
 
+def _removed_stdlib_names(ctx: CheckContext, m: Module) -> Iterator[Finding]:
+    aliases: dict[str, str] = {}
+    uses: list[tuple[str, str, int]] = []
+    for imp in m.imports:
+        if imp.module not in {"collections", "inspect", "asyncio"} or imp.level:
+            continue
+        if imp.in_try or imp.env_checked or imp.version_checked or imp.type_checking:
+            continue
+        if ctx.index.is_project_module(imp.module) or ctx.index.exists_near(m.path, imp.module):
+            continue
+        if imp.name is None:
+            aliases[imp.alias] = imp.module
+        else:
+            uses.append((imp.module, imp.name, imp.line))
+    if aliases:
+        # A different import can bind the same alias in another scope.
+        for imp in m.imports:
+            if imp.alias in aliases and (imp.module != aliases[imp.alias] or imp.name or imp.level):
+                del aliases[imp.alias]
+        for ref in m.attr_refs:
+            if ref.base in aliases and not ref.guarded and ref.attr not in m.foreign_attr_stores:
+                uses.append((aliases[ref.base], ref.attr, ref.line))
+    seen = set()
+    for module, name, line in uses:
+        key = (module, name)
+        if key in seen or key not in _REMOVED_STDLIB_NAMES or not ctx.is_new_line(m, line):
+            continue
+        seen.add(key)
+        version, replacement = _REMOVED_STDLIB_NAMES[key]
+        symbol = f"{module}.{name}"
+        yield finding(
+            "WC102",
+            Severity.ERROR if ctx.is_library(m) else Severity.WARNING,
+            m,
+            line,
+            f"`{symbol}` was removed in Python {version}",
+            f"Use `{replacement}` instead.",
+            symbol,
+        )
+
+
 def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     """WC102: unavailable dependencies and incompatible standard-library imports."""
     deps = ctx.deps
@@ -1242,6 +1330,7 @@ def unknown_packages(ctx: CheckContext) -> Iterator[Finding]:
     existing_tops = _tops_imported_before(ctx)
     for m in ctx.changed_modules():
         seen: set[str] = set()
+        yield from _removed_stdlib_names(ctx, m)
         too_new: set[str] = set()
         seen_names: set[tuple[str, str]] = set()
         optional_names = {(imp.module, imp.name) for imp in m.imports if imp.in_try and not imp.level}
