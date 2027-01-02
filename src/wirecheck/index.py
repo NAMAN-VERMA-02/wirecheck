@@ -70,7 +70,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 74
+_CACHE_SCHEMA = 77
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -186,6 +186,7 @@ _DEP_MANIFEST_NAMES = _MANIFEST_NAMES | {
     "environment.yaml",
     "hatch.toml",
     "tox.ini",
+    "tox.toml",
     "noxfile.py",
 }
 _MAX_MANIFEST_DIRS = 200
@@ -765,7 +766,7 @@ class ProjectIndex:
         _, info = entry
         if info.dynamic or "__new__" in info.methods:
             return None
-        if name in info.own_members() or (name.startswith("__") and name.endswith("__")):
+        if name in info.own_members() or (name.startswith("__") and name.endswith("__") and name != "__getitem__"):
             return True
         unknown = False
         for base in self.class_bases(fq):
@@ -1030,7 +1031,13 @@ def _name_call(row: list) -> NameCall:
 
 def _member_access(row: list) -> MemberAccess:
     return MemberAccess(
-        row[0], row[1], row[2], row[3], _call_site(row[4]) if row[4] else None, tuple(row[5]) if row[5] else None
+        row[0],
+        row[1],
+        row[2],
+        row[3],
+        _call_site(row[4]) if row[4] else None,
+        tuple(row[5]) if row[5] else None,
+        row[6] if len(row) > 6 else "",
     )
 
 
@@ -1056,6 +1063,7 @@ def _module_from_dict(d: dict) -> Module:
                 "class_attrs": set(v["class_attrs"]),
                 "instance_attrs": set(v["instance_attrs"]),
                 "read_only": set(v["read_only"]),
+                "property_types": dict(v.get("property_types", {})),
             }
         )
         for k, v in d["classes"].items()
@@ -1063,6 +1071,7 @@ def _module_from_dict(d: dict) -> Module:
     d["name_calls"] = _Deferred(d["name_calls"], _name_call)
     d["member_accesses"] = _Deferred(d["member_accesses"], _member_access)
     d["member_stores"] = _Deferred(d["member_stores"], _member_access)
+    d["subscript_uses"] = _Deferred(d["subscript_uses"], _member_access)
     d["markers"] = [Marker(**mk) for mk in d["markers"]]
     d["nameerror_guarded"] = {tuple(x) for x in d["nameerror_guarded"]}  # JSON turns tuples into lists
     for key in _SET_FIELDS:
@@ -1106,6 +1115,7 @@ def _plain(value):
             value.line,
             _plain(value.call) if value.call else None,
             value.value_use,
+            value.via_property,
         ]
     if isinstance(value, _Deferred):
         if value._make is not None:
